@@ -24,7 +24,7 @@ class PerformanceDirective:
 
 class PerformanceDirector:
     def __init__(self, *, drop_cooldown_ms: float = 4000.0,
-                 min_section_ms: float = 240.0) -> None:
+                 min_section_ms: float = 120.0) -> None:
         self._drop_cooldown_ms = max(0.0, float(drop_cooldown_ms))
         self._min_section_ms = max(0.0, float(min_section_ms))
         self._section = HmvSection.NORMAL
