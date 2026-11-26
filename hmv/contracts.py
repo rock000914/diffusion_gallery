@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum, IntEnum
+from types import MappingProxyType
+from typing import Mapping
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, float(value)))
+
+
+class HmvSection(str, Enum):
+    NORMAL = "normal"
+    BUILD_UP = "build_up"
+    PRE_DROP = "pre_drop"
+    DROP = "drop"
+    BREAKDOWN = "breakdown"
+
+
+class MusicEventKind(str, Enum):
+    KICK = "kick"
+    BEAT = "beat"
+    DOWNBEAT = "downbeat"
+    ONSET = "onset"
+    BUILD_UP = "build_up"
+    DROP = "drop"
+    BREAKDOWN = "breakdown"
+
+
+class SlideDirection(IntEnum):
+    PREVIOUS = -1
+    NEXT = 1
+
+
+class SlideLoadState(str, Enum):
+    IDLE = "idle"
+    LOADING = "loading"
+    READY = "ready"
+    DISPLAYING = "displaying"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class AudioSnapshot:
+    position_ms: int = 0
+    duration_ms: int = 0
+    playing: bool = False
+    speed: float = 1.0
+    rms: float = 0.0
+    sub_bass: float = 0.0
+    bass: float = 0.0
+    mid: float = 0.0
+    high: float = 0.0
+    onset: float = 0.0
+    beat: float = 0.0
+    bpm: float = 0.0
+    beat_index: int = -1
+    bar_index: int = -1
+    beat_phase: float = 0.0
+    bar_phase: float = 0.0
+    section: HmvSection = HmvSection.NORMAL
+    section_strength: float = 0.0
+    drop_intensity: float = 0.0
+    timestamp_monotonic: float = 0.0
+
+    def __post_init__(self) -> None:
+        duration = max(0, int(self.duration_ms))
+        object.__setattr__(self, "duration_ms", duration)
+        object.__setattr__(self, "position_ms", max(0, min(duration, int(self.position_ms))))
+        object.__setattr__(self, "speed", _clamp(self.speed, 0.25, 4.0))
+        for name in ("rms", "sub_bass", "bass", "mid", "high", "onset", "beat",
+                     "section_strength", "drop_intensity"):
+            object.__setattr__(self, name, _clamp(getattr(self, name), 0.0, 1.0))
+        object.__setattr__(self, "bpm", _clamp(self.bpm, 0.0, 300.0))
+        object.__setattr__(self, "beat_index", max(-1, int(self.beat_index)))
+        object.__setattr__(self, "bar_index", max(-1, int(self.bar_index)))
+        object.__setattr__(self, "beat_phase", _clamp(self.beat_phase, 0.0, 1.0))
+        object.__setattr__(self, "bar_phase", _clamp(self.bar_phase, 0.0, 1.0))
+        object.__setattr__(self, "timestamp_monotonic", max(0.0, float(self.timestamp_monotonic)))
+        if not isinstance(self.section, HmvSection):
+            object.__setattr__(self, "section", HmvSection.NORMAL)
+
+    @property
+    def energy(self) -> float:
+        return _clamp(self.rms * 0.30 + self.sub_bass * 0.22 + self.bass * 0.22
+                      + self.mid * 0.14 + self.high * 0.07 + self.onset * 0.05, 0.0, 1.0)
+
+    @property
+    def is_drop(self) -> bool:
+        return self.section is HmvSection.DROP
+
+
+@dataclass(frozen=True, slots=True)
+class MusicEvent:
+    kind: MusicEventKind
+    position_ms: int = 0
+    strength: float = 1.0
+    beat_index: int = -1
+    bar_index: int = -1
+    section: HmvSection = HmvSection.NORMAL
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, MusicEventKind):
+            object.__setattr__(self, "kind", MusicEventKind.ONSET)
+        if not isinstance(self.section, HmvSection):
+            object.__setattr__(self, "section", HmvSection.NORMAL)
+        object.__setattr__(self, "position_ms", max(0, int(self.position_ms)))
+        object.__setattr__(self, "strength", _clamp(self.strength, 0.0, 1.0))
+        object.__setattr__(self, "beat_index", max(-1, int(self.beat_index)))
+        object.__setattr__(self, "bar_index", max(-1, int(self.bar_index)))
+
+
+@dataclass(frozen=True, slots=True)
+class EffectSpec:
+    key: str
+    config_key: str
+    label: str
+    category: str
+    default_enabled: bool = True
+    default_strength: int = 100
+    legacy_config_keys: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.key or not self.config_key or not self.label:
+            raise ValueError("effect key, config_key and label are required")
+        if self.category not in {"existing", "p1", "p2"}:
+            raise ValueError(f"unknown effect category: {self.category}")
+        object.__setattr__(self, "default_strength", max(0, min(200, int(self.default_strength))))
+
+
+EFFECT_SPECS: tuple[EffectSpec, ...] = (
+    EffectSpec("kick_pulse", "ss_reactive_pulse", "Kick同期パルス", "existing"),
+    EffectSpec("outline", "ss_reactive_outline", "ネオン輪郭", "existing"),
+    EffectSpec("glow", "ss_reactive_glow", "発光", "existing"),
+    EffectSpec("beat_zoom", "ss_reactive_zoom", "拍ズーム", "existing"),
+    EffectSpec("line_ripple", "ss_reactive_line_ripple", "ライン波紋", "existing",
+               legacy_config_keys=("ss_reactive_ripple",)),
+    EffectSpec("distortion_ripple", "ss_reactive_distortion_ripple", "歪み波紋", "existing",
+               legacy_config_keys=("ss_reactive_ripple",)),
+    EffectSpec("particles", "ss_reactive_particles", "パーティクル", "existing", False),
+    EffectSpec("flash", "ss_reactive_flash", "安全フラッシュ", "existing", False),
+    EffectSpec("color_rotation", "ss_reactive_edm", "EDMカラー切替", "existing"),
+    EffectSpec("bass_shockwave", "ss_reactive_bass_shockwave", "低域衝撃波", "p1"),
+    EffectSpec("rgb_glitch", "ss_reactive_rgb_glitch", "RGBグリッチ", "p1", False),
+    EffectSpec("spectrum", "ss_reactive_spectrum", "音声スペクトラム", "p1", False),
+    EffectSpec("particle_burst", "ss_reactive_particle_burst", "パーティクルバースト", "p1"),
+    EffectSpec("laser_sweep", "ss_reactive_laser_sweep", "レーザースイープ", "p1", False),
+    EffectSpec("warp_tunnel", "ss_reactive_warp_tunnel", "ワープトンネル", "p1", False),
+    EffectSpec("energy_ring", "ss_reactive_energy_ring", "エネルギーリング", "p2"),
+    EffectSpec("electric_arc", "ss_reactive_electric_arc", "放電アーク", "p2", False),
+    EffectSpec("prism_distortion", "ss_reactive_prism_distortion", "プリズム歪み", "p2", False),
+    EffectSpec("vortex", "ss_reactive_vortex", "渦", "p2", False),
+    EffectSpec("scanline", "ss_reactive_scanline", "走査線", "p2", False),
+    EffectSpec("energy_aura", "ss_reactive_energy_aura", "エネルギーオーラ", "p2"),
+    EffectSpec("beat_flash", "ss_reactive_beat_flash", "拍フラッシュ", "p2", False),
+)
+EFFECT_SPEC_BY_KEY: Mapping[str, EffectSpec] = MappingProxyType(
+    {spec.key: spec for spec in EFFECT_SPECS})
+
+
+@dataclass(frozen=True, slots=True)
+class EffectContext:
+    snapshot: AudioSnapshot = field(default_factory=AudioSnapshot)
+    elapsed_ms: float = 0.0
+    intensity: float = 1.0
+    viewport_width: int = 0
+    viewport_height: int = 0
+    device_pixel_ratio: float = 1.0
+    enabled: Mapping[str, bool] = field(default_factory=dict)
+    strengths: Mapping[str, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "elapsed_ms", max(0.0, float(self.elapsed_ms)))
+        object.__setattr__(self, "intensity", _clamp(self.intensity, 0.0, 2.0))
+        object.__setattr__(self, "viewport_width", max(0, int(self.viewport_width)))
+        object.__setattr__(self, "viewport_height", max(0, int(self.viewport_height)))
+        object.__setattr__(self, "device_pixel_ratio", _clamp(self.device_pixel_ratio, 0.5, 4.0))
+        object.__setattr__(self, "enabled", MappingProxyType(dict(self.enabled)))
+        object.__setattr__(self, "strengths", MappingProxyType(dict(self.strengths)))
+
+    def effect_enabled(self, key: str) -> bool:
+        spec = EFFECT_SPEC_BY_KEY.get(key)
+        default = spec.default_enabled if spec is not None else False
+        return bool(self.enabled.get(key, default))
+
+    def strength(self, key: str) -> float:
+        spec = EFFECT_SPEC_BY_KEY.get(key)
+        default = spec.default_strength if spec is not None else 100
+        return _clamp(self.strengths.get(key, default), 0.0, 200.0)
+
+    def scaled_strength(self, key: str) -> float:
+        return _clamp(self.intensity * self.strength(key) / 100.0, 0.0, 4.0)
+
+
+@dataclass(frozen=True, slots=True)
+class SlideSource:
+    path: str
+    metadata: Mapping[str, object] = field(default_factory=dict)
+    safety: str = "unknown"
+    width: int = 0
+    height: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.path:
+            raise ValueError("slide path is required")
+        if self.safety not in {"sfw", "nsfw", "unknown"}:
+            object.__setattr__(self, "safety", "unknown")
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+        object.__setattr__(self, "width", max(0, int(self.width)))
+        object.__setattr__(self, "height", max(0, int(self.height)))
+
+
+@dataclass(frozen=True, slots=True)
+class SlidePlan:
+    sources: tuple[SlideSource, ...] = ()
+    generation: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "sources", tuple(self.sources))
+        object.__setattr__(self, "generation", max(0, int(self.generation)))
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return tuple(source.path for source in self.sources)
+
+    def __len__(self) -> int:
+        return len(self.sources)
+
+
+@dataclass(frozen=True, slots=True)
+class InitStageSpec:
+    key: str
+    label: str
+    weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not self.key or not self.label:
+            raise ValueError("stage key and label are required")
+        object.__setattr__(self, "weight", max(0.0, float(self.weight)))
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressUpdate:
+    stage: str
+    completed: float = 0.0
+    total: float = 0.0
+    message: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "completed", max(0.0, float(self.completed)))
+        object.__setattr__(self, "total", max(0.0, float(self.total)))
+
+    @property
+    def fraction(self) -> float:
+        if self.total <= 0.0:
+            return 1.0
+        return _clamp(self.completed / self.total, 0.0, 1.0)
