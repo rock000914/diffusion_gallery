@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import math
+
+from PIL import Image, ImageFilter
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene
+
+from .contracts import EffectContext, MusicEvent, MusicEventKind
+
+
+def _channel_pixmap(source: QPixmap, color: QColor) -> QPixmap:
+    result = QPixmap(source.size())
+    result.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(result)
+    painter.drawPixmap(0, 0, source)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(result.rect(), color)
+    painter.end()
+    return result
+
+
+def _aura_pixmap(source: QPixmap, color: QColor) -> QPixmap:
+    image = source.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    width, height = image.width(), image.height()
+    if width <= 0 or height <= 0:
+        return QPixmap()
+    pixels = image.bits()
+    row_bytes = image.bytesPerLine()
+    rgba = Image.frombytes(
+        "RGBA", (width, height),
+        b"".join(bytes(pixels[y * row_bytes:(y + 1) * row_bytes])[:width * 4]
+                 for y in range(height)),
+    )
+    alpha = rgba.getchannel("A").filter(ImageFilter.GaussianBlur(max(3.0, min(width, height) * 0.035)))
+    alpha = alpha.point(lambda value: min(255, int(value * 1.8)))
+    layer = Image.new("RGBA", (width, height), color.getRgb()[:3] + (0,))
+    layer.putalpha(alpha)
+    buffer = bytearray(layer.tobytes())
+    aura = QImage(buffer, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
+    return QPixmap.fromImage(aura)
+
+
+class P2EffectRenderer:
+    def __init__(self, scene: QGraphicsScene) -> None:
+        self._scene = scene
+        self._source = QPixmap()
+        self._rect = QRectF()
+        self._view_scale = 1.0
+        self._elapsed = 0.0
+        self._arc_energy = 0.0
+        self._flash_energy = 0.0
+        self._ring = QGraphicsEllipseItem()
+        self._ring_inner = QGraphicsEllipseItem()
+        self._arc = QGraphicsPathItem()
+        self._prism_items = tuple(QGraphicsPixmapItem() for _ in range(3))
+        self._vortex = QGraphicsPathItem()
+        self._scanlines = tuple(QGraphicsRectItem() for _ in range(14))
+        self._aura = QGraphicsPixmapItem()
+        self._flash = QGraphicsRectItem()
+        self._items = (
+            self._ring, self._ring_inner, self._arc, *self._prism_items,
+            self._vortex, *self._scanlines, self._aura, self._flash,
+        )
+        for index, item in enumerate(self._items):
+            item.setZValue(40.0 + index * 0.1)
+            item.hide()
+            scene.addItem(item)
+        self._ring.setPen(QPen(QColor(38, 220, 255), 2.0))
+        self._ring_inner.setPen(QPen(QColor(241, 45, 135), 1.2))
+        self._arc.setPen(QPen(QColor(90, 235, 255), 1.6))
+        self._vortex.setPen(QPen(QColor(177, 74, 255), 1.3))
+        for item in self._scanlines:
+            item.setPen(Qt.PenStyle.NoPen)
+            item.setBrush(QColor(38, 220, 255, 42))
+        self._aura.setZValue(39.0)
+        self._flash.setZValue(70.0)
+        self._flash.setPen(Qt.PenStyle.NoPen)
+        self._flash.setBrush(QColor(225, 245, 255))
+        self._flash.setRect(QRectF(0, 0, 1, 1))
+
+    @property
+    def view_scale(self) -> float:
+        return self._view_scale
+
+    def set_source_pixmap(self, pixmap: QPixmap, presentation_rect: QRectF) -> None:
+        self.reset()
+        self._source = QPixmap(pixmap)
+        self._rect = QRectF(presentation_rect)
+        if self._source.isNull() or self._rect.isEmpty():
+            return
+        colors = (QColor(255, 45, 105), QColor(35, 245, 255), QColor(185, 85, 255))
+        for item, color in zip(self._prism_items, colors):
+            item.setPixmap(_channel_pixmap(self._source, color))
+            item.setPos(self._rect.topLeft())
+            item.setZValue(52.0)
+        self._aura.setPixmap(_aura_pixmap(self._source, QColor(55, 225, 255)))
+        self._aura.setTransformOriginPoint(QPointF(self._source.width() / 2.0,
+                                                   self._source.height() / 2.0))
+        self._aura.setPos(self._rect.center() - QPointF(self._rect.width() * 0.54,
+                                                        self._rect.height() * 0.54))
+        self._flash.setRect(self._rect)
+
+    def update(self, context: EffectContext, events: tuple[MusicEvent, ...] = (),
+               dt_ms: float = 16.0) -> None:
+        dt = max(0.0, min(100.0, float(dt_ms))) / 1000.0
+        self._elapsed += dt
+        beat_event = any(event.kind in {MusicEventKind.BEAT, MusicEventKind.DOWNBEAT,
+                                        MusicEventKind.KICK} for event in events)
+        onset_event = any(event.kind in {MusicEventKind.ONSET, MusicEventKind.DROP} for event in events)
+        if beat_event:
+            self._flash_energy = 1.0
+        if onset_event:
+            self._arc_energy = 1.0
+        self._arc_energy *= math.exp(-dt * 7.0)
+        self._flash_energy *= math.exp(-dt * 10.0)
+        snapshot = context.snapshot
+        strength = {key: context.scaled_strength(key) for key in (
+            "energy_ring", "electric_arc", "prism_distortion", "vortex",
+            "scanline", "energy_aura", "beat_flash")}
+        self._update_ring(context, strength["energy_ring"], beat_event)
+        self._update_arc(context, strength["electric_arc"])
+        self._update_prism(context, strength["prism_distortion"], onset_event)
+        self._update_vortex(context, strength["vortex"], dt)
+        self._update_scanlines(context, strength["scanline"])
+        self._update_aura(context, strength["energy_aura"])
+        self._update_flash(context, strength["beat_flash"])
+        if not snapshot.playing and context.intensity > 0.0:
+            for item in (self._arc, *self._prism_items, self._vortex):
+                item.setOpacity(item.opacity() * 0.85)
+
+    def _update_ring(self, context: EffectContext, strength: float, beat_event: bool) -> None:
+        visible = context.effect_enabled("energy_ring") and strength > 0.0 and not self._rect.isEmpty()
+        self._ring.setVisible(visible)
+        self._ring_inner.setVisible(visible)
+        if not visible:
+            return
+        pulse = max(context.snapshot.beat, context.snapshot.drop_intensity)
+        radius = min(self._rect.width(), self._rect.height()) * (0.20 + pulse * 0.16)
+        self._ring.setRect(QRectF(self._rect.center().x() - radius,
+                                  self._rect.center().y() - radius, radius * 2, radius * 2))
+        inner = radius * (0.72 + context.snapshot.high * 0.12)
+        self._ring_inner.setRect(QRectF(self._rect.center().x() - inner,
+                                        self._rect.center().y() - inner,
+                                        inner * 2, inner * 2))
+        opacity = min(0.85, (0.20 + pulse * 0.55) * strength)
+        self._ring.setOpacity(opacity)
+        self._ring_inner.setOpacity(opacity * 0.72)
+        if beat_event:
+            self._ring.setRotation((self._ring.rotation() + 8.0) % 360.0)
+
+    def _update_arc(self, context: EffectContext, strength: float) -> None:
+        visible = context.effect_enabled("electric_arc") and strength > 0.0 and not self._rect.isEmpty()
+        self._arc.setVisible(visible)
+        if not visible:
+            return
+        if self._arc_energy > 0.02:
+            path = QPainterPath()
+            points = 18
+            for index in range(points):
+                ratio = index / (points - 1)
+                x = self._rect.left() + self._rect.width() * ratio
+                y = self._rect.center().y() + math.sin(ratio * math.tau * 2.0 + self._elapsed * 19.0) * 9.0
+                y += math.sin(index * 4.7 + self._elapsed * 31.0) * 13.0 * self._arc_energy
+                if index == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            self._arc.setPath(path)
+        self._arc.setOpacity(min(0.90, self._arc_energy * strength))
+
+    def _update_prism(self, context: EffectContext, strength: float, triggered: bool) -> None:
+        active = context.effect_enabled("prism_distortion") and strength > 0.0 and not self._rect.isEmpty()
+        amount = max(context.snapshot.onset, context.snapshot.high * 0.55,
+                     1.0 if triggered else 0.0)
+        for index, item in enumerate(self._prism_items):
+            item.setVisible(active and amount > 0.08)
+            if not item.isVisible():
+                continue
+            direction = -1.0 if index == 0 else 1.0
+            offset = direction * (2.0 + 10.0 * amount) * (index + 1) * min(2.0, strength)
+            item.setPos(self._rect.topLeft() + QPointF(offset, 0))
+            item.setOpacity(min(0.32, amount * 0.22 * strength))
+
+    def _update_vortex(self, context: EffectContext, strength: float, dt: float) -> None:
+        visible = context.effect_enabled("vortex") and strength > 0.0 and not self._rect.isEmpty()
+        self._vortex.setVisible(visible)
+        if not visible:
+            return
+        center = self._rect.center()
+        radius = min(self._rect.width(), self._rect.height()) * 0.46
+        path = QPainterPath()
+        for arm in range(7):
+            for step in range(25):
+                ratio = step / 24.0
+                angle = ratio * math.pi * 2.2 + arm * math.tau / 7.0 + self._elapsed * 1.7
+                r = radius * (0.18 + ratio * 0.82)
+                point = center + QPointF(math.cos(angle) * r, math.sin(angle) * r)
+                if step == 0:
+                    path.moveTo(point)
+                else:
+                    path.lineTo(point)
+        self._vortex.setPath(path)
+        self._vortex.setOpacity(min(0.55, (0.12 + context.snapshot.mid * 0.35) * strength))
+
+    def _update_scanlines(self, context: EffectContext, strength: float) -> None:
+        active = context.effect_enabled("scanline") and strength > 0.0 and not self._rect.isEmpty()
+        if not active:
+            for item in self._scanlines:
+                item.hide()
+            return
+        spacing = self._rect.height() / len(self._scanlines)
+        speed = self._rect.height() * (0.08 + context.snapshot.high * 0.20)
+        offset = (self._elapsed * speed) % spacing
+        for index, item in enumerate(self._scanlines):
+            local_y = (index * spacing + offset) % self._rect.height()
+            y = self._rect.top() + local_y
+            item.setRect(QRectF(self._rect.left(), y, self._rect.width(), 1.0))
+            item.setOpacity(min(0.65, (0.16 + context.snapshot.high * 0.35) * strength))
+            item.show()
+
+    def _update_aura(self, context: EffectContext, strength: float) -> None:
+        visible = context.effect_enabled("energy_aura") and strength > 0.0 and not self._aura.pixmap().isNull()
+        self._aura.setVisible(visible)
+        if visible:
+            pulse = 1.0 + context.snapshot.bass * 0.025 * min(2.0, strength)
+            self._aura.setScale(pulse)
+            self._aura.setOpacity(min(0.75, (0.14 + context.snapshot.bass * 0.45) * strength))
+
+    def _update_flash(self, context: EffectContext, strength: float) -> None:
+        visible = context.effect_enabled("beat_flash") and strength > 0.0 and self._flash_energy > 0.005
+        self._flash.setVisible(visible)
+        if visible:
+            self._flash.setOpacity(min(0.16, self._flash_energy * 0.16 * strength))
+
+    def reset(self) -> None:
+        self._elapsed = 0.0
+        self._arc_energy = 0.0
+        self._flash_energy = 0.0
+        for item in self._items:
+            item.hide()
+            item.setOpacity(0.0)
+
+    def dispose(self) -> None:
+        for item in self._items:
+            self._scene.removeItem(item)
+        for name in ("_ring", "_ring_inner", "_arc", "_vortex", "_aura", "_flash"):
+            setattr(self, name, None)
+        self._prism_items = ()
+        self._scanlines = ()
+        self._items = ()
+        self._source = QPixmap()
