@@ -225,7 +225,7 @@ except Exception:
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.42.15"
+APP_VERSION  = "v2.42.16"
 APP_NAME     = "Diffusion Gallery"
 VOLUME_MAX   = 400   # voice 音量スライダー上限(%)。100超は再生前 PCM 増幅(temp)で実現
 APP_AUTHOR   = "nemot"
@@ -255,17 +255,22 @@ SUPPORTED_LANGUAGES = [
 _LANGUAGE_LABELS = dict(SUPPORTED_LANGUAGES)
 
 def _load_ui_language() -> str:
-    lang = "ja"
-    for path in (SETTINGS_FILE, SETTINGS_FILE.with_name("settings.json.bak"),
+    try:
+        current = json.loads(SETTINGS_FILE.read_text("utf-8"))
+    except Exception:
+        current = None
+    if isinstance(current, dict):
+        value = current.get("language")
+        return str(value) if value in _LANGUAGE_LABELS else "ja"
+    for path in (SETTINGS_FILE.with_name("settings.json.bak"),
                  LEGACY_APP_DIR / "settings.json"):
         try:
             value = json.loads(path.read_text("utf-8")).get("language")
         except Exception:
             continue
         if value:
-            lang = str(value)
-            break
-    return lang if lang in _LANGUAGE_LABELS else "ja"
+            return str(value) if value in _LANGUAGE_LABELS else "ja"
+    return "ja"
 
 _UI_LANG = _load_ui_language()
 
@@ -1217,7 +1222,7 @@ def _resolve_cache_dir() -> Path:
     """
     try:
         cfg = _read_json_dict(SETTINGS_FILE)
-        if cfg is None or "thumb_cache_dir" not in cfg:
+        if cfg is None:
             for candidate in (SETTINGS_FILE.with_name("settings.json.bak"),
                               LEGACY_APP_DIR / "settings.json"):
                 recovered = _read_json_dict(candidate)
@@ -8773,9 +8778,12 @@ class FullViewer(QDialog):
         self._hmv_playlist_options = None
         if not playlist:
             QMessageBox.information(self, T("HMV"), T("選択した条件に一致する画像がありません。"))
-            self._fallback_hmv_filters()
-            if start_pending:
-                QTimer.singleShot(0, self._start_ss)
+            if bool(self._audio_cfg("hmv_tag_filter", False)):
+                self._hmv_start_pending = start_pending
+                self._fallback_hmv_filters()
+                return
+            self._set_hmv_playlist([], True, False)
+            self._show_hmv_waiting(T("選択した条件に一致する画像がありません。"), pause=False)
             return
         if options is not None:
             self._set_hmv_playlist(playlist, options[0], options[1])
@@ -8831,7 +8839,6 @@ class FullViewer(QDialog):
 
     def _fallback_hmv_filters(self, show_image: bool = True):
         self._save_hmv_option("hmv_tag_filter", False)
-        self._save_hmv_option("hmv_safety_mode", "all")
         applied = self._apply_hmv_playlist(show_image=show_image, keep_current=True)
         self._sync_hmv_filter_ui()
         return applied
@@ -9036,9 +9043,10 @@ class FullViewer(QDialog):
         if popup is not None:
             popup.hide()
         dlg = HmvTagDialog(self, None, self._hmv_selected_tags(), self._hmv_recent_tags())
-        worker = HmvCatalogWorker(self._hmv_source_paths, META.snapshot(), dlg)
+        worker = HmvCatalogWorker(self._hmv_source_paths, META.snapshot())
         dlg._catalog_worker = worker
         worker.result_ready.connect(dlg.set_catalog)
+        worker.finished.connect(dlg._on_catalog_worker_finished)
         worker.finished.connect(worker.deleteLater)
         worker.start()
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -9048,11 +9056,7 @@ class FullViewer(QDialog):
             self._record_hmv_recent(selected)
             self._apply_hmv_playlist()
             self._sync_hmv_filter_ui()
-        worker.cancel()
-        if worker.isRunning():
-            worker.finished.connect(dlg.deleteLater)
-        else:
-            dlg.deleteLater()
+        dlg.deleteLater()
 
     def _get_volume(self, kind: str) -> int:
         return int(self._audio_cfg(f"ss_{kind}_volume", 80 if kind == "bgm" else 100))
@@ -10896,9 +10900,15 @@ class HmvTagDialog(QDialog):
         self._apply_search("")
 
     def done(self, result):
-        if self._catalog_worker is not None:
-            self._catalog_worker.cancel()
+        worker = self._catalog_worker
+        self._catalog_worker = None
+        if worker is not None:
+            worker.cancel()
         super().done(result)
+
+    def _on_catalog_worker_finished(self):
+        if self.sender() is self._catalog_worker:
+            self._catalog_worker = None
 
     def _populate_recent(self):
         self._recent_list.clear()
