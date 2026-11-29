@@ -4,7 +4,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QGraphicsPixmapItem, QGraphicsScene
 
@@ -90,6 +90,26 @@ class P2EffectRendererTests(unittest.TestCase):
                 changed = difference(self.flat, render_scene(self.scene))
                 self.assertGreater(changed, 20, f"{key} changed {changed} pixels")
 
+    def test_visual_suspend_restores_flat_source_and_blocks_updates(self):
+        context = EffectContext(
+            snapshot=AudioSnapshot(playing=True, rms=0.9, sub_bass=0.9,
+                                   bass=0.9, mid=0.8, high=0.9, onset=0.9,
+                                   beat=0.9, section=HmvSection.DROP,
+                                   drop_intensity=0.9),
+            intensity=1.0,
+            enabled={"energy_ring": True, "beat_flash": True},
+            strengths={"energy_ring": 200, "beat_flash": 200},
+        )
+        self.renderer.update(context, (MusicEvent(MusicEventKind.BEAT),), 16.0)
+        self.assertGreater(difference(self.flat, render_scene(self.scene)), 20)
+        self.renderer.set_visuals_suspended(True)
+        self.assertEqual(difference(self.flat, render_scene(self.scene)), 0)
+        self.renderer.update(context, (MusicEvent(MusicEventKind.BEAT),), 16.0)
+        self.assertEqual(difference(self.flat, render_scene(self.scene)), 0)
+        self.renderer.set_visuals_suspended(False)
+        self.renderer.update(context, (MusicEvent(MusicEventKind.BEAT),), 16.0)
+        self.assertGreater(difference(self.flat, render_scene(self.scene)), 20)
+
     def test_disabled_effects_do_not_draw(self):
         context = EffectContext(enabled={key: False for key in EFFECT_SPEC_BY_KEY}, strengths={})
         self.renderer.update(context, (MusicEvent(MusicEventKind.BEAT),), 16.0)
@@ -110,13 +130,41 @@ class P2EffectRendererTests(unittest.TestCase):
         self.assertGreater(self.renderer._flash.opacity(), 0.0)
         self.assertLessEqual(self.renderer._flash.opacity(), 0.16)
 
+    def test_large_sources_are_capped_before_channel_and_aura_allocation(self):
+        source = QPixmap(2400, 1200)
+        source.fill(QColor(20, 40, 80))
+        self.renderer.set_source_pixmap(source, QRectF(0, 0, 2400, 1200))
+        self.assertTrue(self.renderer._source.isNull())
+        self.assertLessEqual(max(self.renderer._display.width(), self.renderer._display.height()), 896)
+        self.assertEqual(self.renderer._display.size(), QSize(896, 448))
+        self.renderer._ensure_channels()
+        self.renderer._ensure_aura()
+        for item in self.renderer._prism_items:
+            self.assertEqual(item.pixmap().size(), self.renderer._display.size())
+        self.assertEqual(self.renderer._aura.pixmap().size(), self.renderer._display.size())
+        for item in (*self.renderer._prism_items, self.renderer._aura):
+            self.assertAlmostEqual(item.scale() * item.pixmap().width(), 2400.0, delta=1.0)
+            self.assertAlmostEqual(item.scale() * item.pixmap().height(), 1200.0, delta=1.0)
+
+    def test_late_image_callbacks_after_dispose_are_ignored(self):
+        self.renderer.dispose()
+        self.renderer.set_source_pixmap(make_pixmap(), QRectF(20, 10, 400, 300))
+        self.renderer.set_source_pixmap(QPixmap(), QRectF())
+        self.renderer.reset()
+        self.renderer.update(EffectContext(snapshot=AudioSnapshot(playing=True)))
+        self.renderer.dispose()
+
     def test_source_aspect_ratio_is_not_changed(self):
-        self.assertEqual(self.renderer._source.size().width(), 400)
-        self.assertEqual(self.renderer._source.size().height(), 300)
+        self.assertTrue(self.renderer._source.isNull())
+        self.assertEqual(self.renderer._display.size().width(), 400)
+        self.assertEqual(self.renderer._display.size().height(), 300)
         self.assertEqual(self.renderer._rect.width(), 400)
         self.assertEqual(self.renderer._rect.height(), 300)
+        self.assertTrue(all(item.pixmap().isNull() for item in self.renderer._prism_items))
+        self.renderer._ensure_channels()
         for item in self.renderer._prism_items:
-            self.assertEqual(item.pixmap().size(), self.renderer._source.size())
+            self.assertEqual(item.pixmap().size(), self.renderer._display.size())
+        self.assertEqual(self.renderer._display.width() * 3, self.renderer._display.height() * 4)
 
 
 if __name__ == "__main__":

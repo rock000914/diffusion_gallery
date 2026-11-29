@@ -301,7 +301,10 @@ class SlideScheduler:
         if source_kind is SyncMode.TIMER:
             if current < self._timer_deadline:
                 return None
-            self._timer_deadline = current + self._interval_ms / 1000.0
+            interval = self._interval_ms / 1000.0
+            self._timer_deadline += interval
+            if self._timer_deadline <= current:
+                self._timer_deadline = current + interval
             return SlideScheduleEvent(SlideDirection.NEXT, SyncMode.TIMER)
 
         index = self._sync_index(snapshot)

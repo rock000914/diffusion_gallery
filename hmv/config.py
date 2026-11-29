@@ -23,7 +23,14 @@ def get_effect_setting(config: Mapping[str, object], key: str) -> EffectSetting:
     else:
         legacy = next((config[name] for name in spec.legacy_config_keys if name in config), None)
         enabled = spec.default_enabled if legacy is None else bool(legacy)
-    raw_strength = config.get(_strength_key(spec), spec.default_strength)
+    strength_key = _strength_key(spec)
+    raw_strength = config.get(strength_key)
+    if raw_strength is None:
+        raw_strength = next(
+            (config[f"{name}_strength"] for name in spec.legacy_config_keys
+             if f"{name}_strength" in config),
+            spec.default_strength,
+        )
     try:
         strength = int(raw_strength)
     except (TypeError, ValueError):

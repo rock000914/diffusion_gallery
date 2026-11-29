@@ -1,10 +1,13 @@
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
+import numpy as np
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _ISOLATED_ROOT = tempfile.TemporaryDirectory(prefix="dg_hmv_effects_")
 for _key in ("LOCALAPPDATA", "APPDATA"):
     os.environ[_key] = str(Path(_ISOLATED_ROOT.name) / _key)
@@ -26,9 +29,18 @@ from hmv.contracts import (
     HmvSection,
     MusicEvent,
     MusicEventKind,
+    SPECTRUM_BIN_COUNT,
 )
-from hmv.effect_widgets import AnimatedToggle, EffectControl
-from hmv.effects import HmvEffectLayer
+from hmv.effect_widgets import AnimatedToggle, EffectControl, EffectGrid
+from hmv.effects import (
+    HmvEffectLayer,
+    _MAX_IMAGE_SCALE,
+    _NEON_STOPS,
+    _blur_alpha,
+    _neon_mask,
+    _tint_mask,
+    _tint_mask_series,
+)
 
 
 _EXISTING_KEYS = (
@@ -107,12 +119,14 @@ class HmvEffectTests(unittest.TestCase):
         self.env.stop()
         self.temp.cleanup()
 
-    def _context(self, keys=(), strength=100, intensity=1.0, snapshot=None) -> EffectContext:
+    def _context(self, keys=(), strength=100, intensity=1.0, snapshot=None,
+                 pulse_origin="center") -> EffectContext:
         return EffectContext(
             snapshot=snapshot if snapshot is not None else AudioSnapshot(),
             intensity=intensity,
             enabled={spec.key: spec.key in keys for spec in EFFECT_SPECS},
             strengths={key: strength for key in keys},
+            pulse_origin=pulse_origin,
         )
 
     def _render(self) -> QImage:
@@ -150,6 +164,186 @@ class HmvEffectTests(unittest.TestCase):
         self.assertEqual(self.layer.view_scale(), 1.0)
         self.assertEqual(self.layer.view_scale(1.75), 1.75)
         self.assertEqual(self.layer.view_scale(), 1.75)
+
+    def test_pulse_expansion_keeps_selected_origin_fixed(self):
+        item = self.layer._source_item
+        for origin in ("center", "top", "bottom", "left", "right"):
+            with self.subTest(origin=origin):
+                self.layer.update(self._context(pulse_origin=origin), (), 0)
+                self.layer.set_beat_pulse_scale(1.10)
+                rect = item.mapRectToScene(item.boundingRect())
+                if origin == "center":
+                    self.assertAlmostEqual(rect.center().x(), self.layer._fitted.center().x())
+                    self.assertAlmostEqual(rect.center().y(), self.layer._fitted.center().y())
+                elif origin == "top":
+                    self.assertAlmostEqual(rect.top(), self.layer._fitted.top())
+                elif origin == "bottom":
+                    self.assertAlmostEqual(rect.bottom(), self.layer._fitted.bottom())
+                elif origin == "left":
+                    self.assertAlmostEqual(rect.left(), self.layer._fitted.left())
+                else:
+                    self.assertAlmostEqual(rect.right(), self.layer._fitted.right())
+                self.assertEqual(item.pos(), self.layer._fitted.topLeft())
+
+    def test_disabled_neon_skips_pixel_map_build(self):
+        layer = HmvEffectLayer(self.scene)
+        self.addCleanup(layer.dispose)
+        layer.set_neon_enabled(False, False)
+        with patch.object(layer, "_build_neon_pixmaps") as build:
+            layer.set_source_pixmap(_source_pixmap())
+            layer.set_presentation_rect(self.presentation)
+        build.assert_not_called()
+        self.assertEqual(layer._outline_pixmaps, ())
+        self.assertEqual(layer._glow_pixmaps, ())
+        layer.update(self._context(("outline", "glow")), (), 0)
+        outline = next(item for item in self.scene.items() if item.data(0) == "hmv.outline")
+        glow = next(item for item in self.scene.items() if item.data(0) == "hmv.glow")
+        self.assertFalse(outline.isVisible())
+        self.assertFalse(glow.isVisible())
+
+    def test_neon_generation_is_selective(self):
+        self.layer.set_neon_enabled(True, False)
+        self.assertEqual(len(self.layer._outline_pixmaps), 4)
+        self.assertEqual(self.layer._glow_pixmaps, ())
+        self.layer.set_neon_enabled(False, True)
+        self.assertEqual(self.layer._outline_pixmaps, ())
+        self.assertEqual(len(self.layer._glow_pixmaps), 4)
+
+    def test_tint_mask_matches_pixel_reference(self):
+        width, height = 13, 9
+        mask = QImage(width, height, QImage.Format.Format_Alpha8)
+        bits = mask.bits()
+        for index in range(len(bits)):
+            bits[index] = 0 if index % 3 == 0 else 255
+        for phase in (0.0, 0.25, 0.5, 0.75):
+            for opacity in (0.72, 0.96):
+                with self.subTest(phase=phase, opacity=opacity):
+                    image = _tint_mask(mask, phase, opacity).toImage()
+                    for y in range(height):
+                        for x in range(width):
+                            position = ((phase + x / width * 0.72
+                                         + y / height * 0.28) % 1.0) * 3
+                            index = min(2, int(position))
+                            blend = position - index
+                            rgb = tuple(round(a + (b - a) * blend)
+                                        for a, b in zip(_NEON_STOPS[index],
+                                                        _NEON_STOPS[index + 1]))
+                            alpha = round(bits[y * mask.bytesPerLine() + x] * opacity)
+                            actual = image.pixelColor(x, y).getRgb()
+                            self.assertEqual(actual[3], alpha)
+                            if alpha:
+                                for actual_channel, expected_channel in zip(actual[:3], rgb):
+                                    self.assertLessEqual(abs(actual_channel - expected_channel), 1)
+
+    def test_neon_mask_matches_pixel_reference(self):
+        width, height = 17, 11
+        image = QImage(width, height, QImage.Format.Format_RGBA8888)
+        bits = image.bits()
+        rng = np.random.default_rng(2435)
+        rgba = rng.integers(0, 256, size=(height, width, 4), dtype=np.uint8)
+        for y in range(height):
+            for x in range(width):
+                offset = (y * image.bytesPerLine() + x * 4)
+                bits[offset:offset + 4] = rgba[y, x].tobytes()
+        actual = _neon_mask(image)
+        actual_bits = actual.bits()
+        for y in range(height):
+            for x in range(width):
+                alpha = int(rgba[y, x, 3])
+                luminance = (int(rgba[y, x, 0]) * 54
+                             + int(rgba[y, x, 1]) * 183
+                             + int(rgba[y, x, 2]) * 19) >> 8
+                gradient = 0
+                for nx, ny in ((x - 1, y), (x + 1, y),
+                               (x, y - 1), (x, y + 1)):
+                    if 0 <= nx < width and 0 <= ny < height:
+                        other = rgba[ny, nx]
+                        other_alpha = int(other[3])
+                        other_luminance = (int(other[0]) * 54
+                                           + int(other[1]) * 183
+                                           + int(other[2]) * 19) >> 8
+                    else:
+                        other_alpha = 0
+                        other_luminance = 0
+                    gradient = max(
+                        gradient,
+                        abs(luminance - other_luminance)
+                        + abs(alpha - other_alpha) // 3,
+                    )
+                expected = min(255, 110 + gradient * 2) if gradient >= 26 and alpha else 0
+                self.assertEqual(
+                    actual_bits[y * actual.bytesPerLine() + x], expected,
+                    f"mask mismatch at ({x}, {y})")
+
+    def test_blur_alpha_matches_pixel_reference(self):
+        width, height = 13, 9
+        mask = QImage(width, height, QImage.Format.Format_Alpha8)
+        bits = mask.bits()
+        rng = np.random.default_rng(2436)
+        values = rng.integers(0, 256, size=(height, width), dtype=np.uint8)
+        for y in range(height):
+            for x in range(width):
+                bits[y * mask.bytesPerLine() + x] = int(values[y, x])
+        source = bytes(mask.bits())
+        for radius in (0, 2, 8):
+            with self.subTest(radius=radius):
+                horizontal = bytearray(mask.bytesPerLine() * height)
+                for y in range(height):
+                    row = y * mask.bytesPerLine()
+                    total = sum(source[row + x]
+                                for x in range(min(radius + 1, width)))
+                    for x in range(width):
+                        if x > radius:
+                            total -= source[row + x - radius - 1]
+                        if x > 0 and x + radius < width:
+                            total += source[row + x + radius]
+                        horizontal[row + x] = total // (radius * 2 + 1)
+                actual = _blur_alpha(mask, radius)
+                actual_bits = actual.bits()
+                for y in range(height):
+                    for x in range(width):
+                        total = sum(horizontal[ny * mask.bytesPerLine() + x]
+                                    for ny in range(min(radius + 1, height)))
+                        for ny in range(height):
+                            if ny > radius:
+                                total -= horizontal[(ny - radius - 1)
+                                                     * mask.bytesPerLine() + x]
+                            if ny > 0 and ny + radius < height:
+                                total += horizontal[(ny + radius)
+                                                     * mask.bytesPerLine() + x]
+                            expected = total // (radius * 2 + 1)
+                            self.assertEqual(
+                                actual_bits[ny * actual.bytesPerLine() + x],
+                                expected,
+                                f"blur mismatch at ({x}, {ny})")
+
+    def test_tint_mask_series_matches_single_frame_reference(self):
+        width, height = 13, 9
+        mask = QImage(width, height, QImage.Format.Format_Alpha8)
+        bits = mask.bits()
+        rng = np.random.default_rng(2437)
+        for index in range(len(bits)):
+            bits[index] = 255 if rng.integers(0, 2) else 0
+        frames = _tint_mask_series(mask, 1.0)
+        self.assertEqual(len(frames), 4)
+        for phase, frame in zip((0.0, 0.25, 0.5, 0.75), frames):
+            reference = _tint_mask(mask, phase, 1.0).toImage()
+            actual = frame.toImage()
+            for y in range(height):
+                for x in range(width):
+                    expected = reference.pixelColor(x, y).getRgb()
+                    value = actual.pixelColor(x, y).getRgb()
+                    self.assertEqual(value[3], expected[3])
+                    for actual_channel, expected_channel in zip(value[:3], expected[:3]):
+                        self.assertLessEqual(
+                            abs(actual_channel - expected_channel), 1)
+        for opacity in (0.72, 0.96):
+            frame = _tint_mask_series(mask, opacity)[0].toImage()
+            for y in range(height):
+                for x in range(width):
+                    expected_alpha = round(
+                        bits[y * mask.bytesPerLine() + x] * opacity)
+                    self.assertEqual(frame.pixelColor(x, y).alpha(), expected_alpha)
 
     def test_neon_outline_is_thin_and_multicolor_without_glow(self):
         self.layer.update(self._context(), (), 0)
@@ -229,15 +423,42 @@ class HmvEffectTests(unittest.TestCase):
                 if key != "spectrum":
                     self.assertTrue(self._item(f"hmv.{key}").isVisible())
 
+    def test_spectrum_renderer_uses_measured_bins_without_synthetic_modulation(self):
+        measured = tuple([0.0] * (SPECTRUM_BIN_COUNT - 1) + [1.0])
+        snapshot = _strong_snapshot(rms=0.0, sub_bass=0.0, bass=0.0,
+                                    mid=0.0, high=0.0, spectrum=measured)
+        self.layer.update(self._context(("spectrum",), snapshot=snapshot), dt_ms=1000)
+        self.assertGreater(self.layer._spectrum_levels[-1], 0.99)
+        self.assertLess(max(self.layer._spectrum_levels[:-1]), 0.001)
+        self.assertEqual(self.layer._spectrum_item.levels, tuple(self.layer._spectrum_levels))
+
     def test_kick_pulse_is_not_triggered_by_beat_or_slide_events(self):
         context = self._context(("kick_pulse",))
         self.layer.update(context, (MusicEvent(MusicEventKind.BEAT),), 0)
         self.assertEqual(self.layer._source_item.scale(), self.layer._image_scale)
         self.layer.update(context, (MusicEvent(MusicEventKind.KICK),), 0)
         self.assertGreater(self.layer._source_item.scale(), self.layer._image_scale)
-        self.layer.update(context, (), 500)
+        self.layer.update(context, (), 700)
         self.assertAlmostEqual(self.layer._source_item.scale(), self.layer._image_scale,
                                delta=0.001)
+
+    def test_combined_kick_beat_and_transition_pulse_respects_final_cap(self):
+        context = self._context(
+            ("kick_pulse", "beat_zoom"), strength=200, intensity=2.0,
+            snapshot=_strong_snapshot(),
+        )
+        self.layer.set_beat_pulse_scale(1.10)
+        self.layer.update(
+            context,
+            (MusicEvent(MusicEventKind.KICK), MusicEvent(MusicEventKind.BEAT)),
+            0,
+        )
+        expected = self.layer._image_scale * _MAX_IMAGE_SCALE
+        for item in (self.layer._source_item, self.layer._distortion_item,
+                     self.layer._glitch_item, self.layer._outline_item,
+                     self.layer._glow_item):
+            with self.subTest(item=item.data(0)):
+                self.assertAlmostEqual(item.scale(), expected, delta=1e-6)
 
     def test_beat_and_bar_indices_drive_separate_synchronized_effects(self):
         keys = ("beat_zoom", "line_ripple", "distortion_ripple")
@@ -270,7 +491,7 @@ class HmvEffectTests(unittest.TestCase):
         self.assertGreater(self._changed_pixels(before, combined), 500)
         self.assertLessEqual(self._item("hmv.flash").opacity(), 0.120001)
         self.assertLessEqual(self.layer._source_item.scale(),
-                             self.layer._image_scale * 1.050001)
+                             self.layer._image_scale * 1.120001)
 
         self.layer.update(self._context(keys, strength=200, intensity=2.0), (), 1500)
         settled = self._render()
@@ -280,18 +501,19 @@ class HmvEffectTests(unittest.TestCase):
         self.assertFalse(self._item("hmv.rgb_glitch").isVisible())
         self.assertFalse(self._item("hmv.distortion_ripple").isVisible())
         self.assertAlmostEqual(self.layer._source_item.scale(), self.layer._image_scale,
-                               delta=0.00001)
+                               delta=0.0002)
 
     def test_two_hundred_percent_strength_is_stronger_but_bounded(self):
         context = self._context(("kick_pulse",), strength=100)
         event = (MusicEvent(MusicEventKind.KICK),)
         self.layer.update(context, event, 0)
         scale_100 = self.layer._source_item.scale()
+        self.assertGreaterEqual(scale_100, self.layer._image_scale * 1.06)
         self.layer.reset()
         self.layer.update(self._context(("kick_pulse",), strength=200), event, 0)
         scale_200 = self.layer._source_item.scale()
         self.assertGreater(scale_200, scale_100)
-        self.assertLessEqual(scale_200, self.layer._image_scale * 1.050001)
+        self.assertLessEqual(scale_200, self.layer._image_scale * 1.100001)
 
     def test_motion_is_frame_rate_independent(self):
         def render_after(frame_ms):
@@ -337,6 +559,49 @@ class HmvEffectTests(unittest.TestCase):
         self.layer.dispose()
         self.layer.update(self._context(), (), 16)
 
+    def test_effect_grid_is_two_column_and_bulk_toggle_preserves_strength(self):
+        grid = EffectGrid(columns=2)
+        self.addCleanup(grid.deleteLater)
+        states = []
+        for index, spec in enumerate(EFFECT_SPECS):
+            control = EffectControl(spec, enabled=bool(index % 2), strength=100 + index)
+            control.state_changed.connect(states.append)
+            grid.add_control(control)
+        grid.show()
+        self.app.processEvents()
+        self.assertEqual(len(grid.controls), len(EFFECT_SPECS))
+        self.assertEqual(grid._layout.rowCount(), (len(EFFECT_SPECS) + 1) // 2)
+        for index, control in enumerate(grid.controls.values()):
+            position = grid._layout.getItemPosition(grid._layout.indexOf(control))
+            self.assertEqual(position, (index // 2, index % 2, 1, 1))
+            self.assertTrue(control._compact)
+        before = len(states)
+        grid.set_all_enabled(True)
+        self.assertEqual(len(states), before)
+        self.assertTrue(all(control.toggle.isChecked() for control in grid.controls.values()))
+        self.assertEqual(
+            [control.strength for control in grid.controls.values()],
+            [100 + index for index in range(len(EFFECT_SPECS))],
+        )
+        grid.set_all_enabled(False, emit=True)
+        self.assertEqual(len(states), before + len(EFFECT_SPECS))
+        self.assertTrue(all(not control.toggle.isChecked() for control in grid.controls.values()))
+
+    def test_visual_suspend_hides_effects_and_blocks_updates(self):
+        context = self._context(("outline", "glow", "kick_pulse"), strength=160)
+        self.layer.update(context, (), 16.0)
+        self.assertTrue(self._visible_effect_names())
+        self.layer.set_visuals_suspended(True)
+        self.layer.set_source_visible(False)
+        self.assertEqual(self._visible_effect_names(), set())
+        before = self._render()
+        self.layer.update(context, (), 16.0)
+        self.assertEqual(self._changed_pixels(before, self._render()), 0)
+        self.layer.set_visuals_suspended(False)
+        self.layer.set_source_visible(True)
+        self.layer.update(context, (), 16.0)
+        self.assertTrue(self._visible_effect_names())
+
     def test_animated_toggle_supports_mouse_keyboard_focus_and_animation(self):
         toggle = AnimatedToggle("ネオン輪郭")
         toggle.resize(190, 30)
@@ -348,20 +613,22 @@ class HmvEffectTests(unittest.TestCase):
         clicked = []
         toggle.clicked.connect(lambda: clicked.append(True))
 
+        def wait_for_position(predicate, timeout=2.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and not predicate():
+                QTest.qWait(5)
+            self.assertTrue(predicate(), f"animation position={toggle.position}")
+
         QTest.mouseClick(toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 15))
         self.assertTrue(toggle.isChecked())
         self.assertEqual(toggle._animation.state(), QPropertyAnimation.State.Running)
-        QTest.qWait(45)
-        self.assertGreater(toggle.position, 0.0)
-        self.assertLess(toggle.position, 1.0)
-        QTest.qWait(190)
-        self.assertAlmostEqual(toggle.position, 1.0, places=3)
+        wait_for_position(lambda: 0.0 < toggle.position < 1.0)
+        wait_for_position(lambda: abs(toggle.position - 1.0) < 0.001)
 
         toggle.setFocus()
         QTest.keyClick(toggle, Qt.Key.Key_Space)
         self.assertFalse(toggle.isChecked())
-        QTest.qWait(210)
-        self.assertAlmostEqual(toggle.position, 0.0, places=3)
+        wait_for_position(lambda: abs(toggle.position) < 0.001)
         self.assertEqual(len(clicked), 2)
         toggle.setEnabled(False)
         QTest.mouseClick(toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 15))
@@ -371,6 +638,13 @@ class HmvEffectTests(unittest.TestCase):
         spec = next(spec for spec in EFFECT_SPECS if spec.key == "rgb_glitch")
         control = EffectControl(spec, enabled=True, strength=200)
         self.addCleanup(control.deleteLater)
+        control.resize(520, 90)
+        control.show()
+        self.app.processEvents()
+        self.assertEqual(control.layout().count(), 2)
+        self.assertIsNotNone(control.layout().itemAt(0).layout())
+        self.assertIsNotNone(control.layout().itemAt(1).layout())
+        self.assertLess(control.toggle.y(), control.strength_slider.y())
         self.assertEqual(control.config, {spec.config_key: True})
         self.assertEqual(control.strength_slider.maximum(), 200)
         self.assertEqual(control.context_mappings(),

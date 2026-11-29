@@ -15,10 +15,12 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFontMetrics, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QSlider,
     QSizePolicy,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -167,12 +169,7 @@ class AnimatedToggle(QCheckBox):
 
 
 class EffectControl(QWidget):
-    """One effect row: animated enable toggle plus a 0--200 strength slider.
-
-    ``config`` contains only the exact persisted boolean key from EFFECT_SPECS.
-    ``strength`` and ``effect_state`` carry the numeric value because the shared
-    contract currently defines no persisted per-effect strength key.
-    """
+    """One effect row with an animated enable toggle and a 0--200 strength slider."""
 
     config_changed = Signal(dict)
     strength_changed = Signal(int)
@@ -216,12 +213,21 @@ class EffectControl(QWidget):
         self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.value_label.setAccessibleName(f"{spec.label} strength value")
 
-        layout = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(10)
-        layout.addWidget(self.toggle, 1)
-        layout.addWidget(self.strength_slider, 2)
-        layout.addWidget(self.value_label)
+        layout.setSpacing(6)
+        self._control_layout = layout
+        self._compact = False
+        toggle_row = QHBoxLayout()
+        toggle_row.setContentsMargins(0, 0, 0, 0)
+        toggle_row.setSpacing(10)
+        toggle_row.addWidget(self.toggle, 1)
+        toggle_row.addWidget(self.value_label)
+        layout.addLayout(toggle_row)
+        slider_row = QHBoxLayout()
+        slider_row.setContentsMargins(0, 0, 0, 0)
+        slider_row.addWidget(self.strength_slider, 1)
+        layout.addLayout(slider_row)
         self.setAccessibleName(f"{spec.label} effect control")
         self.setStyleSheet(
             "EffectControl { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
@@ -258,6 +264,23 @@ class EffectControl(QWidget):
     def strength(self, value: int) -> None:
         self.strength_slider.setValue(max(0, min(200, int(value))))
 
+    def set_compact(self, compact: bool) -> None:
+        self._compact = bool(compact)
+        margins = (5, 2, 5, 2) if self._compact else (10, 6, 10, 6)
+        self._control_layout.setContentsMargins(*margins)
+        self._control_layout.setSpacing(2 if self._compact else 6)
+        self.toggle.setMinimumHeight(24 if self._compact else 28)
+        self.strength_slider.setMinimumWidth(90 if self._compact else 125)
+        self.value_label.setMinimumWidth(40 if self._compact else 44)
+        self.updateGeometry()
+
+    def set_enabled(self, enabled: bool, *, emit: bool = True) -> None:
+        self.toggle.blockSignals(not emit)
+        self.toggle.setChecked(bool(enabled))
+        self.toggle.blockSignals(False)
+        if not emit:
+            self.toggle._animate_to(bool(enabled))
+
     def effect_state(self) -> dict[str, bool | int]:
         return {"enabled": self.toggle.isChecked(), "strength": self.strength}
 
@@ -283,4 +306,33 @@ class EffectControl(QWidget):
         self.state_changed.emit(self.effect_state())
 
 
-__all__ = ["AnimatedToggle", "EffectControl"]
+class EffectGrid(QWidget):
+    """縦長を抑えた2列の効果一覧。個別操作は EffectControl のまま利用する。"""
+
+    def __init__(self, parent: QWidget | None = None, *, columns: int = 2) -> None:
+        super().__init__(parent)
+        self._columns = max(1, int(columns))
+        self._controls: dict[str, EffectControl] = {}
+        self._layout = QGridLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setHorizontalSpacing(6)
+        self._layout.setVerticalSpacing(3)
+        for column in range(self._columns):
+            self._layout.setColumnStretch(column, 1)
+
+    @property
+    def controls(self) -> Mapping[str, EffectControl]:
+        return self._controls
+
+    def add_control(self, control: EffectControl) -> None:
+        control.set_compact(True)
+        index = len(self._controls)
+        self._controls[control.spec.key] = control
+        self._layout.addWidget(control, index // self._columns, index % self._columns)
+
+    def set_all_enabled(self, enabled: bool, *, emit: bool = False) -> None:
+        for control in self._controls.values():
+            control.set_enabled(enabled, emit=emit)
+
+
+__all__ = ["AnimatedToggle", "EffectControl", "EffectGrid"]

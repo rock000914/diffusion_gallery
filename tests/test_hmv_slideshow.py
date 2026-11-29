@@ -211,6 +211,29 @@ class SlideSchedulerTests(unittest.TestCase):
         self.assertEqual(event_times[0], [1.0, 2.0, 3.0, 4.0, 5.0])
         self.assertEqual(event_times[1], event_times[0])
 
+    def test_delayed_timer_ticks_do_not_accumulate_processing_delay(self):
+        scheduler = SlideScheduler(SyncMode.TIMER, interval_ms=1000)
+        scheduler.update(None, now=0.0)
+        self.assertIsNotNone(scheduler.update(None, now=1.1))
+        self.assertIsNotNone(scheduler.update(None, now=2.0))
+        self.assertIsNone(scheduler.update(None, now=2.999))
+        self.assertIsNotNone(scheduler.update(None, now=3.0))
+        self.assertIsNotNone(scheduler.update(None, now=5.2))
+        self.assertIsNone(scheduler.update(None, now=6.199))
+        self.assertIsNotNone(scheduler.update(None, now=6.2))
+
+    def test_configure_interval_reanchors_timer_without_immediate_event(self):
+        scheduler = SlideScheduler(SyncMode.TIMER, interval_ms=1000)
+        scheduler.update(None, now=0.0)
+        self.assertIsNone(scheduler.update(None, now=0.9))
+        scheduler.configure(interval_ms=2000)
+        self.assertIsNone(scheduler.update(None, now=0.9))
+        self.assertIsNone(scheduler.update(None, now=1.0))
+        self.assertIsNone(scheduler.update(None, now=2.899))
+        self.assertIsNotNone(scheduler.update(None, now=2.9))
+        self.assertIsNone(scheduler.update(None, now=4.899))
+        self.assertIsNotNone(scheduler.update(None, now=4.9))
+
     def test_pause_uses_timer_and_resume_reanchors_without_immediate_event(self):
         scheduler = SlideScheduler(SyncMode.BEAT, interval_ms=1000)
         scheduler.update(beat_snapshot(0, 0.0), now=0.0)

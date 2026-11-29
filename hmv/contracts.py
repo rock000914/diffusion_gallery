@@ -28,6 +28,22 @@ class MusicEventKind(str, Enum):
     BREAKDOWN = "breakdown"
 
 
+SPECTRUM_BIN_COUNT = 24
+PULSE_ORIGINS = ("center", "top", "bottom", "left", "right")
+
+
+def normalize_pulse_origin(value: object) -> str:
+    origin = str(value or "center").strip().lower()
+    return origin if origin in PULSE_ORIGINS else "center"
+
+
+def pulse_origin_xy(width: float, height: float, value: object) -> tuple[float, float]:
+    origin = normalize_pulse_origin(value)
+    x = 0.0 if origin == "left" else width if origin == "right" else width * 0.5
+    y = 0.0 if origin == "top" else height if origin == "bottom" else height * 0.5
+    return x, y
+
+
 class SlideDirection(IntEnum):
     PREVIOUS = -1
     NEXT = 1
@@ -52,6 +68,7 @@ class AudioSnapshot:
     bass: float = 0.0
     mid: float = 0.0
     high: float = 0.0
+    spectrum: tuple[float, ...] = ()
     onset: float = 0.0
     beat: float = 0.0
     bpm: float = 0.0
@@ -72,6 +89,8 @@ class AudioSnapshot:
         for name in ("rms", "sub_bass", "bass", "mid", "high", "onset", "beat",
                      "section_strength", "drop_intensity"):
             object.__setattr__(self, name, _clamp(getattr(self, name), 0.0, 1.0))
+        object.__setattr__(self, "spectrum", tuple(_clamp(value, 0.0, 1.0)
+                                                   for value in self.spectrum))
         object.__setattr__(self, "bpm", _clamp(self.bpm, 0.0, 300.0))
         object.__setattr__(self, "beat_index", max(-1, int(self.beat_index)))
         object.__setattr__(self, "bar_index", max(-1, int(self.bar_index)))
@@ -140,7 +159,8 @@ EFFECT_SPECS: tuple[EffectSpec, ...] = (
                legacy_config_keys=("ss_reactive_ripple",)),
     EffectSpec("particles", "ss_reactive_particles", "パーティクル", "existing", False),
     EffectSpec("flash", "ss_reactive_flash", "安全フラッシュ", "existing", False),
-    EffectSpec("color_rotation", "ss_reactive_edm", "EDMカラー切替", "existing"),
+    EffectSpec("color_rotation", "ss_reactive_color_rotation", "EDMカラー切替", "existing",
+               legacy_config_keys=("ss_reactive_edm",)),
     EffectSpec("bass_shockwave", "ss_reactive_bass_shockwave", "低域衝撃波", "p1"),
     EffectSpec("rgb_glitch", "ss_reactive_rgb_glitch", "RGBグリッチ", "p1", False),
     EffectSpec("spectrum", "ss_reactive_spectrum", "音声スペクトラム", "p1", False),
@@ -169,6 +189,9 @@ class EffectContext:
     device_pixel_ratio: float = 1.0
     enabled: Mapping[str, bool] = field(default_factory=dict)
     strengths: Mapping[str, float] = field(default_factory=dict)
+    sequence_mode: bool = False
+    sequence_index: int = 0
+    pulse_origin: str = "center"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "elapsed_ms", max(0.0, float(self.elapsed_ms)))
@@ -178,11 +201,18 @@ class EffectContext:
         object.__setattr__(self, "device_pixel_ratio", _clamp(self.device_pixel_ratio, 0.5, 4.0))
         object.__setattr__(self, "enabled", MappingProxyType(dict(self.enabled)))
         object.__setattr__(self, "strengths", MappingProxyType(dict(self.strengths)))
+        object.__setattr__(self, "sequence_index", max(0, int(self.sequence_index)))
+        object.__setattr__(self, "pulse_origin", normalize_pulse_origin(self.pulse_origin))
 
     def effect_enabled(self, key: str) -> bool:
         spec = EFFECT_SPEC_BY_KEY.get(key)
         default = spec.default_enabled if spec is not None else False
-        return bool(self.enabled.get(key, default))
+        enabled = bool(self.enabled.get(key, default))
+        if not enabled or not self.sequence_mode:
+            return enabled
+        checked = [candidate.key for candidate in EFFECT_SPECS
+                   if bool(self.enabled.get(candidate.key, candidate.default_enabled))]
+        return bool(checked) and key == checked[self.sequence_index % len(checked)]
 
     def strength(self, key: str) -> float:
         spec = EFFECT_SPEC_BY_KEY.get(key)

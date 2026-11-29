@@ -1,5 +1,6 @@
 import unittest
 
+from hmv.config import get_effect_setting, normalize_effect_config, set_effect_setting
 from hmv.contracts import (
     EFFECT_SPEC_BY_KEY,
     EFFECT_SPECS,
@@ -9,8 +10,11 @@ from hmv.contracts import (
     MusicEvent,
     MusicEventKind,
     ProgressUpdate,
+    SPECTRUM_BIN_COUNT,
     SlidePlan,
     SlideSource,
+    normalize_pulse_origin,
+    pulse_origin_xy,
 )
 
 
@@ -24,6 +28,7 @@ class HmvContractTests(unittest.TestCase):
             sub_bass=-1.0,
             bpm=999.0,
             beat_phase=1.5,
+            spectrum=(2.0, -1.0),
             section=HmvSection.DROP,
         )
         self.assertEqual(snapshot.position_ms, 4000)
@@ -32,6 +37,8 @@ class HmvContractTests(unittest.TestCase):
         self.assertEqual(snapshot.sub_bass, 0.0)
         self.assertEqual(snapshot.bpm, 300.0)
         self.assertEqual(snapshot.beat_phase, 1.0)
+        self.assertEqual(snapshot.spectrum, (1.0, 0.0))
+        self.assertEqual(SPECTRUM_BIN_COUNT, 24)
         self.assertTrue(snapshot.is_drop)
         self.assertGreaterEqual(snapshot.energy, 0.0)
         self.assertLessEqual(snapshot.energy, 1.0)
@@ -51,6 +58,18 @@ class HmvContractTests(unittest.TestCase):
         self.assertEqual(EFFECT_SPEC_BY_KEY["distortion_ripple"].legacy_config_keys,
                          ("ss_reactive_ripple",))
 
+    def test_color_rotation_migrates_legacy_edm_without_sharing_its_toggle(self):
+        config = {"ss_reactive_edm": True, "ss_reactive_edm_strength": 170}
+        migrated = get_effect_setting(config, "color_rotation")
+        self.assertTrue(migrated.enabled)
+        self.assertEqual(migrated.strength, 170)
+        set_effect_setting(config, "color_rotation", enabled=False, strength=90)
+        self.assertFalse(get_effect_setting(config, "color_rotation").enabled)
+        self.assertTrue(config["ss_reactive_edm"])
+        self.assertEqual(config["ss_reactive_edm_strength"], 170)
+        self.assertEqual(get_effect_setting(config, "color_rotation").strength, 90)
+        self.assertIn("ss_reactive_color_rotation", normalize_effect_config(config))
+
     def test_effect_context_supports_independent_strength_up_to_200_percent(self):
         context = EffectContext(
             intensity=2.0,
@@ -62,6 +81,27 @@ class HmvContractTests(unittest.TestCase):
         self.assertFalse(context.effect_enabled("warp_tunnel"))
         self.assertEqual(context.scaled_strength("outline"), 3.0)
         self.assertEqual(context.scaled_strength("rgb_glitch"), 4.0)
+
+    def test_pulse_origins_cover_all_edges_and_normalize_invalid_values(self):
+        expected = {
+            "center": (80.0, 50.0), "top": (80.0, 0.0),
+            "bottom": (80.0, 100.0), "left": (0.0, 50.0), "right": (160.0, 50.0),
+        }
+        for origin, point in expected.items():
+            self.assertEqual(pulse_origin_xy(160, 100, origin), point)
+            self.assertEqual(EffectContext(pulse_origin=origin).pulse_origin, origin)
+        self.assertEqual(normalize_pulse_origin("invalid"), "center")
+        self.assertEqual(EffectContext(pulse_origin=None).pulse_origin, "center")
+
+    def test_sequence_mode_selects_one_checked_effect_per_slide(self):
+        enabled = {spec.key: spec.key in {"kick_pulse", "glow", "beat_zoom"}
+                   for spec in EFFECT_SPECS}
+        for index, expected in enumerate(("kick_pulse", "glow", "beat_zoom", "kick_pulse")):
+            context = EffectContext(enabled=enabled, sequence_mode=True, sequence_index=index)
+            self.assertEqual([key for key in enabled if context.effect_enabled(key)], [expected])
+        simultaneous = EffectContext(enabled=enabled)
+        self.assertTrue(all(simultaneous.effect_enabled(key) for key in enabled
+                            if enabled[key]))
 
     def test_slide_plan_preserves_sources_and_generation(self):
         plan = SlidePlan((SlideSource("a.png", safety="sfw"),

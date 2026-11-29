@@ -3,11 +3,14 @@ from __future__ import annotations
 import math
 
 from PIL import Image, ImageFilter
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene
 
 from .contracts import EffectContext, MusicEvent, MusicEventKind
+
+
+_MAX_RENDER_EDGE = 896
 
 
 def _channel_pixmap(source: QPixmap, color: QColor) -> QPixmap:
@@ -45,8 +48,15 @@ def _aura_pixmap(source: QPixmap, color: QColor) -> QPixmap:
 class P2EffectRenderer:
     def __init__(self, scene: QGraphicsScene) -> None:
         self._scene = scene
+        self._disposed = False
+        self._visuals_suspended = False
         self._source = QPixmap()
+        self._display = QPixmap()
+        self._display_pos = QPointF()
+        self._display_scale = 1.0
         self._rect = QRectF()
+        self._channels_ready = False
+        self._aura_ready = False
         self._view_scale = 1.0
         self._elapsed = 0.0
         self._arc_energy = 0.0
@@ -85,25 +95,77 @@ class P2EffectRenderer:
         return self._view_scale
 
     def set_source_pixmap(self, pixmap: QPixmap, presentation_rect: QRectF) -> None:
+        if self._disposed:
+            return
         self.reset()
         self._source = QPixmap(pixmap)
         self._rect = QRectF(presentation_rect)
+        self._channels_ready = False
+        self._aura_ready = False
+        for item in (*self._prism_items, self._aura):
+            item.setPixmap(QPixmap())
         if self._source.isNull() or self._rect.isEmpty():
+            self._source = QPixmap()
+            self._display = QPixmap()
+            self._display_pos = QPointF()
+            self._display_scale = 1.0
+            for item in (*self._prism_items, self._aura):
+                item.setScale(1.0)
+            return
+        presentation_size = self._source.size().scaled(
+            QSize(max(1, round(self._rect.width())), max(1, round(self._rect.height()))),
+            Qt.AspectRatioMode.KeepAspectRatio,
+        )
+        render_scale = min(1.0, _MAX_RENDER_EDGE / max(presentation_size.width(),
+                                                       presentation_size.height(), 1))
+        size = QSize(max(1, round(presentation_size.width() * render_scale)),
+                     max(1, round(presentation_size.height() * render_scale)))
+        self._display = self._source.scaled(
+            size, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._source = QPixmap()
+        self._display_scale = presentation_size.width() / max(1, self._display.width())
+        self._display_pos = self._rect.center() - QPointF(presentation_size.width() / 2.0,
+                                                          presentation_size.height() / 2.0)
+        for item in self._prism_items:
+            item.setPos(self._display_pos)
+            item.setScale(self._display_scale)
+            item.setZValue(52.0)
+        self._aura.setTransformOriginPoint(QPointF(self._display.width() / 2.0,
+                                                   self._display.height() / 2.0))
+        self._aura.setPos(self._rect.center() - QPointF(self._display.width() / 2.0,
+                                                        self._display.height() / 2.0))
+        self._aura.setScale(self._display_scale)
+        self._flash.setRect(self._rect)
+
+    def _ensure_channels(self) -> None:
+        if self._channels_ready or self._display.isNull():
             return
         colors = (QColor(255, 45, 105), QColor(35, 245, 255), QColor(185, 85, 255))
         for item, color in zip(self._prism_items, colors):
-            item.setPixmap(_channel_pixmap(self._source, color))
-            item.setPos(self._rect.topLeft())
-            item.setZValue(52.0)
-        self._aura.setPixmap(_aura_pixmap(self._source, QColor(55, 225, 255)))
-        self._aura.setTransformOriginPoint(QPointF(self._source.width() / 2.0,
-                                                   self._source.height() / 2.0))
-        self._aura.setPos(self._rect.center() - QPointF(self._rect.width() * 0.54,
-                                                        self._rect.height() * 0.54))
-        self._flash.setRect(self._rect)
+            item.setPixmap(_channel_pixmap(self._display, color))
+        self._channels_ready = True
+
+    def _ensure_aura(self) -> None:
+        if self._aura_ready or self._display.isNull():
+            return
+        self._aura.setPixmap(_aura_pixmap(self._display, QColor(55, 225, 255)))
+        self._aura_ready = True
+
+    def set_visuals_suspended(self, suspended: bool) -> None:
+        if self._disposed:
+            return
+        value = bool(suspended)
+        if value == self._visuals_suspended:
+            return
+        self._visuals_suspended = value
+        self.reset()
 
     def update(self, context: EffectContext, events: tuple[MusicEvent, ...] = (),
                dt_ms: float = 16.0) -> None:
+        if self._disposed or self._visuals_suspended:
+            return
         dt = max(0.0, min(100.0, float(dt_ms))) / 1000.0
         self._elapsed += dt
         beat_event = any(event.kind in {MusicEventKind.BEAT, MusicEventKind.DOWNBEAT,
@@ -172,6 +234,8 @@ class P2EffectRenderer:
 
     def _update_prism(self, context: EffectContext, strength: float, triggered: bool) -> None:
         active = context.effect_enabled("prism_distortion") and strength > 0.0 and not self._rect.isEmpty()
+        if active:
+            self._ensure_channels()
         amount = max(context.snapshot.onset, context.snapshot.high * 0.55,
                      1.0 if triggered else 0.0)
         for index, item in enumerate(self._prism_items):
@@ -180,7 +244,7 @@ class P2EffectRenderer:
                 continue
             direction = -1.0 if index == 0 else 1.0
             offset = direction * (2.0 + 10.0 * amount) * (index + 1) * min(2.0, strength)
-            item.setPos(self._rect.topLeft() + QPointF(offset, 0))
+            item.setPos(self._display_pos + QPointF(offset, 0))
             item.setOpacity(min(0.32, amount * 0.22 * strength))
 
     def _update_vortex(self, context: EffectContext, strength: float, dt: float) -> None:
@@ -221,11 +285,13 @@ class P2EffectRenderer:
             item.show()
 
     def _update_aura(self, context: EffectContext, strength: float) -> None:
+        if context.effect_enabled("energy_aura") and strength > 0.0:
+            self._ensure_aura()
         visible = context.effect_enabled("energy_aura") and strength > 0.0 and not self._aura.pixmap().isNull()
         self._aura.setVisible(visible)
         if visible:
             pulse = 1.0 + context.snapshot.bass * 0.025 * min(2.0, strength)
-            self._aura.setScale(pulse)
+            self._aura.setScale(self._display_scale * pulse)
             self._aura.setOpacity(min(0.75, (0.14 + context.snapshot.bass * 0.45) * strength))
 
     def _update_flash(self, context: EffectContext, strength: float) -> None:
@@ -235,6 +301,8 @@ class P2EffectRenderer:
             self._flash.setOpacity(min(0.16, self._flash_energy * 0.16 * strength))
 
     def reset(self) -> None:
+        if self._disposed:
+            return
         self._elapsed = 0.0
         self._arc_energy = 0.0
         self._flash_energy = 0.0
@@ -243,6 +311,9 @@ class P2EffectRenderer:
             item.setOpacity(0.0)
 
     def dispose(self) -> None:
+        if self._disposed:
+            return
+        self._disposed = True
         for item in self._items:
             self._scene.removeItem(item)
         for name in ("_ring", "_ring_inner", "_arc", "_vortex", "_aura", "_flash"):
@@ -251,3 +322,8 @@ class P2EffectRenderer:
         self._scanlines = ()
         self._items = ()
         self._source = QPixmap()
+        self._display = QPixmap()
+        self._display_pos = QPointF()
+        self._display_scale = 1.0
+        self._channels_ready = False
+        self._aura_ready = False

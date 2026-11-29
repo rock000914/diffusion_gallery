@@ -15,6 +15,7 @@ from hmv.audio import (
     AudioAnalysisCancelled,
     AudioAnalysisEngine,
     AudioAnalysisError,
+    AudioAnalysisResult,
     AudioFeatureAnalyzer,
 )
 from hmv.contracts import AudioSnapshot, HmvSection, MusicEventKind, ProgressUpdate
@@ -92,6 +93,36 @@ def build_up_drop_track() -> np.ndarray:
     return audio.astype(np.float32)
 
 
+def local_tempo_medley_track() -> tuple[np.ndarray, list[float]]:
+    duration = 180.0
+    count = int(duration * SAMPLE_RATE)
+    time = np.arange(count, dtype=np.float64) / SAMPLE_RATE
+    audio = 0.008 * np.sin(2.0 * math.pi * 220.0 * time)
+    kicks: list[float] = []
+    for start, bpm, phase in (
+        (0.0, 120.0, 0.0),
+        (60.0, 136.0, 0.19),
+        (120.0, 143.55, 0.07),
+    ):
+        for at in np.arange(start + phase, start + 60.0, 60.0 / bpm):
+            add_kick(audio, float(at), amplitude=0.42)
+            kicks.append(float(at))
+    return audio.astype(np.float32), kicks
+
+
+def phase_reset_track() -> tuple[np.ndarray, list[float]]:
+    duration = 130.0
+    count = int(duration * SAMPLE_RATE)
+    time = np.arange(count, dtype=np.float64) / SAMPLE_RATE
+    audio = 0.008 * np.sin(2.0 * math.pi * 220.0 * time)
+    kicks: list[float] = []
+    for start, phase in ((0.0, 0.0), (60.0, 0.19)):
+        for at in np.arange(start + phase, start + 60.0, 0.5):
+            add_kick(audio, float(at), amplitude=0.42)
+            kicks.append(float(at))
+    return audio.astype(np.float32), kicks
+
+
 class HmvAudioTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="hmv-audio-test-")
@@ -131,6 +162,242 @@ class HmvAudioTests(unittest.TestCase):
             kick_snapshot.rms, kick_snapshot.sub_bass, kick_snapshot.bass,
             kick_snapshot.mid, kick_snapshot.high, kick_snapshot.onset, kick_snapshot.beat,
         )))
+
+    def test_tempo_does_not_collapse_to_half_or_double_time(self):
+        for bpm in (60.0, 80.0, 128.0, 143.55, 150.0):
+            with self.subTest(bpm=bpm):
+                path = self.write_audio(f"tempo-{bpm:g}.wav", beat_track(duration=6.0, bpm=bpm))
+                result = self.analyzer().analyze(path)
+                self.assertAlmostEqual(result.bpm, bpm, delta=max(2.0, bpm * 0.025))
+
+    def test_leading_and_trailing_beats_are_preserved(self):
+        bpm = 143.55
+        path = self.write_audio("boundary-beats.wav", beat_track(duration=6.0, bpm=bpm))
+        result = self.analyzer().analyze(path)
+        expected = np.arange(0.0, 6.0, 60.0 / bpm)
+        self.assertLess(float(result.beat_times[0]), 0.050)
+        self.assertLess(float(np.min(np.abs(expected - result.beat_times[-1]))), 0.050)
+        self.assertLess(float(result.beat_times[-1]), float(expected[-1]) + 0.050)
+
+    def test_local_tempo_and_phase_map_survive_medley_boundaries(self):
+        audio, kicks = local_tempo_medley_track()
+        path = self.write_audio("local-medley.wav", audio)
+        progress: list[ProgressUpdate] = []
+        result = self.analyzer().analyze(
+            path, progress_callback=progress.append, priority_position_ms=145_000,
+        )
+        for position, expected_bpm in ((30.0, 120.0), (90.0, 136.0), (150.0, 143.55)):
+            with self.subTest(position=position):
+                snapshot = result.snapshot(position * 1000.0)
+                self.assertAlmostEqual(snapshot.bpm, expected_bpm, delta=2.5)
+                true_beats = np.asarray([at for at in kicks if at >= position])
+                observed = result.beat_times[result.beat_times >= position][:8]
+                for beat_time in observed:
+                    self.assertLess(float(np.min(np.abs(true_beats - beat_time))), 0.050)
+        self.assertGreaterEqual(len(result.tempo_regions), 3)
+        local_updates = [update.message for update in progress if update.stage == "local_beats"]
+        self.assertTrue(local_updates)
+        self.assertIn("priority 145s", local_updates[0])
+        cached = self.analyzer().analyze(path)
+        self.assertTrue(cached.from_cache)
+        np.testing.assert_array_equal(result.beat_times, cached.beat_times)
+        np.testing.assert_array_equal(result.beat_numbers, cached.beat_numbers)
+        np.testing.assert_array_equal(result.beat_bpms, cached.beat_bpms)
+        alternate = AudioFeatureAnalyzer(self.cache_dir, use_cache=False).analyze(
+            path, priority_position_ms=35_000)
+        np.testing.assert_array_equal(result.beat_times, alternate.beat_times)
+        np.testing.assert_array_equal(result.beat_numbers, alternate.beat_numbers)
+        np.testing.assert_array_equal(result.beat_bpms, alternate.beat_bpms)
+
+    def test_same_bpm_phase_reset_reanchors_without_tempo_change(self):
+        audio, kicks = phase_reset_track()
+        path = self.write_audio("phase-reset.wav", audio)
+        result = self.analyzer().analyze(path, priority_position_ms=90_000)
+        self.assertAlmostEqual(result.bpm, 120.0, delta=2.0)
+        self.assertTrue(np.all(np.diff(result.beat_times) > 0.0))
+        true_beats = np.asarray([at for at in kicks if at >= 65.0])
+        observed = result.beat_times[
+            (result.beat_times >= 65.0) & (result.beat_times < 90.0)]
+        self.assertGreaterEqual(observed.size, 40)
+        for beat_time in observed:
+            self.assertLess(float(np.min(np.abs(true_beats - beat_time))), 0.050)
+        self.assertAlmostEqual(result.snapshot(75_000).bpm, 120.0, delta=2.0)
+        self.assertLess(float(result.beat_times[-1]), float(max(kicks)) + 0.55)
+
+    def test_dynamic_tracker_rejects_beat_count_above_sanity_limit(self):
+        count = 200
+        pulse = np.zeros(count, dtype=np.float32)
+        pulse[::8] = 1.0
+        bpm_curve = np.full(count, 120.0, dtype=np.float64)
+        frames = self.analyzer()._dynamic_beat_frames(
+            pulse, 0.023, bpm_curve, None, lambda: None, maximum_beats=4,
+        )
+        self.assertEqual(frames.size, 0)
+
+    def test_anchor_switch_from_fast_to_slow_tempo_is_strictly_monotonic(self):
+        duration = 60.0
+        count = int(duration * SAMPLE_RATE)
+        time = np.arange(count, dtype=np.float64) / SAMPLE_RATE
+        audio = 0.008 * np.sin(2.0 * math.pi * 220.0 * time)
+        for start, bpm in ((0.0, 200.0), (30.0, 60.0)):
+            for at in np.arange(start, start + 30.0, 60.0 / bpm):
+                add_kick(audio, float(at), amplitude=0.42)
+        path = self.write_audio("tempo-drop.wav", audio.astype(np.float32))
+        result = self.analyzer().analyze(path, priority_position_ms=30_000)
+        self.assertTrue(np.all(np.diff(result.beat_times) > 0.0))
+        self.assertGreaterEqual(result.beat_times.size, 80)
+
+    def test_priority_changes_order_but_not_analysis_result(self):
+        audio, _ = local_tempo_medley_track()
+        path = self.write_audio("priority-independent.wav", audio)
+        baseline = AudioFeatureAnalyzer(self.cache_dir, use_cache=False).analyze(path)
+        for priority in (30_000, 90_000, 150_000):
+            with self.subTest(priority_ms=priority):
+                actual = AudioFeatureAnalyzer(self.cache_dir, use_cache=False).analyze(
+                    path, priority_position_ms=priority,
+                )
+                for name in (
+                    "frame_times", "rms", "sub_bass", "bass", "mid", "high", "spectrum",
+                    "onset", "beat", "beat_index", "bar_index", "beat_phase", "bar_phase",
+                    "section_ids", "section_strength", "drop_intensity", "beat_times",
+                    "beat_numbers", "beat_bpms",
+                ):
+                    np.testing.assert_array_equal(getattr(actual, name), getattr(baseline, name))
+                self.assertEqual(actual.tempo_regions, baseline.tempo_regions)
+                self.assertEqual(actual.events, baseline.events)
+                self.assertEqual(actual.analyzed_ranges, baseline.analyzed_ranges)
+                for actual_anchor, baseline_anchor in zip(actual.local_anchors, baseline.local_anchors):
+                    np.testing.assert_array_equal(actual_anchor, baseline_anchor)
+
+    def test_phase_only_resets_do_not_drop_beats(self):
+        duration = 60.0
+        count = int(duration * SAMPLE_RATE)
+        time = np.arange(count, dtype=np.float64) / SAMPLE_RATE
+        for shift in (0.070, 0.100, 0.140, 0.180, 0.220):
+            with self.subTest(shift_ms=round(shift * 1000)):
+                audio = 0.008 * np.sin(2.0 * math.pi * 220.0 * time)
+                kicks = np.concatenate((
+                    np.arange(0.0, 30.0, 0.5),
+                    np.arange(30.0 + shift, duration, 0.5),
+                ))
+                for at in kicks:
+                    add_kick(audio, float(at), amplitude=0.42)
+                path = self.write_audio(f"phase-{shift:.3f}.wav", audio.astype(np.float32))
+                result = self.analyzer().analyze(path)
+                observed = result.beat_times[(result.beat_times >= 30.0) & (result.beat_times < 60.0)]
+                self.assertGreaterEqual(observed.size, 55)
+                self.assertTrue(np.all(np.diff(result.beat_times) > 0.0))
+
+    def test_snapshot_bpm_switches_at_tempo_boundaries(self):
+        frame_times = np.linspace(0.0, 130.0, 651, dtype=np.float64)
+        vector = lambda value: np.full(frame_times.shape, value, dtype=np.float32)
+        beat_times = np.concatenate((
+            np.arange(0.0, 60.0, 1.0),
+            np.arange(60.0, 120.0, 0.5),
+            np.arange(120.0, 130.0, 60.0 / 143.55),
+        ))
+        beat_bpms = np.concatenate((
+            np.full(60, 60.0), np.full(120, 120.0),
+            np.full(beat_times.size - 180, 143.55),
+        ))
+        result = AudioAnalysisResult(
+            duration_ms=130_000, sample_rate=SAMPLE_RATE, frame_times=frame_times,
+            rms=vector(0), sub_bass=vector(0), bass=vector(0), mid=vector(0),
+            high=vector(0), spectrum=np.zeros((frame_times.size, 24), dtype=np.float32),
+            onset=vector(0), beat=vector(0), beat_index=vector(0), bar_index=vector(0),
+            beat_phase=vector(0), bar_phase=vector(0), section_ids=vector(0),
+            section_strength=vector(0), drop_intensity=vector(0), bpm=60.0,
+            beat_origin_seconds=0.0, beats_per_bar=4, bar_offset=0,
+            beat_times=beat_times, beat_numbers=np.arange(beat_times.size),
+            beat_bpms=beat_bpms, events=(),
+        )
+        for position, expected in ((59_999, 60.0), (60_000, 120.0),
+                                   (119_999, 120.0), (120_000, 143.55)):
+            with self.subTest(position_ms=position):
+                self.assertAlmostEqual(result.snapshot(position).bpm, expected, delta=0.01)
+
+    def test_priority_partial_result_is_cached_and_resumed(self):
+        audio, _ = local_tempo_medley_track()
+        path = self.write_audio("partial-medley.wav", audio)
+        cancel_event = threading.Event()
+        partials: list[AudioAnalysisResult] = []
+
+        def stop_after_partial(result: AudioAnalysisResult) -> None:
+            partials.append(result)
+            cancel_event.set()
+
+        with self.assertRaises(AudioAnalysisCancelled):
+            self.analyzer().analyze(
+                path, priority_position_ms=145_000,
+                result_callback=stop_after_partial, cancel_event=cancel_event,
+            )
+        self.assertEqual(len(partials), 1)
+        partial = partials[0]
+        self.assertFalse(partial.complete)
+        self.assertTrue(any(start <= 130.0 and end >= 180.0
+                            for start, end in partial.analyzed_ranges))
+        self.assertIsNotNone(partial.local_anchors)
+        self.assertTrue(np.all(partial.local_anchors[3][partial.local_anchors[0] >= 130.0]))
+
+        resumed: list[AudioAnalysisResult] = []
+        result = self.analyzer().analyze(
+            path, priority_position_ms=35_000, result_callback=resumed.append,
+        )
+        self.assertTrue(result.complete)
+        self.assertEqual(result.analyzed_ranges, ((0.0, 180.0),))
+        self.assertTrue(resumed)
+        self.assertTrue(resumed[0].from_cache)
+        self.assertFalse(resumed[0].complete)
+        self.assertTrue(all(result.local_anchors[3]))
+
+    def test_dense_onset_subdivision_overrides_slow_low_frequency_modulation(self):
+        frame_dt = 0.023
+        count = 5000
+        onset = np.zeros(count, dtype=np.float32)
+        low_flux = np.zeros(count, dtype=np.float32)
+        for at in np.arange(0.0, count * frame_dt, 0.207):
+            onset[int(round(at / frame_dt))] = 1.0
+        for at in np.arange(0.0, count * frame_dt, 0.759):
+            low_flux[int(round(at / frame_dt))] = 1.0
+        bpm, _, _, _ = self.analyzer()._estimate_tempo(
+            onset, low_flux, frame_dt, None, lambda: None
+        )
+        self.assertAlmostEqual(bpm, 144.92753623188406, delta=1.0)
+
+    def test_offbeat_hats_do_not_double_the_kick_tempo(self):
+        audio = beat_track(duration=8.0, bpm=80.0)
+        for at in np.arange(0.375, 8.0, 0.75):
+            start = int(round(at * SAMPLE_RATE))
+            length = min(int(0.018 * SAMPLE_RATE), audio.size - start)
+            click_time = np.arange(length) / SAMPLE_RATE
+            audio[start:start + length] += (
+                0.06 * np.exp(-click_time / 0.004)
+                * np.random.default_rng(int(at * 1000)).standard_normal(length)
+            )
+        path = self.write_audio("offbeat-hats.wav", audio.astype(np.float32))
+        result = self.analyzer().analyze(path)
+        self.assertAlmostEqual(result.bpm, 80.0, delta=2.0)
+
+    def test_spectrum_uses_measured_frequency_bins(self):
+        duration = 3.0
+        count = int(duration * SAMPLE_RATE)
+        time = np.arange(count, dtype=np.float64) / SAMPLE_RATE
+        audio = np.zeros(count, dtype=np.float32)
+        audio[:SAMPLE_RATE] = 0.35 * np.sin(2.0 * math.pi * 55.0 * time[:SAMPLE_RATE])
+        audio[SAMPLE_RATE:2 * SAMPLE_RATE] = 0.35 * np.sin(
+            2.0 * math.pi * 1000.0 * time[SAMPLE_RATE:2 * SAMPLE_RATE])
+        audio[2 * SAMPLE_RATE:] = 0.35 * np.sin(
+            2.0 * math.pi * 6000.0 * time[2 * SAMPLE_RATE:])
+        path = self.write_audio("spectrum.wav", audio)
+        result = self.analyzer().analyze(path)
+        self.assertEqual(result.spectrum.shape, (result.frame_times.size, 24))
+        low = result.snapshot(500)
+        middle = result.snapshot(1500)
+        high = result.snapshot(2500)
+        self.assertLess(int(np.argmax(low.spectrum)), int(np.argmax(middle.spectrum)))
+        self.assertLess(int(np.argmax(middle.spectrum)), int(np.argmax(high.spectrum)))
+        self.assertTrue(all(0.0 <= value <= 1.0 for value in high.spectrum))
+        self.assertGreater(max(high.spectrum), 0.8)
 
     def test_build_up_pre_drop_drop_and_breakdown_are_combined(self):
         path = self.write_audio("build-drop.wav", build_up_drop_track())
@@ -215,6 +482,16 @@ class HmvAudioTests(unittest.TestCase):
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
         third = self.analyzer().analyze(path)
         self.assertFalse(third.from_cache)
+
+    def test_corrupt_cache_is_reanalyzed(self):
+        path = self.write_audio("corrupt-cache.wav", beat_track(duration=2.0))
+        first = self.analyzer().analyze(path)
+        self.assertFalse(first.from_cache)
+        cache_path = next(self.cache_dir.glob("hmv-audio-*.npz"))
+        cache_path.write_bytes(b"not a zip archive")
+        recovered = self.analyzer().analyze(path)
+        self.assertFalse(recovered.from_cache)
+        self.assertEqual(recovered.events, first.events)
 
     def test_cancellation_event_and_engine_cancel(self):
         path = self.write_audio("cancel.wav", beat_track(duration=8.0))

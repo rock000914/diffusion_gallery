@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import math
 import random
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Iterable
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+import numpy as np
+
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QImage,
-    QLinearGradient,
     QPainter,
     QPen,
     QPixmap,
@@ -31,6 +34,8 @@ from hmv.contracts import (
     HmvSection,
     MusicEvent,
     MusicEventKind,
+    SPECTRUM_BIN_COUNT,
+    pulse_origin_xy,
 )
 
 
@@ -51,11 +56,30 @@ _NEON_STOPS = (
     (255, 82, 214),
     (112, 255, 218),
 )
+_NEON_PALETTE_LUT_SIZE = 4096
+_neon_palette_positions = np.linspace(
+    0.0, len(_NEON_STOPS) - 1, _NEON_PALETTE_LUT_SIZE)
+_neon_palette_indices = np.minimum(
+    _neon_palette_positions.astype(np.int32), len(_NEON_STOPS) - 2)
+_neon_palette_blend = (_neon_palette_positions
+                       - _neon_palette_indices)[..., None]
+_neon_palette_starts = np.asarray(_NEON_STOPS[:-1], dtype=np.float64)
+_neon_palette_ends = np.asarray(_NEON_STOPS[1:], dtype=np.float64)
+_NEON_PALETTE_LUT = np.rint(
+    _neon_palette_starts[_neon_palette_indices]
+    + (_neon_palette_ends[_neon_palette_indices]
+       - _neon_palette_starts[_neon_palette_indices]) * _neon_palette_blend
+).astype(np.uint8)
 _MAX_RENDER_EDGE = 896
 _MAX_FLASH_OPACITY = 0.12
 _MIN_FLASH_INTERVAL_S = 0.50
-_MAX_IMAGE_SCALE = 1.05
+_MAX_IMAGE_SCALE = 1.12
 _MAX_PARTICLES = 64
+_NEON_CACHE_MAX = 6
+_neon_cache: OrderedDict[str, tuple[tuple[QImage, ...], tuple[QImage, ...]]] = OrderedDict()
+_neon_cache_lock = threading.Lock()
+_pending_neon_loaders: set[_NeonAssetLoader] = set()
+_pending_neon_lock = threading.Lock()
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -84,54 +108,239 @@ def _tinted_pixmap(source: QPixmap, color: QColor) -> QPixmap:
 def _blur_alpha(mask: QImage, radius: int) -> QImage:
     """Small separable box blur; keeps the neon core itself at one pixel."""
     width, height = mask.width(), mask.height()
+    if width <= 0 or height <= 0:
+        return mask.copy()
+    radius = max(0, int(radius))
     stride = mask.bytesPerLine()
-    source = mask.bits()
-    horizontal = bytearray(stride * height)
-    for y in range(height):
-        row = y * stride
-        total = sum(source[row + x] for x in range(min(radius + 1, width)))
-        for x in range(width):
-            if x > radius:
-                total -= source[row + x - radius - 1]
-            if x > 0 and x + radius < width:
-                total += source[row + x + radius]
-            horizontal[row + x] = total // (2 * radius + 1)
-
-    vertical = bytearray(stride * height)
-    for x in range(width):
-        total = sum(horizontal[y * stride + x]
-                    for y in range(min(radius + 1, height)))
-        for y in range(height):
-            if y > radius:
-                total -= horizontal[(y - radius - 1) * stride + x]
-            if y > 0 and y + radius < height:
-                total += horizontal[(y + radius) * stride + x]
-            vertical[y * stride + x] = total // (2 * radius + 1)
-    return QImage(vertical, width, height, stride, QImage.Format.Format_Alpha8).copy()
+    source = np.frombuffer(mask.bits(), dtype=np.uint8).reshape(
+        height, stride)[:, :width].astype(np.int32)
+    window = radius * 2 + 1
+    horizontal_pad = np.pad(source, ((0, 0), (radius, radius)))
+    horizontal_sum = np.pad(horizontal_pad, ((0, 0), (1, 0))).cumsum(axis=1)
+    horizontal = (horizontal_sum[:, window:] - horizontal_sum[:, :-window]) // window
+    vertical_pad = np.pad(horizontal, ((radius, radius), (0, 0)))
+    vertical_sum = np.pad(vertical_pad, ((1, 0), (0, 0))).cumsum(axis=0)
+    vertical = (vertical_sum[window:, :] - vertical_sum[:-window, :]) // window
+    output = np.zeros((height, stride), dtype=np.uint8)
+    output[:, :width] = vertical.astype(np.uint8)
+    return QImage(output.data, width, height, stride,
+                  QImage.Format.Format_Alpha8).copy()
 
 
 def _tint_mask(mask: QImage, phase: float, opacity: float) -> QPixmap:
     width, height = mask.width(), mask.height()
-    source = mask.bits()
-    image = QImage(width, height, QImage.Format.Format_RGBA8888)
-    image.fill(Qt.GlobalColor.transparent)
-    target = image.bits()
-    stride = image.bytesPerLine()
-    for y in range(height):
-        source_row = y * mask.bytesPerLine()
-        target_row = y * stride
-        for x in range(width):
-            alpha = source[source_row + x]
-            if not alpha:
-                continue
-            color = _neon_color(phase + x / max(1, width) * 0.72
-                                + y / max(1, height) * 0.28)
-            offset = target_row + x * 4
-            target[offset] = color.red()
-            target[offset + 1] = color.green()
-            target[offset + 2] = color.blue()
-            target[offset + 3] = round(alpha * opacity)
+    if width <= 0 or height <= 0:
+        return QPixmap()
+    alpha = np.frombuffer(mask.bits(), dtype=np.uint8).reshape(
+        height, mask.bytesPerLine())[:, :width]
+    x = np.arange(width, dtype=np.float64) / max(1, width) * 0.72
+    y = np.arange(height, dtype=np.float64) / max(1, height) * 0.28
+    position = phase + x[None, :] + y[:, None]
+    position %= 1.0
+    scaled = position * (len(_NEON_STOPS) - 1)
+    index = np.minimum(scaled.astype(np.int32), len(_NEON_STOPS) - 2)
+    blend = scaled - index
+    starts = np.asarray(_NEON_STOPS[:-1], dtype=np.float64)
+    ends = np.asarray(_NEON_STOPS[1:], dtype=np.float64)
+    colors = starts[index] + (ends[index] - starts[index]) * blend[..., None]
+    pixels = np.empty((height, width, 4), dtype=np.uint8)
+    pixels[..., :3] = np.rint(colors).astype(np.uint8)
+    pixels[..., 3] = np.rint(alpha.astype(np.float64) * _clamp(opacity)).astype(np.uint8)
+    image = QImage(pixels.data, width, height, pixels.strides[0],
+                   QImage.Format.Format_RGBA8888).copy()
     return QPixmap.fromImage(image)
+
+
+def _tint_mask_images(mask: QImage, opacity: float) -> tuple[QImage, ...]:
+    width, height = mask.width(), mask.height()
+    if width <= 0 or height <= 0:
+        return ()
+    alpha = np.frombuffer(mask.bits(), dtype=np.uint8).reshape(
+        height, mask.bytesPerLine())[:, :width]
+    x = np.arange(width, dtype=np.float32) / max(1, width) * np.float32(0.72)
+    y = np.arange(height, dtype=np.float32) / max(1, height) * np.float32(0.28)
+    base = x[None, :] + y[:, None]
+    phases = np.arange(4, dtype=np.float32) / np.float32(4.0)
+    positions = (base[None, :, :] + phases[:, None, None]) % np.float32(1.0)
+    indices = np.rint(
+        positions * np.float32(_NEON_PALETTE_LUT_SIZE - 1)).astype(np.int32)
+    pixels = np.empty((4, height, width, 4), dtype=np.uint8)
+    pixels[..., :3] = _NEON_PALETTE_LUT[indices]
+    pixels[..., 3] = np.rint(
+        alpha.astype(np.float32)[None, :, :] * np.float32(_clamp(opacity))
+    ).astype(np.uint8)
+    return tuple(
+        QImage(pixels[index].data, width, height, pixels[index].strides[0],
+               QImage.Format.Format_RGBA8888).copy()
+        for index in range(4)
+    )
+
+
+def _tint_mask_series(mask: QImage, opacity: float) -> tuple[QPixmap, ...]:
+    return tuple(QPixmap.fromImage(image) for image in _tint_mask_images(mask, opacity))
+
+
+def _neon_mask(image: QImage) -> QImage:
+    width, height = image.width(), image.height()
+    if width <= 0 or height <= 0:
+        return QImage()
+    stride = image.bytesPerLine()
+    rgba = np.frombuffer(image.bits(), dtype=np.uint8).reshape(
+        height, stride)[:, :width * 4].reshape(height, width, 4)
+    alpha = rgba[..., 3].astype(np.int16)
+    luminance = ((rgba[..., 0].astype(np.int32) * 54
+                  + rgba[..., 1].astype(np.int32) * 183
+                  + rgba[..., 2].astype(np.int32) * 19) >> 8)
+    padded_luminance = np.pad(luminance, 1)
+    padded_alpha = np.pad(alpha, 1)
+    gradient = np.zeros((height, width), dtype=np.int16)
+    for shifted_luminance, shifted_alpha in (
+        (padded_luminance[:-2, 1:-1], padded_alpha[:-2, 1:-1]),
+        (padded_luminance[2:, 1:-1], padded_alpha[2:, 1:-1]),
+        (padded_luminance[1:-1, :-2], padded_alpha[1:-1, :-2]),
+        (padded_luminance[1:-1, 2:], padded_alpha[1:-1, 2:]),
+    ):
+        np.maximum(
+            gradient,
+            np.abs(luminance - shifted_luminance)
+            + np.abs(alpha - shifted_alpha) // 3,
+            out=gradient,
+        )
+    values = np.where(
+        (gradient >= 26) & (alpha > 0),
+        np.minimum(255, 110 + gradient * 2),
+        0,
+    ).astype(np.uint8)
+    return QImage(values.tobytes(), width, height, width,
+                  QImage.Format.Format_Alpha8).copy()
+
+
+def _neon_render_size(source_size: QSize, presentation: QRectF) -> QSize:
+    if source_size.isEmpty() or presentation.isEmpty():
+        return QSize()
+    fit_scale = min(presentation.width() / source_size.width(),
+                    presentation.height() / source_size.height())
+    fitted_size = QSize(max(1, round(source_size.width() * fit_scale)),
+                        max(1, round(source_size.height() * fit_scale)))
+    render_scale = min(1.0, _MAX_RENDER_EDGE / max(fitted_size.width(),
+                                                   fitted_size.height(), 1))
+    return fitted_size.scaled(
+        QSize(max(1, round(fitted_size.width() * render_scale)),
+              max(1, round(fitted_size.height() * render_scale))),
+        Qt.AspectRatioMode.KeepAspectRatio,
+    )
+
+
+def neon_asset_key(identity: str, source_size: QSize, presentation: QRectF,
+                   outline: bool, glow: bool) -> str:
+    size = _neon_render_size(source_size, presentation)
+    return f"{identity}|{size.width()}x{size.height()}|{int(outline)}|{int(glow)}"
+
+
+def _neon_cache_get(key: str):
+    with _neon_cache_lock:
+        value = _neon_cache.get(key)
+        if value is not None:
+            _neon_cache.move_to_end(key)
+        return value
+
+
+def _neon_cache_put(key: str, outlines: tuple[QImage, ...],
+                    glows: tuple[QImage, ...]) -> None:
+    if not outlines and not glows:
+        return
+    with _neon_cache_lock:
+        _neon_cache[key] = (outlines, glows)
+        _neon_cache.move_to_end(key)
+        while len(_neon_cache) > _NEON_CACHE_MAX:
+            _neon_cache.popitem(last=False)
+
+
+class _NeonAssetLoader(QThread):
+    ready = Signal(str, object, object)
+
+    def __init__(self, key: str, image: QImage, render_size: QSize,
+                 outline: bool, glow: bool) -> None:
+        super().__init__()
+        self.key = key
+        self._image = image
+        self._render_size = render_size
+        self._outline = bool(outline)
+        self._glow = bool(glow)
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        if self._cancelled or self._image.isNull():
+            return
+        image = self._image.scaled(
+            self._render_size, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        ).convertToFormat(QImage.Format.Format_RGBA8888)
+        if self._cancelled:
+            return
+        mask = _neon_mask(image)
+        outlines = _tint_mask_images(mask, 0.96) if self._outline else ()
+        if self._cancelled:
+            return
+        glows = ()
+        if self._glow:
+            radius = max(2, min(8, round(min(image.width(), image.height()) * 0.012)))
+            glow = _blur_alpha(mask, radius)
+            glows = _tint_mask_images(glow, 0.72)
+        if self._cancelled:
+            return
+        _neon_cache_put(self.key, outlines, glows)
+        self.ready.emit(self.key, outlines, glows)
+
+
+def _discard_neon_loader(loader) -> None:
+    with _pending_neon_lock:
+        _pending_neon_loaders.discard(loader)
+
+
+def shutdown_neon_assets() -> None:
+    with _pending_neon_lock:
+        loaders = tuple(_pending_neon_loaders)
+    for loader in loaders:
+        loader.cancel()
+    for loader in loaders:
+        loader.wait()
+
+
+def _start_neon_loader(image: QImage, identity: str, presentation: QRectF,
+                       outline: bool, glow: bool, receiver=None):
+    key = neon_asset_key(identity, image.size(), presentation, outline, glow)
+    if _neon_cache_get(key) is not None:
+        return None
+    with _pending_neon_lock:
+        for existing in tuple(_pending_neon_loaders):
+            if existing.key != key:
+                continue
+            if existing.isFinished():
+                _pending_neon_loaders.discard(existing)
+                continue
+            if receiver is not None:
+                existing.ready.connect(receiver)
+            return existing
+        loader = _NeonAssetLoader(
+            key, image, _neon_render_size(image.size(), presentation), outline, glow)
+        _pending_neon_loaders.add(loader)
+    loader.finished.connect(lambda finished=loader: _discard_neon_loader(finished))
+    loader.finished.connect(loader.deleteLater)
+    if receiver is not None:
+        loader.ready.connect(receiver)
+    loader.start()
+    return loader
+
+
+def prefetch_neon_assets(image: QImage, identity: str, presentation: QRectF,
+                         outline: bool, glow: bool) -> None:
+    if image.isNull() or not (outline or glow):
+        return
+    _start_neon_loader(image, identity, presentation, outline, glow)
 
 
 @dataclass(slots=True)
@@ -368,12 +577,15 @@ class HmvEffectLayer:
         self._scene = scene
         self._source = QPixmap()
         self._display = QPixmap()
+        self._source_identity = ""
+        self._neon_key = ""
         self._presentation = QRectF()
         self._fitted = QRectF()
         self._image_scale = 1.0
         self._view_scale = 1.0
         self._context = EffectContext(snapshot=AudioSnapshot())
         self._disposed = False
+        self._visuals_suspended = False
         self._items: list[QGraphicsItem] = []
         self._elapsed = 0.0
         self._rng = random.Random(0x484D56)
@@ -406,7 +618,10 @@ class HmvEffectLayer:
         self._spectrum_was_active = False
         self._outline_pixmaps: tuple[QPixmap, ...] = ()
         self._glow_pixmaps: tuple[QPixmap, ...] = ()
+        self._neon_outline_enabled = True
+        self._neon_glow_enabled = True
         self._readability_guard = 1.0
+        self._beat_pulse_scale = 1.0
         self._create_items()
 
     def _track(self, item: QGraphicsItem, name: str, z: float) -> QGraphicsItem:
@@ -422,6 +637,7 @@ class HmvEffectLayer:
             QGraphicsPixmapItem(), "hmv.source", 0.0)
         self._source_item.setTransformationMode(
             Qt.TransformationMode.SmoothTransformation)
+        self._source_visible = True
         self._distortion_item = self._track(
             _DistortionItem(), "hmv.distortion_ripple", 1.0)
         self._glitch_item = self._track(_GlitchItem(), "hmv.rgb_glitch", 2.0)
@@ -444,11 +660,17 @@ class HmvEffectLayer:
         self._flash_item.setPen(Qt.PenStyle.NoPen)
         self._flash_item.setBrush(QColor(214, 246, 255))
 
-    def set_source_pixmap(self, pixmap: QPixmap | None) -> None:
+    def set_source_pixmap(self, pixmap: QPixmap | None,
+                          presentation_rect: QRectF | QRect | None = None,
+                          cache_key: str | None = None) -> None:
         if self._disposed:
             return
         self.reset()
         self._source = QPixmap(pixmap) if pixmap is not None and not pixmap.isNull() else QPixmap()
+        self._source_identity = str(cache_key or "")
+        if presentation_rect is not None:
+            self._presentation = QRectF(presentation_rect).normalized()
+            self._recycle_transients()
         self._rebuild_source()
 
     def set_presentation_rect(self, rect: QRectF | QRect) -> None:
@@ -458,6 +680,39 @@ class HmvEffectLayer:
         self._presentation = value.normalized()
         self._recycle_transients()
         self._rebuild_source()
+
+    def set_neon_enabled(self, outline: bool, glow: bool) -> None:
+        outline = bool(outline)
+        glow = bool(glow)
+        if self._disposed or (outline == self._neon_outline_enabled
+                              and glow == self._neon_glow_enabled):
+            return
+        self._neon_outline_enabled = outline
+        self._neon_glow_enabled = glow
+        if not self._source.isNull() and not self._presentation.isEmpty():
+            self._rebuild_source()
+
+    def set_source_visible(self, visible: bool) -> None:
+        if self._disposed:
+            return
+        self._source_visible = bool(visible)
+        if self._source_visible:
+            self._source_item.show()
+        else:
+            self._source_item.hide()
+
+    def set_visuals_suspended(self, suspended: bool) -> None:
+        if self._disposed:
+            return
+        value = bool(suspended)
+        if value == self._visuals_suspended:
+            return
+        self._visuals_suspended = value
+        if value:
+            self._recycle_transients()
+            self._hide_all_effects()
+        else:
+            self.reset()
 
     def view_scale(self, scale: float | None = None) -> float:
         """Record QGraphicsView scale; omit the argument to query it."""
@@ -471,8 +726,9 @@ class HmvEffectLayer:
         events: Iterable[MusicEvent] = (),
         dt_ms: float = 16.0,
     ) -> None:
-        if self._disposed:
+        if self._disposed or self._visuals_suspended:
             return
+        origin_changed = context.pulse_origin != self._context.pulse_origin
         self._context = context
         dt = max(0.0, float(dt_ms)) / 1000.0
         self._elapsed += dt
@@ -488,11 +744,13 @@ class HmvEffectLayer:
         guard = 1.0 / (1.0 + 0.10 * max(0, visual_count - 4))
         if visual_count >= 8:
             guard *= 1.0 - 0.18 * drop
-        self._readability_guard = _clamp(guard, 0.42, 1.0)
+        self._readability_guard = _clamp(guard, 0.80, 1.0)
         self._process_events(context, event_list, dt, active)
         if self._source.isNull() or self._fitted.isEmpty():
             self._hide_all_effects()
             return
+        if origin_changed:
+            self._layout_items()
         self._update_image_transform(active)
         self._update_neon(context, active)
         self._update_ripples(active, dt)
@@ -507,7 +765,7 @@ class HmvEffectLayer:
     def _response(self, key: str) -> float:
         if not self._context.effect_enabled(key):
             return 0.0
-        return 1.0 - math.exp(-0.8 * self._context.scaled_strength(key))
+        return 1.0 - math.exp(-3.0 * self._context.scaled_strength(key))
 
     def _process_events(
         self,
@@ -538,9 +796,9 @@ class HmvEffectLayer:
 
         low = max(snapshot.sub_bass, snapshot.bass)
         if snapshot.playing and not strengths[MusicEventKind.KICK]:
-            onset_kick = (snapshot.onset > max(0.42, self._previous_onset + 0.10)
-                          and low > 0.32)
-            bass_kick = low > max(0.52, self._previous_low + 0.16)
+            onset_kick = (snapshot.onset > max(0.30, self._previous_onset + 0.08)
+                          and low > 0.26)
+            bass_kick = low > max(0.42, self._previous_low + 0.12)
             if ((onset_kick or bass_kick)
                     and self._elapsed - self._last_fallback_kick > 0.18):
                 strengths[MusicEventKind.KICK] = _clamp(low * 0.65 + snapshot.onset * 0.35)
@@ -637,64 +895,85 @@ class HmvEffectLayer:
         self._glitch_item.setPixmap(self._display)
         self._glitch_item.red_channel = _tinted_pixmap(self._display, QColor(255, 45, 90))
         self._glitch_item.cyan_channel = _tinted_pixmap(self._display, QColor(40, 235, 255))
-        self._outline_pixmaps, self._glow_pixmaps = self._build_neon_pixmaps()
-        self._outline_item.setPixmap(self._outline_pixmaps[0])
-        self._glow_item.setPixmap(self._glow_pixmaps[0])
+        self._prepare_neon_assets()
         self._layout_items()
-        self._source_item.show()
+        if self._source_visible:
+            self._source_item.show()
+        else:
+            self._source_item.hide()
+
+    def _prepare_neon_assets(self) -> None:
+        self._neon_key = ""
+        self._outline_pixmaps = ()
+        self._glow_pixmaps = ()
+        self._outline_item.setPixmap(QPixmap())
+        self._glow_item.setPixmap(QPixmap())
+        if self._display.isNull() or not (self._neon_outline_enabled or self._neon_glow_enabled):
+            return
+        if not self._source_identity:
+            self._outline_pixmaps, self._glow_pixmaps = self._build_neon_pixmaps()
+            self._apply_neon_assets(self._outline_pixmaps, self._glow_pixmaps)
+            return
+        key = neon_asset_key(
+            self._source_identity, self._source.size(), self._presentation,
+            self._neon_outline_enabled, self._neon_glow_enabled,
+        )
+        self._neon_key = key
+        cached = _neon_cache_get(key)
+        if cached is not None:
+            self._apply_neon_images(*cached)
+            return
+        _start_neon_loader(
+            self._display.toImage(), self._source_identity, self._presentation,
+            self._neon_outline_enabled, self._neon_glow_enabled,
+            self._on_neon_assets_ready,
+        )
+
+    def _on_neon_assets_ready(self, key: str, outlines, glows) -> None:
+        if self._disposed or key != self._neon_key:
+            return
+        self._apply_neon_images(outlines, glows)
+
+    def _apply_neon_images(self, outlines, glows) -> None:
+        self._apply_neon_assets(
+            tuple(QPixmap.fromImage(image) for image in outlines),
+            tuple(QPixmap.fromImage(image) for image in glows),
+        )
+
+    def _apply_neon_assets(self, outlines, glows) -> None:
+        self._outline_pixmaps = tuple(outlines)
+        self._glow_pixmaps = tuple(glows)
+        if self._outline_pixmaps:
+            self._outline_item.setPixmap(self._outline_pixmaps[0])
+        if self._glow_pixmaps:
+            self._glow_item.setPixmap(self._glow_pixmaps[0])
 
     def _build_neon_pixmaps(self) -> tuple[tuple[QPixmap, ...], tuple[QPixmap, ...]]:
         image = self._display.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
-        width, height = image.width(), image.height()
-        stride = image.bytesPerLine()
-        pixels = image.bits()
-        mask = QImage(width, height, QImage.Format.Format_Alpha8)
-        mask_bits = mask.bits()
-        mask_stride = mask.bytesPerLine()
-        for y in range(height):
-            row = y * stride
-            mask_row = y * mask_stride
-            for x in range(width):
-                offset = row + x * 4
-                alpha = pixels[offset + 3]
-                luminance = (pixels[offset] * 54 + pixels[offset + 1] * 183
-                             + pixels[offset + 2] * 19) >> 8
-                gradient = 0
-                for nx, ny in ((x - 1, y), (x + 1, y),
-                               (x, y - 1), (x, y + 1)):
-                    if 0 <= nx < width and 0 <= ny < height:
-                        other = ny * stride + nx * 4
-                        other_alpha = pixels[other + 3]
-                        other_luminance = (pixels[other] * 54
-                                           + pixels[other + 1] * 183
-                                           + pixels[other + 2] * 19) >> 8
-                    else:
-                        other_alpha = 0
-                        other_luminance = 0
-                    gradient = max(gradient,
-                                   abs(luminance - other_luminance)
-                                   + abs(alpha - other_alpha) // 3)
-                if gradient >= 26 and alpha:
-                    mask_bits[mask_row + x] = min(255, 110 + gradient * 2)
-        radius = max(2, min(8, round(min(width, height) * 0.012)))
-        glow = _blur_alpha(mask, radius)
-        outlines = tuple(_tint_mask(mask, index / 4.0, 0.96) for index in range(4))
-        glows = tuple(_tint_mask(glow, index / 4.0, 0.72) for index in range(4))
+        mask = _neon_mask(image)
+        width, height = mask.width(), mask.height()
+        outlines = (_tint_mask_series(mask, 0.96)
+                    if self._neon_outline_enabled else ())
+        glows = ()
+        if self._neon_glow_enabled:
+            radius = max(2, min(8, round(min(width, height) * 0.012)))
+            glow = _blur_alpha(mask, radius)
+            glows = _tint_mask_series(glow, 0.72)
         return outlines, glows
 
     def _layout_items(self) -> None:
         if self._display.isNull():
             return
-        center = self._fitted.center()
-        origin = QPointF(self._display.width() * 0.5, self._display.height() * 0.5)
+        top_left = self._fitted.topLeft()
+        origin = QPointF(*pulse_origin_xy(
+            self._display.width(), self._display.height(), self._context.pulse_origin))
         for item in (self._source_item, self._distortion_item, self._glitch_item,
                      self._outline_item, self._glow_item):
             item.setTransformOriginPoint(origin)
-            item.setPos(center.x() - origin.x(), center.y() - origin.y())
+            item.setPos(top_left)
             item.setScale(self._image_scale)
         size = QSize(max(1, round(self._fitted.width())),
                      max(1, round(self._fitted.height())))
-        top_left = self._fitted.topLeft()
         self._spectrum_item.set_size(size)
         self._spectrum_item.setPos(top_left)
         self._laser_item.set_size(size)
@@ -704,13 +983,23 @@ class HmvEffectLayer:
         self._tint_item.setRect(self._fitted)
         self._flash_item.setRect(self._fitted)
 
+    def set_beat_pulse_scale(self, scale: float) -> None:
+        self._beat_pulse_scale = max(1.0, min(1.10, float(scale)))
+        if not self._visuals_suspended and not self._display.isNull():
+            self._update_image_transform({
+                key: bool(self._context.effect_enabled(key)) for key in _IMPLEMENTED_KEYS
+            })
+
     def _update_image_transform(self, active: dict[str, bool]) -> None:
-        kick_scale = (min(0.035, 0.014 * self._response("kick_pulse") * self._kick_env)
+        kick_scale = (min(0.10, 0.080 * self._response("kick_pulse") * self._kick_env)
                       if active["kick_pulse"] else 0.0)
         beat_envelope = max(self._beat_env, self._bar_env * 0.6)
-        beat_scale = (min(0.025, 0.010 * self._response("beat_zoom") * beat_envelope)
+        beat_scale = (min(0.08, 0.060 * self._response("beat_zoom") * beat_envelope)
                       if active["beat_zoom"] else 0.0)
-        factor = min(_MAX_IMAGE_SCALE, 1.0 + (kick_scale + beat_scale) * self._readability_guard)
+        factor = min(
+            _MAX_IMAGE_SCALE,
+            (1.0 + kick_scale + beat_scale) * self._beat_pulse_scale,
+        )
         for item in (self._source_item, self._distortion_item, self._glitch_item,
                      self._outline_item, self._glow_item):
             item.setScale(self._image_scale * factor)
@@ -718,10 +1007,13 @@ class HmvEffectLayer:
     def _update_neon(self, context: EffectContext, active: dict[str, bool]) -> None:
         snapshot = context.snapshot
         palette = self._palette_index if active["color_rotation"] else 0
-        if self._outline_item.pixmap().cacheKey() != self._outline_pixmaps[palette].cacheKey():
-            self._outline_item.setPixmap(self._outline_pixmaps[palette])
-            self._glow_item.setPixmap(self._glow_pixmaps[palette])
-        if active["outline"]:
+        if self._outline_pixmaps:
+            if self._outline_item.pixmap().cacheKey() != self._outline_pixmaps[palette].cacheKey():
+                self._outline_item.setPixmap(self._outline_pixmaps[palette])
+        if self._glow_pixmaps:
+            if self._glow_item.pixmap().cacheKey() != self._glow_pixmaps[palette].cacheKey():
+                self._glow_item.setPixmap(self._glow_pixmaps[palette])
+        if active["outline"] and self._outline_pixmaps:
             opacity = min(0.88, (0.42 + 0.36 * snapshot.energy
                                  + 0.12 * self._beat_env)
                           * (0.65 + 0.35 * self._response("outline"))
@@ -730,15 +1022,15 @@ class HmvEffectLayer:
             self._outline_item.show()
         else:
             self._outline_item.hide()
-        if active["glow"]:
-            opacity = min(0.55, (0.12 + 0.30 * snapshot.bass + 0.12 * snapshot.mid)
+        if active["glow"] and self._glow_pixmaps:
+            opacity = min(0.75, (0.18 + 0.40 * snapshot.bass + 0.16 * snapshot.mid)
                           * self._response("glow") * self._readability_guard)
             self._glow_item.setOpacity(opacity)
             self._glow_item.show()
         else:
             self._glow_item.hide()
         if active["color_rotation"]:
-            opacity = min(0.14, 0.10 * self._response("color_rotation")
+            opacity = min(0.24, 0.18 * self._response("color_rotation")
                           * (snapshot.energy + self._bar_env * 0.5)
                           * self._readability_guard)
             self._tint_item.setBrush(_neon_color(self._palette_index / 4.0))
@@ -850,18 +1142,22 @@ class HmvEffectLayer:
     ) -> None:
         snapshot = context.snapshot
         if active["spectrum"] and (dt <= 0.0 or not self._spectrum_was_active):
-            self._spectrum_levels = [0.0] * 24
-        for index in range(24):
-            position = index / 23.0
-            if position < 0.45:
-                level = snapshot.sub_bass * (1.0 - position * 0.35) + snapshot.bass * 0.45
-            elif position < 0.80:
-                level = snapshot.mid * (0.82 + 0.18 * math.sin(position * math.pi))
+            self._spectrum_levels = [0.0] * SPECTRUM_BIN_COUNT
+        measured = len(snapshot.spectrum) == SPECTRUM_BIN_COUNT
+        for index in range(SPECTRUM_BIN_COUNT):
+            if measured:
+                target = snapshot.spectrum[index]
             else:
-                level = snapshot.high * 0.88 + snapshot.onset * 0.12
-            shape = 0.52 + 0.48 * math.sin(position * math.pi) ** 0.7
-            modulation = 0.84 + 0.16 * math.sin(self._elapsed * 5.0 + index * 1.71)
-            target = _clamp((level * shape + snapshot.rms * 0.10) * modulation)
+                position = index / (SPECTRUM_BIN_COUNT - 1)
+                if position < 0.45:
+                    level = snapshot.sub_bass * (1.0 - position * 0.35) + snapshot.bass * 0.45
+                elif position < 0.80:
+                    level = snapshot.mid * (0.82 + 0.18 * math.sin(position * math.pi))
+                else:
+                    level = snapshot.high * 0.88 + snapshot.onset * 0.12
+                shape = 0.52 + 0.48 * math.sin(position * math.pi) ** 0.7
+                modulation = 0.84 + 0.16 * math.sin(self._elapsed * 5.0 + index * 1.71)
+                target = _clamp((level * shape + snapshot.rms * 0.10) * modulation)
             if not active["spectrum"]:
                 target = 0.0
             tau = 0.055 if target > self._spectrum_levels[index] else 0.16
@@ -1021,6 +1317,7 @@ class HmvEffectLayer:
         self._spectrum_levels = [0.0] * 24
         self._spectrum_was_active = False
         self._readability_guard = 1.0
+        self._beat_pulse_scale = 1.0
         self._recycle_transients()
         self._hide_all_effects()
         self._glitch_item.hide()

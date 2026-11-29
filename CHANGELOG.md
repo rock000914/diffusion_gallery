@@ -4,6 +4,236 @@ PNG/画像メタデータビューア (PySide6版) — 更新履歴
 
 ---
 
+## [v2.43.11] 2026-11-29
+
+### 修正（HMV同期・回帰統合）
+- HMV解析結果の受諾判定をreactive offset込みの再生位置へ変更し、期待される通常進行とseekを区別して再優先解析。古い音声エラーで複数曲を送る経路をsource generation・path・errorごとに1回へ限定。
+- BGMなしのpause/resumeでは波形同期のone-shot timer再開前にHMV schedulerを再設定し、pause前のdeadlineを破棄して再開時刻から再アンカー。
+- FullViewer close時に解析結果・画像cache・表示Pixmap・overlayを解放し、既存のworker cancel/wait/deleteLater経路を維持。
+- 局所beat trackingの戻り打ち数が想定上限を超えた場合は空グリッドを返すガードを追加し、解析方式を`hmv-audio-15`へ更新。STFT読込中にpriority rangeへ到達した時点で、読込済みprefixだけを平滑化・tempo推定・局所timeline構築して`complete=False`でcallback/cache。未解析frameを正規化やcache対象に含めず、その後STFT状態を維持して最終global解析を継続。
+- PySide6ランタイムの`msvcp140.dll`、`msvcp140_1.dll`、`msvcp140_2.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`を配布EXEのルートへ明示収録。
+
+### 検証（実メドレー・同一独立参照）
+- 89分実メドレーを最終コードの`hmv-audio-15`でcache無し再解析し、旧キャッシュ（region 525・11,198拍）と同一のlibrosa／transient参照で比較。長さ5,348.285秒・解析364.046秒・global BPM 130.4734・region 144・11,638拍。priority 1500秒の部分結果は69.126秒で`complete=False`として到達し、最終結果は`passed=true`。
+- 1500秒：librosa中央誤差188.322→29.853ms（**84.15%減**）、p95 226.263→145.468ms（35.71%減）、50ms以内6/40→31/38（15.00%→81.58%）。transient中央61.417→122.029ms（98.69%増）、p95 209.127→214.042ms、50ms以内17/40→5/38。
+- 3120秒：librosa中央誤差117.914→25.249ms（**78.59%減**）、p95 220.499→140.599ms（36.24%減）、50ms以内12/41→33/39（29.27%→84.62%）。transient中央106.712→110.034ms（3.11%増）、p95 257.959→262.193ms、50ms以内13/41→10/39。
+- 5100秒（85分境界）：librosa中央誤差26.168→11.780ms（**54.98%減**）、p95 196.179→55.834ms（71.54%減）、50ms以内31/46→41/44（67.39%→93.18%）。transient中央353.050→403.424ms（14.27%増）、p95 2780.731→2762.518ms、50ms以内5/46→13/44。`snapshot()`は5099〜5105秒で旧134.167→157.197BPMへ遷移する一方、現行144.951〜144.831BPMを維持。5100秒は137.703→144.761BPMで、旧解析の境界遅延は解消。
+- transient単独参照は半拍ずれ・取りこぼしを含むため、1500秒と3120秒のtransient悪化を保留事項として併記。安易な位相snapは採用せず、回帰テストと独立librosa参照を優先。
+- 音声解析Aの回帰テスト24件・部分結果3件成功。P0/P1統合テストはoffscreen／Windows実Qtの双方で8件成功。全スイートはoffscreen **234件成功（40.387秒）**、Windows実Qt **234件成功（51.455秒）**。Windows click smokeは21 cycles・最大630.77ms・neon builds 0・watchdump 0、neon smokeはopen 376.92ms・最大build 227.98ms・最大GUI gap 197.06ms・watchdump 0。
+- BGMなしpause/resumeを実Windows Qtで再検証。親MainWindow相当の設定済み`QWidget`・4枚の隔離画像・固定250ms間隔を使用し、開始1.25秒後`idx=2`、pause直後／pause後1.25秒／resume直後／resume後100msはすべて`idx=2`、resume後1.15秒は`idx=0`。timerはpause中停止、resumeで即時再始動し、`scheduler.mode=TIMER`・interval 250msを維持。`passed=true`。証拠：`.tmp/evidence_20261128/pause_resume_real.json`、`pause_resume_paused.png`、`pause_resume_resumed.png`。
+
+### 配布ビルド
+- 最終`dist/png_viewer.exe`を更新：サイズ **224,489,699 bytes**、SHA256 `1e8734c4f924af98320f61c35658d52ef035cf5e6528e5992f96d16e89b8cb79`、更新 **2026-11-29 15:39:03 +09:00**。CArchive直接確認で内部`APP_VERSION=v2.43.11`、VC runtime 5 DLLはEXEルート収録・元DLLとのSHA256完全一致。ビルドログ：`.tmp/build-v2.43.11-final.log`。
+- 隔離環境で実EXEを起動し、automated gate **12/12合格**、通常`WM_CLOSE`、アプリ終了コード **0** を確認。82.6875秒の音声NPZは`complete=true`・201拍・BPM 144.9275・RMS 0.18565〜0.77950・onset最大1.0・local anchor 14/14、`import_diagnostics.log`空。波形同期・音声リアクティブは有効で、HMV作動後の静止画差分最大46.4032・変化サンプル128。証拠：`.tmp/evidence_20261129_final_exe/analysis_evidence.json`、`carchive_verification.json`、MainWindow／FullViewer／設定／再生後FullViewerのPNG。
+- probeラッパーのstdoutをUTF-8へ変更し、cp932絵文字エラーは解消。最小化復元と50%未満の縮小guardも追加したが、再実行では`1218×972→199×34`への縮小をguardが検出して安全停止（アプリ終了0・probe終了1）。初回の12ゲート合格を主証拠とし、再実行の45秒反復キャプチャ・slideshow判定・通常クローズ判定は未確認として保留。証拠：`.tmp/evidence_20261129_final_exe_repeat/repeat_verification.json`。波形同期の拍タイミング厳密成立は静止画差分からは主張しない。
+
+---
+
+## [v2.43.10] 2026-11-29
+
+### 修正（追加指示 第9弾）
+- BGM／voiceの既定フォルダをアプリ直下に自動作成し、未指定・空はそこへ解決。存在しない設定パスは音楽なしとして静かに扱い、BPM自動検出やHMV開始時のエラーダイアログを防止。
+- 音楽同期パルスの拡大起点をcenter／top／bottom／left／rightから選択可能に変更。既定はcenterとし、FullViewerの画像確定時とHMVの演出適用時に原点を再設定。
+- 配布EXEの音声解析import失敗を握りつぶさず、`import_diagnostics.log`へ例外内容とtracebackを記録。`soundfile`、`_soundfile_data`、`llvmlite`のDLLを明示収録し、UPXを無効化。解析calibrationでNumPyを参照前にimportする順序も修正。
+- メドレーの固定BPM外挿を局所tempo／phase mapへ置換し、曲境界の再アンカーと局所kick gridを追加。15秒の前文脈＋120秒の先行範囲をseek優先解析し、解析範囲をキャッシュ。EOFまで読んでから1回返す方式を改め、優先範囲の特徴量と拍グリッドを部分結果としてGUIへ先行供給。部分結果でも最終結果を保持して置き換え、再生位置が実際の特徴量カバレッジから外れたseekは再優先解析する。再解析中は前回グリッドをフォールバックとして使用。
+- FullViewer表示中のメタデータ先読みを再開し、待機理由と処理件数を表示。先読み完了結果を保持してフィルター済み playlist を再適用し、voice増幅処理をGUIスレッドから分離。
+
+---
+
+## [v2.43.9] 2026-11-28
+
+### 修正（追加指示 統合版・第7弾＋第8弾）
+- BPM自動検出とHMV解析に方式版を持たせて旧キャッシュを無効化し、librosa参照テンポからHMVの拍グリッドを補正。
+- 明示的なSFWタグがない画像は未分類へ統一し、SFWのみ・NSFWのみ・交互の各経路から除外。「すべて」は従来どおり未分類も含めて表示。FullViewerとメインウィンドウのグリッドへ即時反映。
+- 切り替えパルスを35msで1.100、その後τ=90msで減衰する決定曲線へ変更。切り替え以外の毎拍にも同じ曲線を適用するON/OFFを追加し、遷移中の二重掛けを防止。
+- EDMのキック／拍ズーム、応答曲線、glow、カラー切替を強化し、読みやすさガードの下限を0.8へ変更。エフェクトを全部同時またはスライドごとに1つずつ順番へ切り替えるモードを追加。
+
+### 修正（追加指示第7弾・未適用指摘の棚卸し）
+- ランダム音声は新規スキャン時と連続再start時にcycleを進め、1サイクル内の重複と隣接リピートを防止。実4曲・20スキャンで初曲4種類、隣接リピート0件を確認。
+- 画像領域のホバー説明・シーン説明・ボタンツールチップが0件であることを実画面で確認。音声解析の黒い初期化ボックスは生成・表示されず、進捗は画像外ステータス欄へ表示。
+- エフェクト設定を2列11行のcompact gridへ変更し、「全てON」「全てOFF」を追加。実クリックで0件→22件、強度保持を確認。EDMカラー切替とEDM強化のtoggleを分離し、旧設定を新キーへ移行。
+- グリッドはセル高をthumbnail+30、配置間隔を4pxとして行間を確保。実フォルダ39,358件・DPR1.25・5列で先頭／中間／末尾のoverlap 0件を確認。
+- 波形同期中の遷移を「通常の長さ」「最大80msへ短縮」「アニメなし」から選択可能にし、設定を永続化。再生速度変更時のmedia clock再アンカーと拍timerの速度補正を追加。
+- 遷移中はHMV effect layerとP2 rendererの描画をsuspendして旧画像側を隠し、終了後に新sourceを即時描画。連続フレームで遷移中のeffect source不在、完了後の新source復帰を確認。
+
+### 修正（BPM推定）
+- 長尺EDMで低速な低域energy modulationを拍と誤認し、実テンポの半分へ落ちる問題を修正。onset間隔の最頻クラスターをBPM候補へ追加し、短い合成音声では従来推定へフォールバック。
+- onset間隔候補が選ばれた場合は低域ピークのmedian周期補正で上書きしないよう変更。`ANALYZER_VERSION`を`hmv-audio-5`へ更新。
+- 実曲4曲の補正後BPMは143.5547／143.5547／143.5547／129.1992、整数は144／144／144／129で、独立参照librosa値と一致。補正前HMVは144.9275／144.9275／144.9275／130.4734だった。v2.43.8の「実音声78.83BPM、config 79、送り間隔3037ms」は誤りで、v2.43.9で訂正する。
+
+### 検証
+- 実曲VOL27の20〜110秒、波形同期／EDMの4条件を統合再測定。波形同期ON（80ms設定）はEDM OFFが遷移7回・completion平均112.190ms／最大164.334ms、EDM ONが平均140.237ms／最大197.839ms。波形同期OFF（350ms設定）はEDM OFFが平均392.262ms／最大426.307ms、EDM ONが平均396.575ms／最大427.372ms。EDM ONは検出kick 19件のうちeligible 16件を全て描画し、fallbackは21件。波形同期OFFのEDM ONはeligible 12件を全て描画し、fallbackは16件。
+- 同一画像・遷移外ROIのフレーム差分平均は、波形同期ONがEDM OFF 7.166055／EDM ON 9.568556、波形同期OFFがEDM OFF 9.118927／EDM ON 10.065235。scale peakはEDM ONが1.178329／1.173544。EDM有効時は意図した効果差分が増えるため、この数値だけで背景漏れの有無を判定しない。
+- エフェクト順番モードはkick_pulse→glow→beat_zoom→kick_pulseのactiveが1つずつ。scaleは1.076017→1.000000→1.057013→1.076017、隣接画面差分は32.450462／26.114658／11.229485、0→3の差分は0.000000。毎拍pulse、遷移中拍、4拍送り、二重掛け防止は回帰テストで確認。
+- SFW／NSFW厳格フィルターを実PNG6枚（SFW2／NSFW2／unknown2）で検証。再起動時・即時切替・grid・4回ループ選出で対向区分・未分類の混入は0件。「すべて」は未分類2枚を含む6件を維持。
+- `requirements.txt`固定のPython 3.10.6一時venvで全185件成功：offscreen 13.133秒、Windows実Qt 25.343秒。Windows click smokeは21 cycles、最大1111.74ms、neon builds 0、watchdog 0件。offscreenは最大139.34ms。ネオン有効smokeはWindowsがopen 505.53ms／最大build 248.05ms／最大GUI gap 270.13ms、offscreenがopen 248.70ms／最大build 235.61ms／最大GUI gap 28.82msで、いずれもwatchdog 0件。Windowsの最大値は既知の外れ値として残す。
+- 実UI証拠：grid overlap 0、tooltip 0、effect controls 22・11行・2列、全OFF/全ON 0/22、ランダム初曲4種類、未解析曲の解析中7フレームで初期化ボックス0件。
+- `python -m py_compile`、`pip check`、`git diff --check`を通過。アクティブな変更・未追跡16 Pythonファイルへの直接セキュリティスキャンはfindings 0件。
+- 最終EXEはEDM有効・波形同期有効・pulse 350msで、隔離`LOCALAPPDATA`／`APPDATA`／BGM／画像フォルダから実起動。FullViewerとMainWindowを`PrintWindow`で連続キャプチャし、JSON manifest参照分は各160フレーム、実測サンプリング6.6412fps（目標80ms間隔）、HMVボタン差分2.649078を記録。FullViewer→MainWindowの順に通常`WM_CLOSE`し、終了コード0。共有frameディレクトリには前回runの未参照ファイルが残るため、集計はmanifest参照分のみを使用。
+- EDM ONの背景漏れ、kick／beat_zoom／glowの見え方、350ms決定曲線の知覚は自動数値で合格判定しない。ユーザーによるコンタクトシート・実画面の目視判断を最終ゲートとして残す。
+
+### 配布ビルド
+- 公開`dist/png_viewer.exe`をv2.43.9へ更新。CArchive entry名 `png_viewer`、marshalコード長 **1,506,838 bytes**、内部版 **v2.43.9**、サイズ **186,479,985 bytes**、SHA256 `c30b66d01d993807c2d0472726266197a0867852452e6d81029712c1afed099b`。CArchiveの実行時はPython 3.13.12で、コード検証も同じPython 3.13.12で実施。
+- 隔離した`LOCALAPPDATA`／`APPDATA`／画像フォルダでMainWindowとFullViewerを起動し、EDM／波形同期連続キャプチャ、HMV作動、通常クローズ終了コード **0** を確認。旧v2.43.8 EXEは`final_build/png_viewer_v2.43.8_before_v2439.exe`へバックアップ済み。
+
+---
+
+## [v2.43.8] 2026-11-27
+
+### 修正（スライドショー激重対策）
+- 実Windows Qtの画像viewportを`QOpenGLWidget`へ変更し、offscreenテストでは従来のraster viewportを維持。OpenGL import不可時もrasterへ戻る。
+- HMV effect layerとP2 rendererへsource pixmapとrectを同時設定し、スライドごとに発生していた効果再生成を118回から59回へ削減。
+- ネオン輪郭・発光をGUIスレッド外の`QThread`で生成。workerは`QPixmap`を作らず`QImage`を生成・LRUキャッシュ・通知し、GUIで`QPixmap.fromImage()`へ変換する方式へ変更。同一assetのpending重複を抑制し、stale resultを拒否、終了時はcancel/waitする。
+- 次画像のフル解像度decode、ネオン、オーバーレイ合成を先読み。前方slideshowでは次画像だけを先読みし、遷移中は先読みを遷移終了50ms後へ遅延して描画・texture upload・workerの競合を低減。
+- レビュー修正として、オーバーレイsignatureへファイルrevisionと評価状態を追加し、合成済みオーバーレイを使うネオン先読みのidentityを修正。固定フィルターのループ端、逆再生端、ランダムサイクル端の先読み漏れを解消し、クローズ時のprefetch／anim／reactive timerを停止する。
+- スライドショーreactive intervalを33msから16msへ変更。非stripe遷移の旧画像canvasは長辺1600pxへ制限し、4K全寸canvasの繰り返し生成を回避。
+- 実測で効果解像度640/768、distortion bands32/48、`DeviceCoordinateCache`、`FullViewportUpdate`、base変換の高速化は有意な改善がないため採用せず、既存の画質設定を維持。
+
+### 修正（遷移実時間・ビート同期）
+- `_anim_step()`の公称timer interval加算を`time.perf_counter()`の実経過時間へ変更。350ms設定の遷移はレビュー後180秒測定で平均360.706ms、最大574.197msとなり、59回中56回が±20%範囲内。3回の範囲外は残存事象として報告する。
+- `_schedule_next_beat_slide()`のHMV解析時returnを削除。波形同期ONなら解析済みの実ビート時刻からone-shot timerを送り、デコード・効果・オーバーレイは先読みで完了させる。
+- beat同期timerを`PreciseTimer`へ変更し、早期発火時はdue-timeで再スケジュールして二重送信を防止。
+- `QMediaPlayer.position()`の生値へmonotonic補間とplayback rateを加え、再生速度・pause・seek後の音声時計を補正。
+- BPM固定モードでは検出BPMをconfigへ自動反映し、実行中のslideshowを再同期。実音声78.83BPMがconfig 79、送り間隔3037msへ反映されることを確認。
+
+### 修正（全パラメーターのマウスホイール無効化）
+- `QSpinBox`、`QDoubleSpinBox`、`QSlider`、`QComboBox`を対象とするアプリ共通event filterを追加。wheel値を変更せず、親`QScrollArea`の縦／横scrollbarへ渡す。クリック・キーボード・コンボ候補listのスクロールは維持し、画像ビュアーのwheel zoomは対象外。
+- 実画面在庫はMainWindow（Spin 4／Double 4／Slider 1／Combo 4）、SettingsDialog（4／2／22／3）、FullViewer（1／0／1／0）、HmvVolumeEffectPopup（0／2／25／2）、DetailedSearchPopup（4／4／0／0）、PanelWidthDialog（2／0／0／0）、LogoAdjustDialog（0／3／4／0）。全画面・全4種を回帰テスト。
+
+### 検証
+- `python -m unittest discover -s tests -p "test_*.py" -v`：offscreen **158件成功（11.547秒）**、Windows実Qt **158件成功（17.399秒）**。初回Windows全テストでは`test_animated_toggle_supports_mouse_keyboard_focus_and_animation`が1件だけ`animation position=0.0`で失敗したが、単独実行と全スイート再実行で成功した。
+- Windows実Qtのクリックsmokeは21 cycles、最大639.69ms、ネオン生成0回、watchdog 0件。offscreenは21 cycles、最大133.53ms、ネオン生成0回、watchdog 0件。ネオン有効smokeはWindowsでopen 427.6ms／最大build 244.0ms／最大GUI gap 202.46ms、offscreenでopen 181.23ms／最大build 166.28ms／最大GUI gap 23.92ms、いずれもwatchdog 0件。
+- レビュー後・最終precise heartbeat 180秒：実効FPS **62.25**、reactive FPS **58.65**、最大GUI停止 **393.77ms**、watchdog dump **7件**。59枚・11,205 paints、view paint平均1.335ms／p95 1.736ms／最大81.577ms、効果再生成59回（平均12.318ms）、ネオンworker 52回（平均249.513ms／最大370.169ms）。
+- 遷移実時間は平均 **360.706ms**／最大 **574.197ms**、59回中56回が280〜420ms以内、3回が範囲外。拍→送りは平均 **42.092ms**／最大 **232.509ms**、拍→遷移開始は平均 **43.575ms**／最大 **230.58ms**。RSS最大1049.18MB、private bytes最大1555.83MB、threads最大53、scene items最大107。残存する最大停止・watchdog・3外れ値はA/B双方に同種のnative stallがあり、レビュー修正で増えたものではない。
+- 固定BPM最終20秒：検出78.83BPM→設定79BPM、実効FPS 62.79、reactive FPS 60.34、最大GUI停止137.06ms、watchdog 0件。遷移7回は平均350.549ms／最小340.789ms／最大353.014ms。
+- 同一シーンの実画面Capture比較：OpenGL/rasterとも1200×888。midpointの平均channel差 **0.372814/255**（p95=1、16超比0.00422767、最大116）、settledは **0.198325/255**（p95=0、16超比0.00422579、最大116）。大きな色・縦横比差なし。
+- `python -m py_compile`、`pip check`、`git diff --check`を通過。アクティブな変更15 Pythonファイルへ直接適用したセキュリティスキャンはfindings **0**、全26 Pythonファイルの広義走査もfindings **0**。
+
+### 配布ビルド
+- 初回ビルドは不要なML依存まで収録され、CArchive TOCの4 GiB offset上限を超えて失敗。`png_viewer.spec`で`torch`、`torchvision`、`torchaudio`、`transformers`、`tensorflow`、`onnxruntime`、`bitsandbytes`を除外して再ビルドした。`librosa`、`soundfile`、`scipy`、`sklearn`、`numba`、`soxr`、`audioread`と合成音声のBPM解析は収録後も成功。
+- 公開`dist/png_viewer.exe`を更新。内部版 **v2.43.8**、埋め込みfilename `png_viewer.py`、CArchiveのmarshalコード検証成功、サイズ **186,467,013 bytes**、SHA256 `905dcd7c66f8cc66e256509e78ae25a0b117a145c2a806586f3212a613926eaa`。
+- 隔離した`LOCALAPPDATA`／`APPDATA`／画像フォルダでMainWindowとFullViewerを起動し、Right移動の平均画素差 **67.515245**、Left戻り差分 **0.000000**、応答停止0回、通常クローズ終了コード **0** を確認。
+
+---
+
+## [v2.43.7] 2026-11-27
+
+### 修正（画像上表示の排除・音声連動・ランダム再生）
+- 音声解析の進捗を画像中央の`InitializationWidget`からシークバー下のステータス欄へ移し、読み込み中・読込失敗・メタデータ待機・終端・音量表示も画像領域外へ分離。FullViewer内のシーン説明とボタンのツールチップを除去。
+- `_sync_reactive_timer()`と`_reactive_step()`を解析結果への依存から切り離し、解析未完了中もmedia positionからbeat/bar/phaseを生成するfallbackで演出を継続。実解析結果への移行時に一時効果とdirectorをreset。
+- `_stop_ss()`でのBGM/音声indexとrandom cycleの破棄をやめ、再start時は前回pathと同じならcycleを1曲進めるよう変更。同一FullViewer内の連続再再生で毎回同じ曲へ戻る経路を解消。
+- `EffectControl`をtoggle＋強度値の1行目、strength sliderの2行目へ再構成。config key、信号、強度範囲、操作は変更なし。
+
+### 検証
+- 実BGM 4曲を各120秒へ切り出し、Windows実Qtで解析前後の描画を計測。解析中もreactive timerがactiveでsource scaleが12サンプルすべて変化、解析後は12フレームすべて異なる描画hash。解析時間**1.386秒**、キャッシュmiss。
+- 同一FullViewerでstop→startを5回実行し、選曲は4曲すべてが出現、連続同一曲**0回**。シーンツールチップ・ボタンツールチップとも**0件**、EffectControlは`QVBoxLayout`の2行（toggle y=10、slider y=48）。
+- `python -m unittest discover -s tests -v`：offscreenで**127件成功**。Windows実Qtのクリックsmokeは21 cycles、最大**318.48ms**、watchdog**0件**。ネオン有効時の初回表示**393.11ms**、最大生成**206.60ms**。
+- `.tmp/smoke_v2430_integration.py`：Windows実Qtで全項目成功。実解析からのKick/Beat、24帯域spectrum、24フレームの描画変化、Drop複合効果、3周分のランダム音声、解析失敗後の継続・再試行を確認。
+- 公開`dist/png_viewer.exe`をv2.43.7へ更新。実画像2枚のFullViewer往復、画像外への解析ステータス、音声連動24フレームすべての描画変化、応答停止0回、正常終了を確認。内部版**v2.43.7**、サイズ**167,541,718 bytes**、SHA256 `4f8e90c1e764d66b037ac7acca217c4536c9c7accaa3e2504c1739eb4aaab5e8`。
+
+---
+
+## [v2.43.6] 2026-11-26
+
+### 修正（ネオン両方有効時の応答性・回帰テスト）
+- ネオン輪郭・発光を両方有効にした実画像でGUI停止を再現し、停止経路は`_build_neon_pixmaps()`内のpixel mask、blur、4フレームtintの同期生成であった。
+- `_neon_mask()`の4近傍判定と`_blur_alpha()`のseparable box blurをNumPyへ移し、`_tint_mask_series()`で4フレームの色付けを一括生成。輪郭のみ／発光のみの選択生成は維持。
+- `OverlayManager`を`QObject`化し、オーバーレイ保存を250msのsingle-shot timerへ集約。`_lock_settings()`の待機上限を3秒へ短縮し、`_PixmapLoader.run()`の不要な`QImage.copy()`を除去。
+- FullViewer遷移の現行実装は既に`KeepAspectRatio＋中央寄せ`であり、旧版候補の`IgnoreAspectRatio`は存在しなかった。サイズ差のある実画像往復を恒久テストへ追加し、遷移コードは不要に変更しない方針とした。
+
+### 検証
+- 実プロファイル設定の複製＋ローカル実画像（512×768、1024×1024、768×512）をWindows実Qtで実行。ネオン両方有効の初回表示**308.983ms**、生成**184.103ms**、GUI heartbeat gap最大**581.247ms**、watchdog**0件**。
+- 512×768と1024×1024をfade 350msで4往復。アニメーション中・終了後のitem rectと旧画像canvasの比率がすべて正常で、伸びの再現**0回**。
+- `python -m unittest discover -s tests -p "test_*.py"`：Windows実Qt／offscreen双方で**125件成功**。候補1〜5、H-4、H-6、品質キャッシュ移行、ネオン有効応答性、遷移比率を恒久化。
+- `.tmp/smoke_v238.py`と`.tmp/smoke_v238_6.py`〜`9.py`：Windows／offscreen双方で全項目成功。`py_compile`、`security_check.py`、`pip check`も通過。
+- 公開`dist/png_viewer.exe`をv2.43.6へ更新。実プロファイル設定の複製＋ローカル実画像2枚でネオン輪郭・発光両方有効、fade 350msの前後移動を実行し、応答なし**0回**、正常終了コード**0**を確認。内部版**v2.43.6**、サイズ**167,545,741 bytes**、SHA256 `798ec31d33129cb67b2f0532fe4e99f18fc8c57a30cc52c5fc7c20f489de7c7a`。
+
+---
+
+## [v2.43.5] 2026-11-26
+
+### 修正（FullViewerフリーズ・残指摘）
+- 実プロファイル／キャッシュの複製、39,386枚の実フォルダ、実対象画像のダブルクリックでフリーズを再現。全スレッドstackの停止先は`hmv/effects.py::_tint_mask()`から`_build_neon_pixmaps()`へ至るGUIスレッドの同期描画であった。
+- 輪郭・発光の設定を`HmvEffectLayer`へ先に渡し、両方無効ならネオンpixel mapを生成しないよう変更。輪郭のみ／発光のみも選択生成。`_tint_mask()`はNumPyへ置き換え、従来の色とalphaを維持。
+- LoRA統計の内側ループへキャンセル確認を追加し、古い解析が長い照合処理を続けないよう変更。
+- detached loaderの保持・自然終了後の削除を共通helperへ統一し、click prefetchの二重後始末を防止。
+- 品質キャッシュの名前変更・移動時はディスクとメモリを合流してからold keyをnew keyへ移行し、unrelated項目と旧キー残りを解消。
+
+### 検証
+- 同一実プロファイル・キャッシュ・画像でのダブルクリック：修正前は表示まで**16,273.58ms**、watchdogは**3.037秒**で`_tint_mask()`を捕獲。修正後は10回すべて成功し、初回**266.06ms**、cycle最大**266.06ms**、cycle内GUI gap最大**166.61ms**、ネオン生成**0回**、watchdog**0件**。
+- `python -m unittest discover -s tests -p "test_*.py"`：Windows実Qt／offscreen双方で**114件成功**。
+- 恒久`tests/test_click_freeze_smoke.py`：初回シングルクリック、同一4K画像へのダブルクリック20回、フォルダ切替直後を検証。Windows／offscreen双方で21 cycles成功、最大**476.56ms／449.30ms**、ネオン生成0回、watchdog 0件。
+- `.tmp/smoke_v238.py`と`.tmp/smoke_v238_6.py`〜`9.py`：Windows／offscreen双方で全項目成功。
+- C-1／H-1〜H-6／Mediumの最終probe、lifecycle smoke、thumbnail／preview staleness、MetaCache peek、`py_compile`、`security_check.py`、`pip check`を通過。
+- 公開`dist/png_viewer.exe`をv2.43.5へ更新。実プロファイル複製＋39,386枚の実フォルダでWindows実Qtのダブルクリック20回を実行し、全20回成功、hung判定0件、最大表示**1,369.14ms**、最大安定**2,336.75ms**、正常終了を確認。内部版**v2.43.5**、サイズ**167,543,685 bytes**、SHA256 `d979bc377fd091407768e03a896c8a772edef13544f0afb43c1f3b8e98f9a142`。
+
+---
+
+## [v2.43.4] 2026-11-26
+
+### 修正（データ消失・同名上書き）
+- ファイル名変更・切り取り移動で評価、品質キャッシュ、オーバーレイ設定のパスキーを移行。
+- 変更後の名前をbasenameへ正規化し、同名ファイルの上書きを拒否。
+- クリップボード貼り付けとオーバーレイ一括出力で同名ファイルを連番化し、既存ファイルを保持。
+- 破損した評価・品質キャッシュは空辞書へ戻す前に`.corrupt`ファイルとして保存。
+
+### 検証
+- Medium再現probe：修正前 v2.43.0 は0/10件、修正後は10/10件成功。
+
+---
+
+## [v2.43.3] 2026-11-26
+
+### 修正（ワーカー終了・所有権）
+- SettingsDialogのBPMワーカーは3秒待っても終了しなければdetachして保持し、Running QThreadの`deleteLater()`を避ける。
+- LoRA統計の再解析は実行中の多重起動を禁止し、世代番号とキャンセルフラグで古い結果を破棄。
+- MainWindow終了時は主要ワーカーの終了を上限付きで待ち、MetaCacheの保存と解放を安全化。
+- FullViewerのdecodeワーカーは`terminate()`を使わず、キャンセル＋引退＋自然終了後の削除へ統一。
+
+---
+
+## [v2.43.2] 2026-11-26
+
+### 修正（キャッシュ読み込みの安全性・PNGメタデータ）
+- 旧`meta_cache.pkl`をunpickleせず`.pkl.disabled`へ退避し、`pickle`依存を除去。
+- PNGの`zTXt`／`iTXt`展開を最大16MBに制限。途中で切れたデータや上限超過は空のテキストとして扱う。
+- `parameters`をUTF-8の`iTXt`として保存し、日本語のround-tripを保持。
+
+---
+
+## [v2.43.1] 2026-11-26
+
+### 修正（画像クリックの応答性・キャッシュ整合性）
+- 画像キャッシュをファイルサイズとミリ秒以下の更新時刻で識別し、差し替え後のサムネイル・プレビュー・FullViewerキャッシュが古い画像を返さないよう変更。
+- クリック時のプレビューとFullViewer先読みで発生していた二重デコードを整理し、選択変更ごとの世代ガードで古い読み込み結果が新しい選択を上書きしないよう変更。
+- MetaCacheの保存時はロック内でスナップショットだけを取り、シリアライズとアトミック書き込みをロック外へ移動。
+- サムネイル一括生成をキャンセル可能な1タスクへまとめ、クリック読み込みを優先できるよう変更。キャッシュ整理の`processEvents()`を除去。
+
+---
+
+## [v2.43.0] 2026-11-26
+
+### 大改修（HMV — Cyber Intense Music-Driven Enhancement）
+- 曲全体をストリーミングFFTで事前解析し、`QMediaPlayer.position()`を基準に Kick／Sub Bass／Bass／Mid／High／Onset／Beat／BPM／Bar／Build-up／Drop／Breakdownを補間。再生速度・seek・pause中も媒体位置と同期。
+- Audio Spectrumは実FFTから対数周波数の24帯域を抽出し、解析結果・ディスクキャッシュ・スナップショへ保持。未解析時のみ従来の集約帯域fallbackを使用。
+- Drop判定をエネルギー変化、低域上昇、Onset密度、拍位置、持続時間、ヒステリシス、クールダウンの組み合わせへ変更。単発音量ピークだけではDropにしない。
+- 全22効果へ独立したON／OFFと0–200%強度を追加。Bass Shockwave、RGB Glitch、Audio Spectrum、Particle Burst、Laser Sweep、Warp Tunnel、Energy Ring、Electric Arc、Prism Distortion、Vortex、Scanline、Energy Aura、Beat Flashを実装。
+- Kick同期パルスと遷移パルス、Line RippleとDistortion Rippleを分離。通常再生の反応、Dropの複合発火、可読性guard、フラッシュ16%上限、画像縦横比維持を調整。
+- 音量ポップアップと設定タブへ22効果controlを統合。アニメーション付きトグルはキーボード・フォーカス・アクセシビリティ対応、複数選択は通常チェックボックスを維持。旧ripple設定は両効果へ独立移行。
+- 実処理量のみで進捗を更新する7段階の初期化へ変更。音声、解析、効果、メタデータ、現画像、先読み、再生の完了・失敗を個別表示。
+- Beat／Bar同期とtimer fallback、先読み、load／display分離、seek再基準化を実装。画像・音声のランダム周回を1周内で重複なしへ変更。
+- 左右クリック、左右矢印キー、前へ／次へボタンによる画像移動を追加。Ctrl／中クリック右クリックで従来コンテキストメニューを利用可能。
+- 再生位置カーソルで重複イベントとseek burstを防止し、逆行seek・曲変更・解析失敗後の再試行・ワーカー解放を安全化。P2の画像生成は最長896pxに制限しつつ、表示サイズと縦横比は維持。
+
+### 検証
+- `python -m unittest discover -s tests -p "test_*.py"`：105件成功。
+- `.tmp/smoke_v2430_integration.py`：Windows／offscreen双方で全項目通過。実音声解析、24帯域FFT、Drop複合効果、可読性、600フレームの描画安定性（平均 **25.52ms／24.81ms**、描画アイテムは有界）、初期化、失敗後再試行、移動、ランダム周回、縦横比を確認。
+- `.tmp/smoke_v2425_reactive.py`：Windows／offscreen双方で全項目通過。従来の音量・音声・preset・tag・glow・outline・warp・ripple・flashを確認。
+- `.tmp/v223_regression.py`：Windowsで25件成功・既存skip 1。offscreenは全画面復元後のX座標に2px差が出る既存2件のみ失敗・skip 2で、新規回帰はなし。
+- `python -m py_compile`、`python -m pip check`、`security_check.py`、`git diff --check`：通過。
+
+---
+
 ## [v2.42.16] 2026-11-26
 
 ### 修正（HMV大改修前の安全性・堅牢性）
