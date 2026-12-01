@@ -175,10 +175,6 @@ from PySide6.QtGui import (
     QDrag, QImageReader, QPainterPath, QTextCursor,
 )
 from PySide6.QtWidgets import QFileSystemModel
-try:
-    from PySide6.QtOpenGLWidgets import QOpenGLWidget
-except ImportError:
-    QOpenGLWidget = None
 from PySide6.QtCore import (
     Qt, QSize, QRect, QPoint, QPointF, QRectF,
     QTimer, QThread, Signal, Slot, QObject,
@@ -230,6 +226,7 @@ from hmv.contracts import (
     EFFECT_SPECS,
     AudioSnapshot,
     EffectContext,
+    MusicEventKind,
     PULSE_ORIGINS,
     SlideDirection,
     SlidePlan,
@@ -314,7 +311,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.11"
+APP_VERSION  = "v2.43.16"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -6552,10 +6549,12 @@ def _read_fit(path: str, target: QSize) -> QImage:
         if tw > 0 and th > 0:
             r = QImageReader(path)
             r.setAutoTransform(True)
-            try:
-                r.setScaledSize(QSize(tw, th))
-            except Exception:
-                pass
+            source_size = r.size()
+            if tw > 0 and th > 0 and source_size.isValid():
+                fitted = source_size.scaled(
+                    QSize(tw, th), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation)
+                r.setScaledSize(fitted)
             if r.canRead():
                 qi = r.read()
                 if not qi.isNull():
@@ -6637,6 +6636,7 @@ class FullViewer(QDialog):
     _BUSY_DELAY = 300      # ms. 超えて待たされた時だけ「読み込み中...」を出す
     _REACTIVE_INTERVAL = 16
     _REACTIVE_OUTLINE_CAP = 1280
+    _SILENT_ENERGY_THRESHOLD = 0.05
     _REACTIVE_RIPPLE_CAP = 5
     _REACTIVE_PARTICLE_CAP = 20
     _VOICE_BOOST_CACHE_SIZE = 8
@@ -6665,10 +6665,18 @@ class FullViewer(QDialog):
         self._at_end = False
         self._ss_job: QTimer | None = None
         self._hmv_paused = False
+        # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+        self._fx_view_mode = False
+        self._fx_view_index = 0
+        self._fx_view_was_running = False
+        self._fx_view_was_paused = False
+        self._fx_view_started_audio = False
+        # ── DEBUG ここまで ──
         self._hmv_source_paths = list(paths)
         self._hmv_playlist_worker = None
         # 保存された安全分類を初期画像へ適用するまで表示を保留する。
         self._hmv_startup_filter = self._hmv_filter_active()
+        self._manual_view_override = False
         self._hmv_playlist_applied = False
         self._hmv_start_pending = False
         self._retired_hmv_workers = []
@@ -6742,6 +6750,7 @@ class FullViewer(QDialog):
         self._stripe_item = None  # [v2.35] グリッチ縞の合成画像用（初回のみ生成し使い回す）
         self._stripe_px = None      # [v2.35] 合成 QPixmap（サイズが変わった時だけ再生成）
         self._anim_state = None  # dict | None 進行中のトランジション情報
+        self._transition_suppression = None  # (path, rot, request_id) | None
         self._shown_once = False  # [v2.35] 初回は遷移せず即時確定（残骸防止）
         self._open_t0 = None      # [v2.38.7] 一時的計装: ダブルクリックからの起点
         self._shown_logged = False
@@ -6911,6 +6920,18 @@ class FullViewer(QDialog):
         self._cfg_btn = tbtn("⚙"); self._cfg_btn.clicked.connect(self._open_settings_from_viewer)
         self._prev_btn = tbtn("←"); self._prev_btn.clicked.connect(self._prev)
         self._next_btn = tbtn("→"); self._next_btn.clicked.connect(self._next)
+        # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+        self._fx_view_btn = tbtn("FX鑑賞")
+        self._fx_view_btn.setCheckable(True)
+        self._fx_view_btn.toggled.connect(self._set_fx_view_mode)
+        self._fx_prev_btn = tbtn("◀")
+        self._fx_next_btn = tbtn("▶")
+        self._fx_name_lbl = QLabel("")
+        self._fx_name_lbl.setStyleSheet(f"color:{PAL['fg1']};")
+        self._fx_prev_btn.clicked.connect(lambda: self._cycle_fx_view(-1))
+        self._fx_next_btn.clicked.connect(lambda: self._cycle_fx_view(1))
+        self._sync_fx_view_controls()
+        # ── DEBUG ここまで ──
 
         frames_lbl = QLabel(T("フレーム"))
         frames_lbl.setStyleSheet(f"color:{PAL['fg2']};")
@@ -6918,6 +6939,12 @@ class FullViewer(QDialog):
                        frames_lbl, self._ss_spin):
             tb.addWidget(widget)
         tb.addWidget(self._info_lbl, 1)
+        # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+        tb.addWidget(self._fx_view_btn)
+        tb.addWidget(self._fx_prev_btn)
+        tb.addWidget(self._fx_name_lbl)
+        tb.addWidget(self._fx_next_btn)
+        # ── DEBUG ここまで ──
         tb.addWidget(self._prev_btn)
         tb.addWidget(self._next_btn)
         for widget in (self._fs_btn, self._fit_btn, rot_btn, zin_btn, zout_btn, self._z1_btn,
@@ -6929,8 +6956,6 @@ class FullViewer(QDialog):
         self._scene = QGraphicsScene(self)
         self._scene.setBackgroundBrush(QBrush(QColor("#000000")))
         self._scene_widget = QGraphicsView(self._scene)
-        if QOpenGLWidget is not None and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-            self._scene_widget.setViewport(QOpenGLWidget())
         self._scene_widget.setFrameShape(QFrame.Shape.NoFrame)
         self._scene_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scene_widget.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -7140,7 +7165,8 @@ class FullViewer(QDialog):
     def eventFilter(self, obj, e):
         """viewport のサイズ変化（chrome の出現／格納、レイアウト確定）で変換を焼き直す。"""
         sw = getattr(self, "_scene_widget", None)
-        if sw is not None and obj is sw.viewport() and e.type() == QEvent.Type.MouseButtonPress:
+        if sw is not None and obj is sw.viewport() and e.type() in (
+                QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
             modifiers = e.modifiers()
             button = e.button()
             if button == Qt.MouseButton.MiddleButton or (
@@ -7151,15 +7177,16 @@ class FullViewer(QDialog):
             if not modifiers and self._paths and not self._hmv_filter_pending():
                 if button == Qt.MouseButton.RightButton:
                     self._slide_dir = 1
-                    self._next()
+                    self._next(skip_transition=self._anim_state is not None)
                     return True
                 if button == Qt.MouseButton.LeftButton:
                     direction = click_direction(e.position().x(), obj.width())
                     self._slide_dir = 1 if direction is SlideDirection.NEXT else -1
+                    skip_transition = self._anim_state is not None
                     if direction is SlideDirection.NEXT:
-                        self._next()
+                        self._next(skip_transition=skip_transition)
                     else:
-                        self._prev()
+                        self._prev(skip_transition=skip_transition)
                     return True
         if e.type() == QEvent.Type.Resize:
             if sw is not None and obj is sw.viewport():
@@ -7228,6 +7255,7 @@ class FullViewer(QDialog):
 
     def _cancel_image_requests(self):
         self._image_load_seq += 1
+        self._transition_suppression = None
         self._load_pending_key = None
         self._load_pending_seq = -1
         for attr in ("_pix_loader", "_fit_loader"):
@@ -7244,11 +7272,21 @@ class FullViewer(QDialog):
             return False
         return bool(self._paths) and path == self._paths[self._idx]
 
-    def _load_pixmap_async(self, path: str):
+    def _consume_transition_suppression(self, path: str,
+                                        request_id: int | None) -> bool:
+        token = (path, self._rot, request_id)
+        if self._transition_suppression != token:
+            return False
+        self._transition_suppression = None
+        return True
+
+    def _load_pixmap_async(self, path: str, suppress_transition: bool = False):
         """非同期でPixmapをデコードし、完了後に _on_pixmap_loaded を呼ぶ。
         キャッシュにあれば即シグナルを発火。待機表示は画像領域外へ出す。"""
         self._cancel_image_requests()
         request_id = self._image_load_seq
+        if suppress_transition:
+            self._transition_suppression = (path, self._rot, request_id)
         self._load_pending_key = (path, self._rot)
         self._load_pending_seq = request_id
         self._placeholder_path = None
@@ -7340,6 +7378,7 @@ class FullViewer(QDialog):
 
     def _prefetch_hmv_assets(self, path: str, image: QImage) -> None:
         if (not HAS_HMV_ANALYSIS or not self._reactive_enabled()
+                or not self._hmv_visuals_active()
                 or image is None or image.isNull()):
             return
         config = self._hmv_effect_config()
@@ -7467,7 +7506,11 @@ class FullViewer(QDialog):
         old_px = self._pix_item.pixmap()
         # [v2.35.2] 同じ画像の再表示（起動時の多重ロードや resize）では遷移しない。
         # 実際の送り（パスが変わった）時だけアニメを再生する。
-        if (self._anim_enabled() and not old_px.isNull()
+        suppress_transition = self._consume_transition_suppression(path, request_id)
+        if suppress_transition:
+            self._finish_transition()
+            self._commit_new(px, path)
+        elif (self._anim_enabled() and not old_px.isNull()
                 and self._cur_path is not None and self._cur_path != path):
             self._start_transition(old_px, px, path)
         else:
@@ -7493,6 +7536,7 @@ class FullViewer(QDialog):
         """非同期デコード失敗コールバック。"""
         if not self._is_current_image_request(path, request_id):
             return
+        self._transition_suppression = None
         self._busy_timer.stop()
         self._load_pending_key = None
         # [v2.05 FIX] D7: scene.clear() を廃止しピクスマップのみクリア
@@ -7510,9 +7554,11 @@ class FullViewer(QDialog):
             if not self._is_current_image_request(path, request_id):
                 return
             if qi is None or qi.isNull():
+                self._consume_transition_suppression(path, request_id)
                 return
             if (self._cur_path == path and self._shown_once
                     and self._placeholder_path != path):
+                self._consume_transition_suppression(path, request_id)
                 return  # フル版済み → fit 差し替え不要
             if (self._anim_enabled() and not self._pix_item.pixmap().isNull()
                     and self._cur_path and self._cur_path != path):
@@ -7527,6 +7573,7 @@ class FullViewer(QDialog):
                         px.height() / source_ratio, source_ratio)
                 except Exception:
                     pass
+            self._consume_transition_suppression(path, request_id)
             self._finish_transition()
             self._commit_new(px, path)
             self._cur_path = path
@@ -7641,7 +7688,7 @@ class FullViewer(QDialog):
         prepare = getattr(self, "_reactive_prepare_image", None)
         if prepare is not None:
             prepare(path or getattr(self, "_cur_path", None), px)
-        self._sync_reactive_timer()
+        self._sync_reactive_timer(prepare_path=path)
 
     def _hide_fx(self):
         if self._fx_item is not None:
@@ -7674,11 +7721,12 @@ class FullViewer(QDialog):
         sync_source = getattr(self, "_sync_hmv_source_visibility", None)
         if sync_source is not None:
             sync_source()
-        if HAS_HMV_ANALYSIS and self._reactive_enabled():
+        if HAS_HMV_ANALYSIS and self._reactive_enabled() and self._hmv_visuals_active():
             self._hmv_render_snapshot(self._hmv_audio_snapshot(), dt_ms=0.0)
         sync = getattr(self, "_sync_reactive_timer", None)
         if sync is not None:
             sync()
+        self._apply_view()
 
     def _build_stripe_bands(self, cw: int, ch: int):
         # [v2.35] 縦縞の出現順・しきい値・横ずれ（グリッチ感）を事前計算
@@ -7851,8 +7899,78 @@ class FullViewer(QDialog):
             self._stripe_item.setPixmap(px)
             self._stripe_item.update()
 
+    # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+    def _sync_fx_view_controls(self):
+        visible = self._fx_view_mode
+        self._fx_prev_btn.setVisible(visible)
+        self._fx_next_btn.setVisible(visible)
+        self._fx_name_lbl.setVisible(visible)
+        label = self._fx_view_label()
+        self._fx_name_lbl.setText(label)
+        self._fx_name_lbl.setMinimumWidth(
+            self._fx_name_lbl.fontMetrics().horizontalAdvance(label) + 8 if visible else 0)
+
+    def _fx_view_analysis_pending(self):
+        current = self._bgm_queue[self._bgm_idx] if self._bgm_queue else ""
+        result = self._hmv_analysis_result
+        return bool(current) and (self._hmv_analysis_path != current
+                                  or result is None
+                                  or not getattr(result, "complete", True))
+
+    def _fx_view_label(self):
+        label = EFFECT_SPECS[self._fx_view_index].label
+        if self._fx_view_mode and self._fx_view_analysis_pending():
+            label += "（解析中…）"
+        return label
+
+    def _set_fx_view_mode(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self._fx_view_mode:
+            return
+        if enabled:
+            if self._fx_view_analysis_pending():
+                self._kick_beat_detect()
+            self._fx_view_was_running = self._ss_running()
+            self._fx_view_was_paused = self._hmv_paused
+            if self._ss_job is not None:
+                self._ss_job.stop()
+            self._stop_beat_sync()
+            player = getattr(self, "_bgm_player", None)
+            if (self._music_on and not self._hmv_paused and player is not None
+                    and player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
+                self._start_audio_playback()
+                self._fx_view_started_audio = True
+        self._fx_view_mode = enabled
+        if not enabled:
+            if self._fx_view_started_audio:
+                self._stop_audio_playback()
+                self._fx_view_started_audio = False
+            if self._fx_view_was_running:
+                self._start_ss()
+            elif self._fx_view_was_paused:
+                self._hmv_paused = True
+        self._manual_view_override = False
+        self._sync_fx_view_controls()
+        self._sync_reactive_timer()
+        self._sync_hmv_source_visibility()
+        self._update_hmv_buttons()
+
+    def _cycle_fx_view(self, delta):
+        if not self._fx_view_mode:
+            return
+        self._fx_view_index = (self._fx_view_index + delta) % len(EFFECT_SPECS)
+        self._sync_fx_view_controls()
+        self._sync_hmv_source_visibility()
+
+    def _fx_view_effect_key(self):
+        return EFFECT_SPECS[self._fx_view_index].key if self._fx_view_mode else None
+    # ── DEBUG ここまで ──
+
     def _reactive_enabled(self) -> bool:
-        return bool(self._audio_cfg("ss_reactive_enabled", False))
+        return self._fx_view_mode or bool(self._audio_cfg("ss_reactive_enabled", False))
+
+    def _hmv_visuals_active(self) -> bool:
+        return (self._ss_running() or self._fx_view_mode) and not self._hmv_filter_pending()
 
     def _reactive_intensity(self) -> float:
         try:
@@ -8041,21 +8159,30 @@ class FullViewer(QDialog):
         if not hasattr(self, "_hmv_effects"):
             return
         transitioning = self._anim_state is not None
+        active = self._hmv_visuals_active()
         use_effect_source = (HAS_HMV_ANALYSIS and self._reactive_enabled()
-                             and not transitioning
+                             and active and not transitioning
                              and not self._pix_item.pixmap().isNull())
-        self._hmv_effects.set_visuals_suspended(transitioning)
+        self._hmv_effects.set_visuals_suspended(transitioning or not active)
         self._hmv_effects.set_source_visible(use_effect_source)
-        self._hmv_p2.set_visuals_suspended(transitioning)
+        self._hmv_p2.set_visuals_suspended(transitioning or not active)
         self._pix_item.setVisible(not use_effect_source)
-        if not self._reactive_enabled():
+        if not active or not self._reactive_enabled():
+            self._hmv_effects.reset()
             self._hmv_p2.reset()
+            self._hide_reactive_outline()
+            self._recycle_reactive_transients()
 
     def _hmv_prepare_image(self, path: str | None, px: QPixmap):
         config = self._hmv_effect_config()
         self._hmv_effects.set_neon_enabled(
             bool(config.get("ss_reactive_outline", True)),
             bool(config.get("ss_reactive_glow", True)))
+        if not self._hmv_visuals_active() or not self._reactive_enabled():
+            self._hmv_effects.set_source_pixmap(None)
+            self._hmv_p2.set_source_pixmap(QPixmap(), QRectF())
+            self._sync_hmv_source_visibility()
+            return
         if px is None or px.isNull():
             self._hmv_effects.set_source_pixmap(None)
             self._hmv_p2.set_source_pixmap(QPixmap(), QRectF())
@@ -8194,8 +8321,6 @@ class FullViewer(QDialog):
             item.setOpacity(0.0)
 
     def _apply_reactive_view(self, recenter=False):
-        if self._anim_state is not None:
-            return
         view = self._scene_widget
         center = None if recenter else view.mapToScene(view.viewport().rect().center())
         scale = max(0.0001, float(getattr(self, "_reactive_base_view_scale", 1.0)))
@@ -8427,17 +8552,22 @@ class FullViewer(QDialog):
         self._reset_reactive_frame()
         self._sync_reactive_timer()
 
-    def _sync_reactive_timer(self):
+    def _sync_reactive_timer(self, prepare_path=None):
         player = getattr(self, "_bgm_player", None)
         playing = (self._music_on and not self._hmv_paused and player is not None
                    and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
-        active = self._reactive_enabled() and playing
+        active = self._reactive_enabled() and playing and self._hmv_visuals_active()
         if active:
             if not self._reactive_timer.isActive():
                 self._reactive_timer.start()
+            prepare = getattr(self, "_hmv_prepare_image", None)
+            if (prepare is not None and self._anim_state is None
+                    and not self._pix_item.pixmap().isNull()):
+                prepare(prepare_path if prepare_path is not None
+                        else getattr(self, "_cur_path", None), self._pix_item.pixmap())
         else:
             self._reset_reactive_frame()
-        pulse_active = (playing and self._ss_running()
+        pulse_active = (playing and (self._ss_running() or self._fx_view_mode)
                         and bool(self._audio_cfg("ss_anim_every_beat", True)))
         if pulse_active:
             if not self._beat_pulse_timer.isActive():
@@ -8453,11 +8583,18 @@ class FullViewer(QDialog):
 
     def _beat_pulse_step(self):
         player = getattr(self, "_bgm_player", None)
-        if (player is None or not self._music_on or self._hmv_paused or not self._ss_running()
+        if (player is None or not self._music_on or self._hmv_paused
+                or not (self._ss_running() or self._fx_view_mode)
                 or player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
             self._beat_pulse_timer.stop()
             return
         snapshot = self._hmv_audio_snapshot()
+        if (getattr(self, "_hmv_analysis_result", None) is not None
+                and snapshot.energy < self._SILENT_ENERGY_THRESHOLD):
+            self._beat_pulse_started_at = None
+            self._pix_item.setScale(1.0)
+            self._hmv_effects.set_beat_pulse_scale(1.0)
+            return
         if snapshot.beat_index >= 0 and snapshot.beat_index != self._beat_pulse_last_index:
             self._beat_pulse_last_index = snapshot.beat_index
             during_transition = self._anim_state is not None
@@ -8520,19 +8657,30 @@ class FullViewer(QDialog):
 
     def _hmv_render_snapshot(self, snapshot: AudioSnapshot,
                              events: tuple = (), dt_ms: float = 16.0):
-        if self._anim_state is not None:
-            return
-        if not self._reactive_enabled():
+        if (self._anim_state is not None or not self._reactive_enabled()
+                or not self._hmv_visuals_active()):
             self._hmv_effects.reset()
             self._hmv_p2.reset()
             self._sync_hmv_source_visibility()
             return
+        silent = (getattr(self, "_hmv_analysis_result", None) is not None
+                  and snapshot.energy < self._SILENT_ENERGY_THRESHOLD)
+        if silent:
+            events = tuple(event for event in events
+                           if event.kind not in (MusicEventKind.BEAT,
+                                                 MusicEventKind.DOWNBEAT))
         directive = self._hmv_director.update(snapshot, events)
         config = self._hmv_effect_config()
         self._hmv_effects.set_neon_enabled(
             bool(config.get("ss_reactive_outline", True)),
             bool(config.get("ss_reactive_glow", True)))
         enabled, strengths = effect_context_values(config)
+        # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+        fx_key = (self._fx_view_effect_key()
+                  if getattr(self, "_fx_view_mode", False) else None)
+        if fx_key is not None:
+            enabled = {key: key == fx_key for key in enabled}
+        # ── DEBUG ここまで ──
         strengths = {
             key: max(0.0, min(200.0, value * directive.effect_multipliers.get(key, 1.0)))
             for key, value in strengths.items()
@@ -8547,9 +8695,11 @@ class FullViewer(QDialog):
             device_pixel_ratio=self._scene_widget.devicePixelRatioF(),
             enabled=enabled,
             strengths=strengths,
-            sequence_mode=str(config.get("ss_effect_order_mode", "all")) == "sequence",
+            sequence_mode=(fx_key is None
+                           and str(config.get("ss_effect_order_mode", "all")) == "sequence"),
             sequence_index=self._effect_sequence_index,
             pulse_origin=self._pulse_origin(),
+            suppress_beat_events=silent,
         )
         view_scale = max(0.0001, float(getattr(self, "_reactive_base_view_scale", 1.0)))
         self._hmv_effects.view_scale(view_scale)
@@ -8562,7 +8712,7 @@ class FullViewer(QDialog):
             return
         player = getattr(self, "_bgm_player", None)
         if (player is None or not self._reactive_enabled() or not self._music_on
-                or self._hmv_paused
+                or not self._hmv_visuals_active()
                 or player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
             self._reactive_timer.stop()
             self._reset_reactive_frame()
@@ -8594,7 +8744,7 @@ class FullViewer(QDialog):
     def _legacy_reactive_step(self):
         player = getattr(self, "_bgm_player", None)
         if (player is None or not self._reactive_enabled() or not self._music_on
-                or self._hmv_paused or self._reactive_features is None
+                or not self._hmv_visuals_active() or self._reactive_features is None
                 or player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
             self._reactive_timer.stop()
             self._reset_reactive_frame()
@@ -8782,15 +8932,17 @@ class FullViewer(QDialog):
             self._info_lbl.setText(
                 f"{T('メタデータ読込中...')}  {self._hmv_waiting_completed}/{self._hmv_waiting_total}")
 
-    def _show_image(self):
+    def _show_image(self, suppress_transition: bool = False):
         if not self._paths: return
-        if self._hmv_startup_filter:
+        manual_view = (self._manual_view_override and not self._ss_running()
+                       and self._manual_view_available())
+        if not manual_view and self._hmv_startup_filter:
             self._show_hmv_waiting(T("HMV条件を適用中..."), pause=False)
             return
-        if self._hmv_playlist_worker is not None:
+        if not manual_view and self._hmv_playlist_worker is not None:
             self._show_hmv_waiting(T("HMV条件を適用中..."), pause=False)
             return
-        if self._hmv_playlist_applied and self._hmv_filter_pending():
+        if not manual_view and self._hmv_playlist_applied and self._hmv_filter_pending():
             self._show_hmv_waiting()
             return
         self._seekbar.setEnabled(True)
@@ -8810,7 +8962,10 @@ class FullViewer(QDialog):
                 and self._load_pending_seq == self._image_load_seq):
             return
         # 非同期デコード開始（キャッシュヒット時は即時描画、ミス時はローダー起動）
-        self._load_pixmap_async(path)
+        if suppress_transition:
+            self._load_pixmap_async(path, suppress_transition=True)
+        else:
+            self._load_pixmap_async(path)
         self._load_pending_key = key
         self._load_pending_seq = self._image_load_seq
 
@@ -8934,14 +9089,19 @@ class FullViewer(QDialog):
         self._seekbar.setRange(0, max(0, len(self._paths) - 1))
         self._sync_hmv_slide_plan()
 
-    def _next(self):
-        if self._hmv_filter_pending():
+    def _next(self, skip_transition: bool = False):
+        suppress_transition = skip_transition and self._anim_state is not None
+        if suppress_transition:
+            self._finish_transition()
+        if not self._manual_view_available():
             return
+        self._manual_view_override = True
         if not self._paths:
             self._show_hmv_waiting(T("選択した条件に一致する画像がありません。"), pause=False)
             return
         self._at_end = False
         self._slide_dir = 1   # [v2.35.3] 次へ = 正方向スライド
+        show_args = {"suppress_transition": True} if suppress_transition else {}
         if self._idx >= len(self._paths) - 1:
             if self._loop_mode == "loop":
                 if not self._hmv_filter_active():
@@ -8949,31 +9109,36 @@ class FullViewer(QDialog):
                     self._prefetch_neighbors()
                 else:
                     self._idx = 0
-                self._zoom = 1.0; self._show_image()
+                self._zoom = 1.0; self._show_image(**show_args)
             else:
-                self._at_end = True; self._show_image()
+                self._at_end = True; self._show_image(**show_args)
                 self._show_end_status(T("▌ 最後の画像です"))
                 self._finish_hmv_at_end()
         else:
-            self._idx += 1; self._zoom = 1.0; self._show_image()
+            self._idx += 1; self._zoom = 1.0; self._show_image(**show_args)
 
-    def _prev(self):
-        if self._hmv_filter_pending():
+    def _prev(self, skip_transition: bool = False):
+        suppress_transition = skip_transition and self._anim_state is not None
+        if suppress_transition:
+            self._finish_transition()
+        if not self._manual_view_available():
             return
+        self._manual_view_override = True
         if not self._paths:
             self._show_hmv_waiting(T("選択した条件に一致する画像がありません。"), pause=False)
             return
         self._at_end = False
         self._slide_dir = -1  # [v2.35.3] 前へ = 逆方向スライド
+        show_args = {"suppress_transition": True} if suppress_transition else {}
         if self._idx <= 0:
             if self._loop_mode == "loop":
-                self._idx = len(self._paths) - 1; self._zoom = 1.0; self._show_image()
+                self._idx = len(self._paths) - 1; self._zoom = 1.0; self._show_image(**show_args)
             else:
-                self._at_end = True; self._show_image()
+                self._at_end = True; self._show_image(**show_args)
                 self._show_end_status(T("▌ 最初の画像です"))
                 self._finish_hmv_at_end()
         else:
-            self._idx -= 1; self._zoom = 1.0; self._show_image()
+            self._idx -= 1; self._zoom = 1.0; self._show_image(**show_args)
 
     # ── シーク ────────────────────────────────────────────────────────────
     def _refresh_safety_info(self):
@@ -8987,8 +9152,6 @@ class FullViewer(QDialog):
         self._info_lbl.setText(f"[{safety}] {text or os.path.basename(path)}")
 
     def _on_seek_move(self, val: int):
-        if self._hmv_filter_pending():
-            return
         if 0 <= val < len(self._paths):
             self._seek_lbl.setText(f"{val+1}/{len(self._paths)}")
             path = self._paths[val]
@@ -8996,8 +9159,9 @@ class FullViewer(QDialog):
             self._info_lbl.setText(f"[{safety}] {os.path.basename(path)}")
 
     def _on_seek_release(self):
-        if self._hmv_filter_pending() or not self._paths:
+        if not self._paths or not self._manual_view_available():
             return
+        self._manual_view_override = True
         idx = self._seekbar.value()
         idx = max(0, min(len(self._paths)-1, idx))
         if idx != self._idx:
@@ -9749,6 +9913,11 @@ class FullViewer(QDialog):
         return self._hmv_startup_filter or self._hmv_playlist_worker is not None or (
             self._hmv_filter_active() and not self._hmv_metadata_ready())
 
+    def _manual_view_available(self) -> bool:
+        return (not self._hmv_filter_active()
+                or self._hmv_safety_mode() == "all"
+                or (self._hmv_playlist_applied and not self._hmv_filter_pending()))
+
     def _release_hmv_worker(self, worker):
         if worker in self._retired_hmv_workers:
             self._retired_hmv_workers.remove(worker)
@@ -9771,6 +9940,7 @@ class FullViewer(QDialog):
         self._paths = playlist
         self._sync_hmv_slide_plan()
         self._hmv_playlist_applied = self._hmv_filter_active()
+        self._manual_view_override = False
         self._seekbar.setRange(0, max(0, len(self._paths) - 1))
         self._seekbar.setEnabled(True)
         self._ss_btn.setEnabled(True)
@@ -9821,7 +9991,7 @@ class FullViewer(QDialog):
 
     def _apply_hmv_playlist(self, show_image: bool = True, keep_current: bool = False,
                             show_when_ready: bool = False) -> bool:
-        self._hmv_playlist_applied = self._hmv_filter_active()
+        self._hmv_playlist_applied = False
         if self._hmv_filter_active() and not self._hmv_metadata_ready():
             self._show_hmv_waiting()
             self._refresh_hmv_tag_summary()
@@ -10451,6 +10621,8 @@ class FullViewer(QDialog):
             mode=mode, interval_ms=interval, beat_every=beat_every, bar_every=1)
 
     def _hmv_slide_step(self):
+        if self._fx_view_mode:
+            return
         if not HAS_HMV_ANALYSIS:
             self._next()
             return
@@ -10641,6 +10813,8 @@ class FullViewer(QDialog):
                 self._hmv_complete_init_stage(
                     "analysis", "優先範囲の音声解析完了。再生開始可能",
                 )
+        if getattr(self, "_fx_view_mode", False):
+            self._sync_fx_view_controls()
         self._sync_reactive_timer()
         if self._wavesync_enabled() and self._ss_running():
             self._start_beat_sync()
@@ -10812,6 +10986,8 @@ class FullViewer(QDialog):
         self._mark_hmv_playback_started()
 
     def _on_beat_slide(self):
+        if getattr(self, "_fx_view_mode", False):
+            return
         if self._hmv_paused or not self._wavesync_active:
             return
         due_s = getattr(self, "_beat_slide_due_s", None)
@@ -10846,6 +11022,10 @@ class FullViewer(QDialog):
             self._ss_job.stop()
 
     def _toggle_ss(self):
+        if self._fx_view_mode:
+            self._fx_view_btn.setChecked(False)
+            self._start_ss()
+            return
         import time as _t
         _now = _t.monotonic()
         if _now - getattr(self, "_last_ss_toggle", 0.0) < 0.30:
@@ -10864,6 +11044,8 @@ class FullViewer(QDialog):
         if self._ss_job is not None:
             self._ss_job.stop()
         self._pause_audio_playback()
+        self._sync_reactive_timer()
+        self._sync_hmv_source_visibility()
         self._update_hmv_buttons()
 
     def _stop_ss(self):
@@ -10919,6 +11101,7 @@ class FullViewer(QDialog):
             self._hmv_start_pending = True
             self._show_hmv_waiting()
             return
+        self._manual_view_override = False
         if not self._hmv_random_cycle_initialized:
             self._hmv_random_cycle_initialized = True
             if not self._hmv_filter_active():
@@ -10927,6 +11110,7 @@ class FullViewer(QDialog):
                     self._show_image()
         if self._hmv_paused:
             self._hmv_paused = False
+            self._manual_view_override = False
             if self._music_on:
                 self._resume_audio_playback()
             if (self._wavesync_enabled() and self._music_on and self._beat_times
@@ -10942,6 +11126,7 @@ class FullViewer(QDialog):
                     self._configure_hmv_slide_scheduler()
                 self._ss_job.start(self._current_ss_interval_ms())
                 self._mark_hmv_playback_started()
+                self._sync_reactive_timer()
             self._update_hmv_buttons()
             return
         if self._ss_job is None:
@@ -10962,6 +11147,9 @@ class FullViewer(QDialog):
             self._configure_hmv_slide_scheduler()
         self._ss_job.start(self._current_ss_interval_ms())
         self._mark_hmv_playback_started()
+        self._sync_reactive_timer()
+        if self._reactive_enabled() and not self._pix_item.pixmap().isNull():
+            self._hmv_prepare_image(self._cur_path, self._pix_item.pixmap())
         self._update_hmv_buttons()
 
     def _resync_ss(self):
@@ -13032,9 +13220,9 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, T("完了"), T("サムネキャッシュを削除しました"))
 
     def _sync_anim_pool_enabled(self):
-        enabled = self._ss_anim_type.currentData() == "random"
-        self._ss_anim_pool_widget.setEnabled(enabled)
-        self._ss_anim_pool_label.setEnabled(enabled)
+        visible = self._ss_anim_type.currentData() == "random"
+        self._ss_anim_pool_widget.setVisible(visible)
+        self._ss_anim_pool_label.setVisible(visible)
         self._ss_anim_pool_widget.setToolTip(
             T("ランダム選択時のみ有効です。チェックした種類だけを使います。"))
 
@@ -16921,7 +17109,25 @@ class MainWindow(QMainWindow):
             self._overlay_refresh_preview([path])
 
     def _open_full(self, path: str):
-        if self._full_viewer and self._full_viewer.isVisible(): return
+        viewer = self._full_viewer
+        if viewer is not None:
+            try:
+                visible = viewer.isVisible()
+            except RuntimeError:
+                visible = False
+            if visible:
+                if viewer.isMinimized():
+                    viewer.showNormal()
+                viewer.raise_()
+                viewer.activateWindow()
+                if path in viewer._paths:
+                    viewer._idx = viewer._paths.index(path)
+                    viewer._zoom = 1.0
+                    viewer._at_end = False
+                    viewer._show_image()
+                return
+            self._full_viewer = None
+            viewer.deleteLater()
         # 表示側の安全分類にかかわらず、検索結果から分類を切り替えられるようにする。
         # 初回フィルター完了前は検索結果未確定のため、全走査パスを仮sourceにする。
         filter_pending = (self._filter_worker is not None
@@ -16930,7 +17136,7 @@ class MainWindow(QMainWindow):
         start_max = self._cfg.get("fullviewer_maximized", False)
         fit_mode = "actual" if self._cfg.get("fullviewer_fit_mode") == "actual" else "fit"
         _t0 = time.perf_counter()  # [v2.38.7] 一時的計装
-        self._full_viewer = FullViewer(
+        viewer = self._full_viewer = FullViewer(
             self, path, paths, self._loop_mode,
             start_maximized=start_max, fit_mode=fit_mode)
         self._full_viewer._open_t0 = _t0
@@ -16951,13 +17157,18 @@ class MainWindow(QMainWindow):
 
         def _on_fv_closed():
             # 閉じた時点の表示状態を保存
-            if self._full_viewer:
-                self._cfg["fullviewer_maximized"] = self._full_viewer.isMaximized()
-                self._cfg["fullviewer_fit_mode"] = self._full_viewer._fit_mode_pref
+            if self._full_viewer is viewer:
+                self._cfg["fullviewer_maximized"] = viewer.isMaximized()
+                self._cfg["fullviewer_fit_mode"] = viewer._fit_mode_pref
                 save_cfg(self._cfg)
-            self._full_viewer = None
+                self._full_viewer = None
 
-        self._full_viewer.finished.connect(_on_fv_closed)
+        def _on_fv_destroyed():
+            if self._full_viewer is viewer:
+                self._full_viewer = None
+
+        viewer.finished.connect(_on_fv_closed)
+        viewer.destroyed.connect(_on_fv_destroyed)
 
     def _remove_path(self, path: str):
         """FullViewer削除後の親リスト更新"""

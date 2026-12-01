@@ -110,6 +110,21 @@ class NeonAsyncTests(unittest.TestCase):
         finally:
             layer.dispose()
 
+    def test_dispose_disconnects_pending_neon_result(self):
+        scene = QGraphicsScene()
+        layer = effects.HmvEffectLayer(scene)
+        pixmap = QPixmap.fromImage(self.make_image(32))
+        loader = Mock()
+        try:
+            with patch.object(effects, "_start_neon_loader", return_value=loader):
+                layer.set_source_pixmap(pixmap, QRectF(0, 0, 32, 32), "pending")
+            layer.dispose()
+            loader.ready.disconnect.assert_called_once_with(layer._on_neon_assets_ready)
+            self.assertIsNone(layer._neon_loader)
+            self.assertEqual(layer._neon_key, "")
+        finally:
+            layer.dispose()
+
     def test_disabled_or_null_prefetch_does_not_start_worker(self):
         with patch.object(effects, "_start_neon_loader") as start:
             effects.prefetch_neon_assets(QImage(), "null", QRectF(0, 0, 1, 1), True, True)

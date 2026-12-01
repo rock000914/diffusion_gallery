@@ -131,6 +131,9 @@ def _reactive_viewer(position_ms):
     return SimpleNamespace(
         _bgm_player=player,
         _reactive_enabled=lambda: True,
+        _hmv_visuals_active=lambda: True,
+        _reactive_timer=Mock(),
+        _reset_reactive_frame=Mock(),
         _music_on=True,
         _hmv_paused=False,
         _hmv_analysis_result=result,
@@ -204,6 +207,7 @@ def _resume_viewer(*, wavesync_active=False):
         _hmv_filter_active=lambda: False,
         _hmv_filter_pending=lambda: False,
         _hmv_random_cycle_initialized=True,
+        _manual_view_override=False,
         _hmv_paused=True,
         _music_on=False,
         _wavesync_enabled=lambda: False,
@@ -217,6 +221,7 @@ def _resume_viewer(*, wavesync_active=False):
         _resume_audio_playback=Mock(),
         _schedule_next_beat_slide=Mock(),
         _mark_hmv_playback_started=Mock(),
+        _sync_reactive_timer=Mock(),
         _update_hmv_buttons=Mock(),
     )
     viewer._configure_hmv_slide_scheduler = pv.FullViewer._configure_hmv_slide_scheduler.__get__(viewer)

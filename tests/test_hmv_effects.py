@@ -13,7 +13,7 @@ for _key in ("LOCALAPPDATA", "APPDATA"):
     os.environ[_key] = str(Path(_ISOLATED_ROOT.name) / _key)
 os.environ["PNG_VIEWER_DEFAULT_FOLDER"] = _ISOLATED_ROOT.name
 
-from PySide6.QtCore import QPoint, QPropertyAnimation, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -165,6 +165,32 @@ class HmvEffectTests(unittest.TestCase):
         self.assertEqual(self.layer.view_scale(1.75), 1.75)
         self.assertEqual(self.layer.view_scale(), 1.75)
 
+    def test_scaled_source_items_keep_fitted_scene_rect_and_center(self):
+        pixmap = QPixmap(2048, 1536)
+        pixmap.fill(QColor(30, 70, 120))
+        self.layer.set_source_pixmap(pixmap)
+        self.layer.set_presentation_rect(QRectF(0, 0, 2048, 1536))
+        self.layer.update(self._context(), (), 0)
+        self.assertEqual(self.layer._display.size(), pixmap.size().scaled(
+            QSize(896, 672), Qt.AspectRatioMode.KeepAspectRatio))
+        self.assertAlmostEqual(self.layer._image_scale, 16.0 / 7.0, delta=1e-9)
+        items = (self.layer._source_item, self.layer._distortion_item,
+                 self.layer._glitch_item, self.layer._outline_item,
+                 self.layer._glow_item)
+        for item in items:
+            with self.subTest(item=item.data(0)):
+                rect = item.mapRectToScene(item.boundingRect())
+                self.assertAlmostEqual(rect.left(), self.layer._fitted.left(), delta=1e-6)
+                self.assertAlmostEqual(rect.top(), self.layer._fitted.top(), delta=1e-6)
+                self.assertAlmostEqual(rect.right(), self.layer._fitted.right(), delta=1e-6)
+                self.assertAlmostEqual(rect.bottom(), self.layer._fitted.bottom(), delta=1e-6)
+                self.assertAlmostEqual(rect.center(), self.layer._fitted.center(), delta=1e-6)
+        self.layer.set_beat_pulse_scale(1.10)
+        for item in items:
+            with self.subTest(pulse_item=item.data(0)):
+                rect = item.mapRectToScene(item.boundingRect())
+                self.assertAlmostEqual(rect.center(), self.layer._fitted.center(), delta=1e-6)
+
     def test_pulse_expansion_keeps_selected_origin_fixed(self):
         item = self.layer._source_item
         for origin in ("center", "top", "bottom", "left", "right"):
@@ -183,7 +209,11 @@ class HmvEffectTests(unittest.TestCase):
                     self.assertAlmostEqual(rect.left(), self.layer._fitted.left())
                 else:
                     self.assertAlmostEqual(rect.right(), self.layer._fitted.right())
-                self.assertEqual(item.pos(), self.layer._fitted.topLeft())
+                origin = item.transformOriginPoint()
+                expected_pos = self.layer._fitted.topLeft() + QPointF(
+                    origin.x() * (self.layer._image_scale - 1.0),
+                    origin.y() * (self.layer._image_scale - 1.0))
+                self.assertEqual(item.pos(), expected_pos)
 
     def test_disabled_neon_skips_pixel_map_build(self):
         layer = HmvEffectLayer(self.scene)

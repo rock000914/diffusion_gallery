@@ -192,6 +192,7 @@ class EffectContext:
     sequence_mode: bool = False
     sequence_index: int = 0
     pulse_origin: str = "center"
+    suppress_beat_events: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "elapsed_ms", max(0.0, float(self.elapsed_ms)))

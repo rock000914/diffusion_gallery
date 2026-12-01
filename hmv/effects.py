@@ -579,6 +579,7 @@ class HmvEffectLayer:
         self._display = QPixmap()
         self._source_identity = ""
         self._neon_key = ""
+        self._neon_loader = None
         self._presentation = QRectF()
         self._fitted = QRectF()
         self._image_scale = 1.0
@@ -607,6 +608,8 @@ class HmvEffectLayer:
         self._previous_onset = 0.0
         self._previous_low = 0.0
         self._last_fallback_kick = -1.0
+        self._last_onset_kick = -1.0
+        self._fallback_kick_armed = True
         self._line_ripples: list[_Ripple] = []
         self._line_pool: list[QGraphicsEllipseItem] = []
         self._shockwaves: list[_Ripple] = []
@@ -779,42 +782,58 @@ class HmvEffectLayer:
         for event in events:
             strengths[event.kind] = max(strengths[event.kind], event.strength)
 
+        if context.suppress_beat_events:
+            strengths[MusicEventKind.BEAT] = 0.0
+            strengths[MusicEventKind.DOWNBEAT] = 0.0
         beat_index = snapshot.beat_index
         bar_index = snapshot.bar_index
         beat_changed = beat_index >= 0 and beat_index != self._last_beat_index
         bar_changed = bar_index >= 0 and bar_index != self._last_bar_index
-        if snapshot.playing and beat_changed and not (
-                strengths[MusicEventKind.BEAT] or strengths[MusicEventKind.DOWNBEAT]):
+        if (snapshot.playing and beat_changed and not context.suppress_beat_events
+                and not (strengths[MusicEventKind.BEAT]
+                         or strengths[MusicEventKind.DOWNBEAT])):
             strengths[MusicEventKind.BEAT] = max(0.55, snapshot.beat)
             if bar_changed or beat_index % 4 == 0:
                 strengths[MusicEventKind.DOWNBEAT] = max(0.7, snapshot.beat)
-        if snapshot.playing and bar_changed and not strengths[MusicEventKind.DOWNBEAT]:
+        if (snapshot.playing and bar_changed and not context.suppress_beat_events
+                and not strengths[MusicEventKind.DOWNBEAT]):
             strengths[MusicEventKind.DOWNBEAT] = max(0.65, snapshot.beat)
         if snapshot.is_drop and self._last_section is not HmvSection.DROP:
             strengths[MusicEventKind.DROP] = max(
                 strengths[MusicEventKind.DROP], 0.75 + snapshot.drop_intensity * 0.25)
 
         low = max(snapshot.sub_bass, snapshot.bass)
-        if snapshot.playing and not strengths[MusicEventKind.KICK]:
+        if low < 0.20:
+            self._fallback_kick_armed = True
+        if strengths[MusicEventKind.KICK] > 0:
+            self._fallback_kick_armed = False
+        elif strengths[MusicEventKind.ONSET] >= 0.30:
+            self._last_onset_kick = self._elapsed
+            self._fallback_kick_armed = False
+        elif snapshot.playing and self._fallback_kick_armed:
             onset_kick = (snapshot.onset > max(0.30, self._previous_onset + 0.08)
                           and low > 0.26)
             bass_kick = low > max(0.42, self._previous_low + 0.12)
             if ((onset_kick or bass_kick)
-                    and self._elapsed - self._last_fallback_kick > 0.18):
+                    and self._elapsed - self._last_fallback_kick > 0.18
+                    and self._elapsed - self._last_onset_kick > 0.18):
                 strengths[MusicEventKind.KICK] = _clamp(low * 0.65 + snapshot.onset * 0.35)
                 self._last_fallback_kick = self._elapsed
+                self._fallback_kick_armed = False
 
         kick = strengths[MusicEventKind.KICK]
+        onset = strengths[MusicEventKind.ONSET]
+        if onset >= 0.30:
+            kick = max(kick, onset)
         beat = strengths[MusicEventKind.BEAT]
         downbeat = strengths[MusicEventKind.DOWNBEAT]
-        onset = strengths[MusicEventKind.ONSET]
         drop_event = strengths[MusicEventKind.DROP]
         bar = max(downbeat, drop_event)
         self._kick_env = max(self._kick_env * math.exp(-dt / 0.12), kick)
         beat_phase = (snapshot.beat * math.exp(-snapshot.beat_phase * 5.0)
-                      if snapshot.playing else 0.0)
+                      if snapshot.playing and not context.suppress_beat_events else 0.0)
         bar_phase = (snapshot.beat * math.exp(-snapshot.bar_phase * 5.0)
-                     if snapshot.playing else 0.0)
+                     if snapshot.playing and not context.suppress_beat_events else 0.0)
         self._beat_env = max(
             self._beat_env * math.exp(-dt / 0.16), beat, beat_phase * 0.75)
         self._bar_env = max(
@@ -904,6 +923,7 @@ class HmvEffectLayer:
 
     def _prepare_neon_assets(self) -> None:
         self._neon_key = ""
+        self._disconnect_neon_loader()
         self._outline_pixmaps = ()
         self._glow_pixmaps = ()
         self._outline_item.setPixmap(QPixmap())
@@ -923,13 +943,23 @@ class HmvEffectLayer:
         if cached is not None:
             self._apply_neon_images(*cached)
             return
-        _start_neon_loader(
+        self._neon_loader = _start_neon_loader(
             self._display.toImage(), self._source_identity, self._presentation,
             self._neon_outline_enabled, self._neon_glow_enabled,
             self._on_neon_assets_ready,
         )
 
+    def _disconnect_neon_loader(self) -> None:
+        loader = self._neon_loader
+        self._neon_loader = None
+        if loader is not None:
+            try:
+                loader.ready.disconnect(self._on_neon_assets_ready)
+            except (RuntimeError, TypeError):
+                pass
+
     def _on_neon_assets_ready(self, key: str, outlines, glows) -> None:
+        self._neon_loader = None
         if self._disposed or key != self._neon_key:
             return
         self._apply_neon_images(outlines, glows)
@@ -967,10 +997,14 @@ class HmvEffectLayer:
         top_left = self._fitted.topLeft()
         origin = QPointF(*pulse_origin_xy(
             self._display.width(), self._display.height(), self._context.pulse_origin))
+        pos = top_left + QPointF(
+            origin.x() * (self._image_scale - 1.0),
+            origin.y() * (self._image_scale - 1.0),
+        )
         for item in (self._source_item, self._distortion_item, self._glitch_item,
                      self._outline_item, self._glow_item):
             item.setTransformOriginPoint(origin)
-            item.setPos(top_left)
+            item.setPos(pos)
             item.setScale(self._image_scale)
         size = QSize(max(1, round(self._fitted.width())),
                      max(1, round(self._fitted.height())))
@@ -1314,6 +1348,8 @@ class HmvEffectLayer:
         self._last_section = HmvSection.NORMAL
         self._previous_onset = self._previous_low = 0.0
         self._last_fallback_kick = -1.0
+        self._last_onset_kick = -1.0
+        self._fallback_kick_armed = True
         self._spectrum_levels = [0.0] * 24
         self._spectrum_was_active = False
         self._readability_guard = 1.0
@@ -1331,6 +1367,8 @@ class HmvEffectLayer:
             return
         self.reset()
         self._disposed = True
+        self._neon_key = ""
+        self._disconnect_neon_loader()
         for item in self._items:
             try:
                 self._scene.removeItem(item)

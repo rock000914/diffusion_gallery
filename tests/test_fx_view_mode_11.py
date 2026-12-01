@@ -1,0 +1,151 @@
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+ISOLATED = tempfile.TemporaryDirectory(prefix="dg_fx_view_11_")
+for key in ("LOCALAPPDATA", "APPDATA"):
+    os.environ[key] = str(Path(ISOLATED.name) / key)
+os.environ["PNG_VIEWER_DEFAULT_FOLDER"] = ISOLATED.name
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.argv = ["png_viewer.py"]
+sys.path.insert(0, str(ROOT))
+
+from PIL import Image
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QImage
+from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtWidgets import QApplication, QWidget
+
+import png_viewer as pv
+from hmv.contracts import AudioSnapshot
+
+
+class _Parent(QWidget):
+    def __init__(self, config):
+        super().__init__()
+        self._cfg = config
+
+    def _compose_overlay(self, pixmap, path, width, height, source_ratio=1.0):
+        return pixmap
+
+
+class FxViewMode11Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = Path(ISOLATED.name) / "images"
+        folder.mkdir()
+        cls.paths = []
+        for index, color in enumerate(((50, 80, 160), (150, 60, 100))):
+            path = folder / f"fx_{index}.png"
+            Image.new("RGB", (128, 96), color).save(path)
+            cls.paths.append(str(path))
+            pv._mem_put(pv._fv_cache_key(str(path), 0), QImage(str(path)))
+        cls.app = QApplication.instance() or QApplication(sys.argv)
+
+    def setUp(self):
+        self.config = dict(pv.HMV_PRESET_DEFAULTS)
+        self.config.update({"ss_bgm_folder": "", "ss_voice_folder": "",
+                            "ss_reactive_enabled": True,
+                            "fullviewer_fit_mode": "fit"})
+        self.parent = _Parent(self.config)
+        self.viewer = pv.FullViewer(self.parent, self.paths[0], self.paths)
+        self.viewer._bgm_player = Mock()
+        self.viewer._bgm_player.playbackState.return_value = QMediaPlayer.PlaybackState.PlayingState
+        self.viewer._bgm_player.position.return_value = 0
+        self.viewer._bgm_player.duration.return_value = 60000
+        self.viewer._music_on = True
+        self.viewer.show()
+        self.app.processEvents()
+
+    def tearDown(self):
+        self.viewer.close()
+        self.parent.close()
+        self.app.processEvents()
+
+    def test_mode_freezes_slides_keeps_hmv_active_and_restores_running(self):
+        self.viewer._start_ss()
+        for _ in range(100):
+            self.app.processEvents()
+            if self.viewer._cur_path == self.paths[0]:
+                break
+        self.assertEqual(self.viewer._cur_path, self.paths[0])
+        self.viewer._bgm_player = Mock()
+        self.viewer._bgm_player.playbackState.return_value = QMediaPlayer.PlaybackState.PlayingState
+        self.viewer._bgm_player.position.return_value = 0
+        self.viewer._bgm_player.duration.return_value = 60000
+        self.viewer._sync_reactive_timer()
+        self.assertTrue(self.viewer._ss_running())
+        self.viewer._fx_view_btn.setChecked(True)
+        self.assertFalse(self.viewer._ss_running())
+        self.assertFalse(self.viewer._ss_job.isActive())
+        self.assertTrue(self.viewer._reactive_enabled())
+        self.assertTrue(self.viewer._hmv_visuals_active())
+        self.assertTrue(self.viewer._reactive_timer.isActive())
+        self.assertTrue(self.viewer._beat_pulse_timer.isActive())
+        self.viewer._hmv_slide_step()
+        self.viewer._on_beat_slide()
+        self.assertEqual(self.viewer._cur_path, self.paths[0])
+        self.viewer._fx_view_btn.setChecked(False)
+        self.assertTrue(self.viewer._ss_running())
+
+    def test_mode_restores_stopped_state_and_never_writes_config(self):
+        before = dict(self.config)
+        self.viewer._bgm_player.playbackState.return_value = QMediaPlayer.PlaybackState.StoppedState
+        with patch.object(self.viewer, "_start_audio_playback") as start_audio, \
+                patch.object(self.viewer, "_stop_audio_playback") as stop_audio:
+            self.viewer._fx_view_btn.setChecked(True)
+            start_audio.assert_called_once_with()
+            stop_audio.assert_not_called()
+            self.viewer._fx_view_btn.setChecked(False)
+            stop_audio.assert_called_once_with()
+        self.assertFalse(self.viewer._ss_running())
+        self.assertEqual(self.config, before)
+        self.viewer.close()
+        self.viewer = pv.FullViewer(self.parent, self.paths[0], self.paths)
+        self.assertFalse(self.viewer._fx_view_mode)
+
+    def test_manual_navigation_works_and_every_effect_is_isolated(self):
+        self.viewer._fx_view_btn.setChecked(True)
+        self.viewer._next()
+        self.assertEqual(self.viewer._cur_path, self.paths[1])
+        for index, spec in enumerate(pv.EFFECT_SPECS):
+            self.viewer._fx_view_index = index
+            self.viewer._sync_fx_view_controls()
+            self.assertEqual(self.viewer._fx_name_lbl.text(), self.viewer._fx_view_label())
+            with patch.object(self.viewer._hmv_effects, "update") as effect_update, \
+                    patch.object(self.viewer._hmv_p2, "update") as p2_update:
+                self.viewer._hmv_render_snapshot(AudioSnapshot(playing=True))
+                enabled = effect_update.call_args.args[0].enabled
+                self.assertEqual({key for key, value in enabled.items() if value}, {spec.key})
+                self.assertEqual(p2_update.call_args.args[0].enabled, enabled)
+        self.viewer._fx_next_btn.click()
+        self.assertEqual(self.viewer._fx_view_index, 0)
+        self.viewer._fx_prev_btn.click()
+        self.assertEqual(self.viewer._fx_view_index, 21)
+
+    def test_pool_row_visibility_preserves_checks(self):
+        self.config.update({"ss_anim_type": "fade", "ss_anim_pool": ["slide_lr"]})
+        dialog = pv.SettingsDialog(self.parent, self.config, [".png"], "loop")
+        dialog.show()
+        self.app.processEvents()
+        try:
+            self.assertTrue(dialog._ss_anim_pool_widget.isHidden())
+            self.assertFalse(dialog._ss_anim_pool_label.isVisible())
+            dialog._ss_anim_type.setCurrentIndex(dialog._ss_anim_type.findData("random"))
+            self.assertFalse(dialog._ss_anim_pool_widget.isHidden())
+            self.assertFalse(dialog._ss_anim_pool_label.isHidden())
+            self.assertTrue(dialog._ss_anim_pool_boxes["slide_lr"].isChecked())
+            dialog._ss_anim_type.setCurrentIndex(dialog._ss_anim_type.findData("fade"))
+            self.assertTrue(dialog._ss_anim_pool_widget.isHidden())
+            dialog._ss_anim_type.setCurrentIndex(dialog._ss_anim_type.findData("random"))
+            self.assertTrue(dialog._ss_anim_pool_boxes["slide_lr"].isChecked())
+        finally:
+            dialog.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

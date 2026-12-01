@@ -54,6 +54,49 @@ class SlideshowTimingTests(unittest.TestCase):
                 self.assertEqual(item.pos(), QPointF(0, 0))
                 item.setScale(1.0)
 
+    def test_commit_new_passes_new_path_to_reactive_prepare(self):
+        scene = QGraphicsScene()
+        item = QGraphicsPixmapItem()
+        scene.addItem(item)
+        prepare = Mock()
+        viewer = SimpleNamespace(
+            _audio_cfg=lambda key, default: default,
+            _pix_item=item, _scene=scene, _cur_path="old.png",
+            _hide_fx=Mock(), _hide_stripe=Mock(), _apply_view=Mock(),
+            _reactive_prepare_image=prepare,
+            _sync_reactive_timer=Mock(),
+        )
+        viewer._pulse_origin = lambda: pv.FullViewer._pulse_origin(viewer)
+        viewer._apply_pulse_origin = lambda target, width, height: \
+            pv.FullViewer._apply_pulse_origin(viewer, target, width, height)
+        pixmap = QPixmap(200, 100)
+        pv.FullViewer._commit_new(viewer, pixmap, "new.png")
+        prepare.assert_called_once_with("new.png", pixmap)
+        viewer._sync_reactive_timer.assert_called_once_with(prepare_path="new.png")
+
+    def test_sync_reactive_timer_prepares_the_explicit_new_path(self):
+        timer = Mock()
+        timer.isActive.return_value = False
+        prepare = Mock()
+        pixmap = QPixmap(200, 100)
+        viewer = SimpleNamespace(
+            _bgm_player=Mock(), _music_on=True, _hmv_paused=False,
+            _reactive_enabled=lambda: True, _hmv_visuals_active=lambda: True,
+            _ss_running=lambda: True,
+            _reactive_timer=timer, _hmv_prepare_image=prepare,
+            _anim_state=None, _cur_path="old.png",
+            _pix_item=SimpleNamespace(pixmap=lambda: pixmap, setScale=Mock()),
+            _audio_cfg=lambda key, default: False,
+            _beat_pulse_timer=Mock(), _hmv_effects=Mock(),
+            _beat_pulse_started_at=None, _beat_pulse_last_index=-1,
+            _reset_reactive_frame=Mock(),
+        )
+        viewer._bgm_player.playbackState.return_value = \
+            QMediaPlayer.PlaybackState.PlayingState
+        pv.FullViewer._sync_reactive_timer(viewer, prepare_path="new.png")
+        prepare.assert_called_once_with("new.png", pixmap)
+        timer.start.assert_called_once_with()
+
     def test_pulse_curve_matches_decided_attack_and_decay(self):
         expected = ((0, 1.000), (10, 1.074), (20, 1.097), (35, 1.100),
                     (70, 1.068), (100, 1.049), (175, 1.021),
@@ -216,6 +259,8 @@ class SlideshowTimingTests(unittest.TestCase):
         effect_config = {"ss_effect_order_mode": "sequence"}
         viewer = SimpleNamespace(
             _anim_state=None, _reactive_enabled=lambda: True,
+            _hmv_visuals_active=lambda: True,
+            _sync_hmv_source_visibility=Mock(),
             _hmv_director=SimpleNamespace(update=lambda *args: SimpleNamespace(
                 effect_multipliers={}, master_intensity=1.0)),
             _hmv_effect_config=lambda: effect_config,

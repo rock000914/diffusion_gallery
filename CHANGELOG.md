@@ -4,6 +4,112 @@ PNG/画像メタデータビューア (PySide6版) — 更新履歴
 
 ---
 
+## [v2.43.16] 2026-11-30
+
+### 修正（ONSETキック・無音拍・FX鑑賞・既存ビュアー）
+- 第12弾：ONSETイベントのstrengthが0.30以上の場合をキック相当として`_kick_env`とkick共通トリガへ参加。ONSET受理時もフォールバックをdisarmし、第10弾のre-arm条件・閾値は維持。
+- 第13弾：FX鑑賞中のスライドボタンを無効化せず、スライド開始時は鑑賞モードを解除して通常送りへ復帰。解析結果のない曲は鑑賞モード入場時に解析を開始し、ツールバー名に「（解析中…）」を表示。部分解析結果の投入後も解析完了まで表示を維持し、完了後はモードを再入力せず描画へ反映。
+- 第14弾：解析済みスナップショットのenergyが0.05未満の間、毎拍パルスとBEAT／DOWNBEAT由来の効果発火を停止。解析結果のないグリッド代替経路と画像送りタイミングは従来どおり。
+- 第15弾：表示中のFullViewerへ再度開く要求があった場合は最小化から復元して前面へ出し、クリック画像がリスト内ならその画像へ移動。非表示の残存参照は破棄し、destroyed時は現在の参照と同一なビュアーだけをクリア。
+
+### 検証
+- 追加した第12〜15弾の回帰テストを含め、最終コードはWindows実Qt **280件成功**（59.456秒）、offscreen **280件成功**（83.282秒）。Windows click smokeは21 cycles・最大224.93ms、neon smokeは最大build 293.59ms・最大GUI gap 115.82ms、watchdogいずれも0。
+- 第12弾の数値acceptanceは**未達**（A: 32/32だが余分30、B: 63/64、C: 82/128）。VOL27の実KICK27窓は各1山、fallback 1回、最大`_kick_env` 0.9104135483503342で従来値一致。ユーザー決定により実装は現状維持とし、仕様緩和・解析側変更は行っていない。
+- 第14弾のレイヤー検証は解析済み無音のBEAT/DOWNBEAT rising fire 0、未解析グリッド59回、解析済み演奏59回。証跡：`.tmp/evidence_v24316/numeric_summary.json`。
+- 第15弾の最終EXE検証は、前面化・最小化復元のみ成功。画像1への移動と直後の再オープンは失敗し、10回開閉は画像1を選択できず中断した。プローブ側のクリック座標・選択操作とアプリ側の動作が未切り分けのため、全成功とは扱わない。証跡：`.tmp/evidence_v24316/exe_result.json`。
+- 第13弾の最終EXE検証は、解析中ラベルまでのソース側確認に対し、実EXEの反応差分0・スライド遷移失敗のため未達。第14弾の最終EXE検証は無音区間の最大差分7.817/255で静止条件未達。証跡：`.tmp/evidence_v24316_fx13_real/`、`.tmp/evidence_v24316_fx14_real/`。
+- 配布EXEは未更新。最終ビルドは`.tmp/fx_view_12_15_final_dist/png_viewer.exe`、185,168,183 bytes、SHA256 `a43e4600fece5286a025786d7158eeae3c07853d5fcbab8f59316d0267c58728`。実機未達のため`dist/png_viewer.exe`へは上書きしていない。
+
+---
+
+## [v2.43.15] 2026-11-30
+
+### 追加（デバッグ用FX鑑賞モード）
+- FullViewerツールバーにチェック可能な「FX鑑賞」ボタンと、◀／▶・エフェクト名表示を追加。実行時専用フラグで管理し、設定ファイルには保存しない。
+- 鑑賞モード中は通常タイマー・拍同期・波形同期による画像送りを停止し、手動送りとBGM/HMV描画は継続。停止状態から入った場合はBGMを開始し、終了時に入る前のスライドショー実行／停止状態へ復元する。自身が開始したBGMだけを停止する。
+- `EFFECT_SPECS` 全22種を巡回でき、選択中の1エフェクトのみを実行時の有効集合で有効化。強さ設定とsequenceモードの通常動作は変更しない。
+
+### 修正（アニメーションプール行）
+- 設定ダイアログのランダムアニメーションプール行を、種類が「ランダム」のときだけ表示するよう変更。チェック状態と保存処理は従来どおり保持する。
+
+### 検証
+- 回帰テスト4件を追加し、Windows実Qt **261件成功**（95.462秒）、offscreen **261件成功**（78.753秒）。watchdogファイルはいずれも0。
+- Windows click smoke：21 cycles・最大214.63ms、neon smoke：async builds 1・最大build 370.95ms・最大GUI gap 108.56ms。offscreenは各最大149.94ms／270.89ms／60.24ms。
+- ログ：`.tmp/fx_view_11_tests_windows.log`、`.tmp/fx_view_11_tests_offscreen.log`、`.tmp/evidence_fx_view_11_real_v24315/pytest_all.txt`。
+
+### 配布ビルド・実EXE検証
+- 最終`dist/png_viewer.exe`を更新：サイズ **219,684,164 bytes**、SHA256 `4bee444953af3bcec2e35b5dc11b19ea0cf82b6f67705cde900cc32096b2749e`。
+- 隔離設定の実EXEでFX鑑賞UI、BGM再生（音声セッションstate=1・peak 0.10758）と全viewport差分の15ピーク一致を確認。**62.578秒間IMAGE 0固定**、全22効果の個別選択・一周、OFF時のスライドショー実行状態復元、再起動時OFF・FX設定キー非保存を確認。
+- 設定ダイアログは「ランダム（毎回くじ）」でプール行と6チェックボックスを表示し、「フェード」では行全体を非表示とすることを確認。証跡：`.tmp/evidence_fx_view_11_real_v24315/result.json`、`05_fx_fixed_start.png`、`06_fx_fixed_62s.png`、`07_fx_off_restored.png`、`08b_settings_fullviewer_random.png`、`08c_settings_fullviewer_fixed.png`。
+- 音声セッションAPIは再生stateとpeakのみ取得でき、再生positionは未確認（`position_seconds=null`）。これは再生否定ではなく計測APIの制約。
+
+---
+
+## [v2.43.14] 2026-11-30
+
+### 修正（キックパルス二度打ち・re-arm）
+- `HmvEffectLayer._process_events`のフォールバックキックをre-arm方式へ変更。本物／フォールバック問わずキック受理後は disarm し、`max(sub_bass, bass)`が0.20未満になるまで再発火しない。既存閾値・最小間隔0.18秒・本物KICKイベントの即時発火は維持。
+- 回帰テスト4件を追加。VOL27の143.55BPM帯30秒窓（実KICK27回）では全27件の−16〜+240ms窓がちょうど1山、非実フォールバック山は初期1回のみ（上限10以内）。
+- 新規120BPMグリッド音源でA=4分音符32／C=16分音符128を検証し、各打点±48ms内にちょうど1山、余分山0、125ms間隔の実イベント抑制なし。
+- 隔離実EXE（219,684,460 bytes、SHA256 `3560d43fa4ad1e9aa015aba2307cd52fe002a2ab7c12a0fda267f3a02bafd120`）でVOL27のHMVパルスを8秒・151サンプル観測。0.125–0.16秒級の短間隔ピークは観測されず。証跡：`.tmp/evidence_kick_rearm_10/summary.json`、`VOL27_results.json`、`kick_grid_results.json`、`exe/exe_visual.json`。
+
+### 修正（連続クリックでの即時skip）
+- 実EXE検証で、同じ位置への連続クリックの2回目がQtの`MouseButtonDblClick`へ変わり、`MouseButtonPress`だけを処理していたためskipされない経路を確認。viewportの`MouseButtonDblClick`も同じ手動送り・one-shot抑制処理へ渡すよう修正。
+- ダブルクリックイベントの回帰テストを追加し、単一クリックとダブルクリックの双方で遷移中index 2への即時skip、`_anim_state=None`、suppression token解除を検証。
+
+### 検証（Windows実Qt・offscreen）
+- 全スイート **253件成功**：Windows実Qt **52.276秒**、offscreen **66.474秒**。Windows click smokeは21 cycles・最大180.35ms・watchdog 0、neon smokeはopen 227.58ms・async builds 2・最大build 229.43ms・最大GUI gap 55.21ms・watchdog 0。offscreenの各最大値は130.33ms／307.80ms／302.48ms／96.77ms、いずれもwatchdog 0。
+- 実EXEのHMV配置probeで、2048×1536画像のstatic表示とslideshow表示の特徴中心差は **[-0.026500, 0.047079]px**、サイズ差 **[-1, -1]px**。白画面0、`PrintWindow(PW_RENDERFULLCONTENT=2)`成功。
+- 同EXEで3,000ms fade中に連続クリックし、クリックからキャプチャ完了まで **240.661ms**、即時画像と3.4秒後の静止画像の平均差分 **0.0**を確認。次の通常prevでは遷移中画面が第三画像とも第二静止画像とも異なり、one-shot抑制が残っていないことを確認（差分6.006484／76.526005）。
+- 証拠：`.tmp/exe_regression_evidence_20261130_v24314/evidence.json`、`hmv_slideshow.png`、`click_skipped_immediate.png`、`click_third_settled.png`、`one_shot_transition_mid.png`。
+
+### 配布ビルド・実EXE検証
+- 最終`dist/png_viewer.exe`を更新：サイズ **224,490,830 bytes**、SHA256 `1d43846cbd01cc9a6bfed7e03312e38bfbaa24b99a4b352254487c2830521ab4`、更新 **2026-11-30 04:10:14 +09:00**。旧v2.43.12は`.tmp/png_viewer-v2.43.12-backup.exe`へ保存。ビルドログ：`.tmp/build-v2.43.14-isolated.log`。
+- CArchive直接検証は`latest_explicit`／`timing_final`の2レコードとも合格。内部`APP_VERSION=v2.43.14`、`ANALYZER_VERSION=hmv-audio-15`、埋め込みコードSHA256一致、音声モジュール8種、soundfile／llvmlite DLLとVC runtime収録・実ロード成功、UPX無効を確認。証拠：`.tmp/exe_audio_package_v24314.json`、`.tmp/exe_audio_package_v24314_final_dist.json`。
+- 隔離設定で実EXEを起動し、音声解析・HMV・slideshow・pause・resume・stop・通常closeのautomated gate **15/15合格**。82.6875秒のNPZは`complete=true`・201拍・BPM 144.927536・local anchor 14/14、pause／stopは通常pixmapとcontent delta 0.0、resumeでHMV演出再開、終了コード0。証拠：`.tmp/evidence_20261130_v24314_audio/analysis_evidence.json`。
+- 実EXEの手動右送り・左送り差分はともに **81.532173**、通常終了コード **0**。証拠：`.tmp/evidence_20261130_v24314/exe_smoke.json`、`exe_0.png`〜`exe_3.png`。
+
+---
+
+## [v2.43.13] 2026-11-30
+
+### 修正（スライドショー左上ズレ・クリックスキップ）
+- `HmvEffectLayer._layout_items()`のsource／distortion／glitch／outline／glowを、transform origin周りのscaleによる左上への伸びを相殺する位置へ変更。2048×1536画像ではdisplay 896×672・`_image_scale=2.2857142857142856`でも、各itemのscene rectを`[0,0,2048,1536]`に維持。
+- 遷移中のviewportクリックで現在の遷移を即時確定し、その操作で新しく開始した画像要求だけ次の遷移を抑制。抑制tokenを`(path, rot, request_id)`に限定し、同期cache・非同期decode・placeholder・stale result・decode失敗・別要求への取り消しで安全に消費または解除。
+
+### 検証（Windows実Qt・offscreen）
+- 回帰テスト4件を追加し、全スイート **252件成功**：Windows実Qt **49.024秒**、offscreen **46.584秒**。Windows click smokeは21 cycles・最大140.13ms・watchdog 0、neon smokeはopen 211.04ms・async builds 2・最大build 206.17ms・最大GUI gap 53.1ms・watchdog 0。offscreenの各最大値は100.79ms／242.56ms／37.93ms、いずれもwatchdog 0。
+- Windows実Qtの独立probeで2048×1536のHMV source 5 itemがすべて`_fitted`と一致し、viewport中心誤差は最大 **1px**。`PrintWindow(PW_RENDERFULLCONTENT=2)`成功・白画面0。
+- 同probeで3,000msのfade遷移中に左クリックし、**9.717ms**で`_anim_state=None`・次画像index 2・suppression token解除を確認。次の通常prevでは遷移が再開し、one-shot限定を確認。証拠：`.tmp/regression_evidence_20261130.json`、`.tmp/regression_20261130_hmv_layout.png`、`.tmp/regression_20261130_click_before.png`、`.tmp/regression_20261130_click_after.png`。
+
+---
+
+## [v2.43.12] 2026-11-30
+
+### 修正（表示・操作応答・HMV限定）
+- FullViewerのWindows実Qt viewportをrasterへ統一し、`QOpenGLWidget`経由の未描画白画面を排除。fit decodeは`QImageReader.setScaledSize()`へ渡す寸法を`KeepAspectRatio`で計算し、viewport比率による画像の横伸びを防止。
+- 遷移中resizeで旧view transformが残り、画像が左上へ欠ける経路を修正。遷移中も現在のviewportからfit scaleと中心を即時再適用し、横長→縦長の切替後も中央配置を維持。
+- HMV source可視化・reactive timer・beat pulse・effect snapshotをslideshow実行中だけへ限定。手動送りでは通常pixmapを表示し、slideshow開始時にsourceを再登録、pause／stopで通常pixmapへ復帰。
+- metadata適用中の手動next／prev／seekを応答可能に変更。strict safetyでは新playlist確定まで旧一覧への手動遷移を禁止し、条件変更・再適用中も適用済み判定だけでは許可しない。`all`では従来どおり手動操作を許可。
+- 新画像確定時にreactive prepareとtimer再準備へ明示的な新pathを渡し、同尺寸画像切替で旧pathのネオンassetが混ざる経路を防止。
+- 破棄済みHMV effect layerへ遅延neon resultが到達する経路を遮断。pending loaderを追跡して`ready.disconnect()`し、stale keyとdisposed状態を両方で拒否。
+- pause時に`_sync_reactive_timer()`を再評価し、再生中に始まっていたbeat pulse timerを停止。全22効果の実画面stressでpause後のpulse timer残存を検出して修正。
+
+### 検証（Windows実Qt・offscreen）
+- 全スイート **248件成功**：Windows実Qt **43.129秒**、offscreen **41.239秒**。Windows click smokeは21 cycles・最大154.87ms・watchdog 0、neon smokeはopen 202.77ms・async builds 2・最大build 198.73ms・最大GUI gap 54.83ms・watchdog 0。offscreenの各最大値は103.48ms／229.66ms／35.89ms、いずれもwatchdog 0。
+- Windows実Qtの独立visual probeで手動next 12回・最大14.057ms、反復next 30回・最大10.892ms、freeze 0。手動状態のHMV source可視0・HMV表示item 0・reactive timer OFF、slideshow開始でHMV source可視、pause／stopで通常pixmap復帰を確認。
+- 4 Windowサイズで表示aspect ratio **1.2857142857142858**、中心ずれ最大1px、白画面0。横長1152×896→縦896×1152の遷移中resize 3ケース・即時resize 9回＋settled 3回の全12観測でscale誤差 **0.0**、中心ずれ最大 **1px**、可視率最小 **0.9976798143851509**、白画面0、`PrintWindow(PW_RENDERFULLCONTENT=2)`全成功。
+- 証拠：`.tmp/visual_evidence_20261129.json`、`.tmp/visual_probe_20261129_manual_initial.png`、`.tmp/visual_probe_20261129_transition_2_resize_1.png`。
+- 全22効果を強度140で有効にした実音声stressは35.021秒・自動送り12回・reactive 2,124回・pulse 2,140回・render 2,146回。heartbeat最大532.177ms、freeze watchdog 0、18キャプチャ中白画面0・blank 0。pauseでreactive／pulse／slide timer全て停止、resumeで再始動、stopでも通常pixmapとtimer停止を確認。Working Set 256.32→780.63MB・ピーク817.75MB、Private 1,211.07→1,702.02MB・ピーク1,740.47MB。証拠：`.tmp/hmv_full_effect_stress_20261130.json`。
+
+### 配布ビルド・実EXE検証
+- 最終`dist/png_viewer.exe`を更新：サイズ **224,490,715 bytes**、SHA256 `22bdd3652b20cf1cb3a9f55bea184e949e656ad9cc6807d8d8b0982f0b06adb2`、更新 **2026-11-30 02:32:03 +09:00**。旧v2.43.11は`.tmp/png_viewer-v2.43.11-stale.exe`へ保存。ビルドログ：`.tmp/build-v2.43.12-isolated.log`。
+- CArchive直接検証は`latest_explicit`／`timing_final`の2レコードとも合格。内部`APP_VERSION=v2.43.12`、`ANALYZER_VERSION=hmv-audio-15`、埋め込みコードSHA256一致、音声モジュール8種、soundfile／llvmlite DLLとVC runtime収録・実ロード成功、UPX無効を確認。証拠：`.tmp/exe_audio_package_v24312.json`。
+- 隔離設定で実EXEを起動し、音声解析・HMV・slideshow・pause・resume・stop・通常closeのautomated gate **15/15合格**。82.6875秒のNPZは`complete=true`・201拍・BPM 144.927536・local anchor 14/14。pause／stopは通常pixmapとcontent delta 0.0、resumeでHMV演出再開、終了コード0。証拠：`.tmp/evidence_20261130_v24312_audio/analysis_evidence.json`とpause／resume／stop PNG。
+- `PrintWindow(PW_RENDERFULLCONTENT=2)`による実EXE表示probeも合格。手動右送り・左送りの差分はともに **81.532173**、対象ウィンドウ内キャプチャ4枚、正常終了コード **0**。証拠：`.tmp/evidence_20261130_v24312/exe_smoke.json`、`exe_0.png`〜`exe_3.png`。
+
+---
+
 ## [v2.43.11] 2026-11-29
 
 ### 修正（HMV同期・回帰統合）

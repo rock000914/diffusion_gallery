@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = Path(tempfile.mkdtemp(prefix="dg_click_smoke_"))
@@ -22,8 +22,8 @@ sys.path.insert(0, str(REPO))
 import numpy as np
 from PIL import Image
 from shiboken6 import isValid
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, QTimer, Qt
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPixmap
 from PySide6.QtWidgets import QGraphicsTextItem
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractButton, QApplication, QLabel, QWidget
@@ -209,11 +209,14 @@ class ClickFreezeSmokeTests(unittest.TestCase):
         }
         parent = _ViewerParent(config)
         target = str(self.target)
+        effects_module.shutdown_neon_assets()
         with effects_module._neon_cache_lock:
             effects_module._neon_cache.clear()
         pv._mem_put(pv._fv_cache_key(target, 0), QImage(target))
         original_run = effects_module._NeonAssetLoader.run
+        original_build = effects_module.HmvEffectLayer._build_neon_pixmaps
         durations = []
+        builds = 0
 
         def timed_run(loader):
             started = time.perf_counter()
@@ -221,13 +224,34 @@ class ClickFreezeSmokeTests(unittest.TestCase):
             durations.append((time.perf_counter() - started) * 1000.0)
             return result
 
+        def timed_build(layer):
+            nonlocal builds
+            builds += 1
+            started = time.perf_counter()
+            result = original_build(layer)
+            durations.append((time.perf_counter() - started) * 1000.0)
+            return result
+
         type(self).last_heartbeat = time.perf_counter()
         type(self).max_heartbeat_gap = 0.0
         viewer = None
         try:
-            with patch.object(effects_module._NeonAssetLoader, "run", timed_run):
+            with patch.object(effects_module._NeonAssetLoader, "run", timed_run), \
+                    patch.object(effects_module.HmvEffectLayer, "_build_neon_pixmaps",
+                                 timed_build), \
+                    patch.object(pv, "prefetch_neon_assets", return_value=None):
                 viewer = pv.FullViewer(parent, target, [target], fit_mode="fit")
+                viewer._ss_job = Mock()
+                viewer._ss_job.isActive.return_value = True
+                viewer._sync_reactive_timer()
+                viewer._show_image()
                 viewer.resize(1400, 900)
+                pixmap = viewer._pix_item.pixmap()
+                self.assertFalse(pixmap.isNull())
+                viewer._hmv_effects.set_source_pixmap(
+                    pixmap, QRectF(0, 0, pixmap.width(), pixmap.height()),
+                    f"neon-smoke:{time.time_ns()}")
+                viewer._sync_hmv_source_visibility()
                 started = time.perf_counter()
                 viewer.show()
                 ready = self.pump_until(
@@ -250,6 +274,8 @@ class ClickFreezeSmokeTests(unittest.TestCase):
             print("NEON_CLICK_SMOKE", {
                 "platform": os.environ["QT_QPA_PLATFORM"],
                 "open_ms": round(elapsed, 2),
+                "async_builds": len(durations),
+                "sync_builds": builds,
                 "max_build_ms": round(max(durations), 2),
                 "max_gui_gap_ms": round(type(self).max_heartbeat_gap * 1000.0, 2),
                 "watchdog_files": 0,
@@ -257,6 +283,84 @@ class ClickFreezeSmokeTests(unittest.TestCase):
         finally:
             if viewer is not None:
                 viewer.close()
+            effects_module.shutdown_neon_assets()
+            parent.close()
+            self.app.processEvents()
+
+    def test_manual_viewer_keeps_hmv_effects_disabled_until_slideshow(self):
+        config = {
+            "ss_bgm_folder": "", "ss_voice_folder": "",
+            "ss_reactive_enabled": True, "ss_reactive_outline": True,
+            "ss_reactive_glow": True, "ss_anim_enabled": False,
+            "fullviewer_fit_mode": "fit",
+        }
+        parent = _ViewerParent(config)
+        target = str(self.target)
+        pv._mem_put(pv._fv_cache_key(target, 0), QImage(target))
+        viewer = pv.FullViewer(parent, target, [target], fit_mode="fit")
+        viewer.resize(1000, 700)
+        try:
+            viewer.show()
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == target
+                and not viewer._pix_item.pixmap().isNull()))
+            self.assertTrue(viewer._pix_item.isVisible())
+            self.assertFalse(viewer._hmv_effects._source_item.isVisible())
+            self.assertTrue(viewer._hmv_effects._source.isNull())
+            self.assertFalse(any(item.isVisible() for item in viewer._hmv_p2._items))
+            self.assertFalse(viewer._reactive_timer.isActive())
+
+            viewer._ss_job = Mock()
+            viewer._ss_job.isActive.return_value = True
+            viewer._show_image()
+            self.app.processEvents()
+            self.assertFalse(viewer._pix_item.isVisible())
+            self.assertTrue(viewer._hmv_effects._source_item.isVisible())
+
+            viewer._ss_job.isActive.return_value = False
+            viewer._sync_reactive_timer()
+            self.assertTrue(viewer._pix_item.isVisible())
+            self.assertFalse(viewer._hmv_effects._source_item.isVisible())
+            self.assertFalse(viewer._reactive_timer.isActive())
+        finally:
+            viewer.close()
+            effects_module.shutdown_neon_assets()
+            parent.close()
+            self.app.processEvents()
+
+    def test_fit_decode_preserves_source_aspect_ratio(self):
+        image = pv._read_fit(str(self.target), QSize(800, 600))
+        self.assertFalse(image.isNull())
+        self.assertLessEqual(max(image.width(), image.height()), 800)
+        self.assertAlmostEqual(image.width() / image.height(), 3840 / 2160, delta=0.01)
+
+    def test_manual_viewer_uses_raster_and_centers_after_resize(self):
+        config = {"ss_reactive_enabled": True, "ss_anim_enabled": False}
+        parent = _ViewerParent(config)
+        target = str(self.target)
+        pv._mem_put(pv._fv_cache_key(target, 0), QImage(target))
+        viewer = pv.FullViewer(parent, target, [target], fit_mode="fit")
+        try:
+            self.assertNotEqual(type(viewer._scene_widget.viewport()).__name__,
+                                "QOpenGLWidget")
+            viewer.resize(1000, 700)
+            viewer.show()
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == target
+                and not viewer._pix_item.pixmap().isNull()))
+            for size in ((1000, 700), (1400, 500), (700, 900)):
+                viewer.resize(*size)
+                self.app.processEvents()
+                viewport_center = viewer._scene_widget.viewport().rect().center()
+                image_center = viewer._pix_item.mapToScene(
+                    viewer._pix_item.boundingRect().center())
+                image_viewport_center = viewer._scene_widget.mapFromScene(image_center)
+                self.assertAlmostEqual(image_viewport_center.x(),
+                                       viewport_center.x(), delta=1.0)
+                self.assertAlmostEqual(image_viewport_center.y(),
+                                       viewport_center.y(), delta=1.0)
+        finally:
+            viewer.close()
             parent.close()
             self.app.processEvents()
 
@@ -288,6 +392,38 @@ class ClickFreezeSmokeTests(unittest.TestCase):
             parent.close()
             self.app.processEvents()
 
+    def test_manual_navigation_continues_while_hmv_metadata_is_pending(self):
+        config = {"ss_reactive_enabled": True, "ss_anim_enabled": False}
+        parent = _ViewerParent(config)
+        paths = [str(self.target), str(self.other_target)]
+        for path in paths:
+            pv._mem_put(pv._fv_cache_key(path, 0), QImage(path))
+        viewer = pv.FullViewer(parent, paths[0], paths, fit_mode="fit")
+        viewer.resize(1000, 700)
+        try:
+            viewer.show()
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == paths[0]
+                and not viewer._pix_item.pixmap().isNull()))
+            viewer._hmv_startup_filter = True
+            viewer._hmv_playlist_worker = Mock()
+            self.assertTrue(viewer._hmv_filter_pending())
+            viewer._next()
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == paths[1]
+                and not viewer._pix_item.pixmap().isNull()))
+            self.assertFalse(viewer._ss_running())
+            self.assertFalse(viewer._hmv_visuals_active())
+            self.assertFalse(viewer._hmv_effects._source_item.isVisible())
+            viewer._hmv_playlist_worker = None
+            viewer._set_hmv_playlist(paths, reset_index=False, show_image=True)
+            self.assertFalse(viewer._manual_view_override)
+            self.assertEqual(viewer._idx, 1)
+        finally:
+            viewer.close()
+            parent.close()
+            self.app.processEvents()
+
     def test_transition_hides_reactive_layers_and_restores_new_source(self):
         first = ROOT / "transition_first.png"
         second = ROOT / "transition_second.png"
@@ -311,6 +447,8 @@ class ClickFreezeSmokeTests(unittest.TestCase):
         })
         parent = _ViewerParent(config)
         viewer = pv.FullViewer(parent, paths[0], paths, fit_mode="fit")
+        viewer._ss_job = Mock()
+        viewer._ss_job.isActive.return_value = True
         viewer.resize(800, 600)
         try:
             viewer.show()
@@ -333,6 +471,177 @@ class ClickFreezeSmokeTests(unittest.TestCase):
             self.assertTrue(viewer._hmv_effects._source_item.isVisible())
             self.assertFalse(viewer._pix_item.isVisible())
             self.assertFalse(viewer._fx_item.isVisible())
+        finally:
+            viewer.close()
+            parent.close()
+            self.app.processEvents()
+
+    def test_click_during_transition_finishes_and_suppresses_only_next_load(self):
+        paths = []
+        images = []
+        for index, color in enumerate(((30, 90, 160), (150, 60, 90), (40, 150, 80))):
+            path = ROOT / f"click_skip_{index}.png"
+            Image.new("RGB", (320, 240), color).save(path)
+            image = QImage(str(path))
+            paths.append(str(path))
+            images.append(image)
+            pv._mem_put(pv._fv_cache_key(str(path), 0), image)
+        config = {
+            "ss_bgm_folder": "", "ss_voice_folder": "",
+            "ss_reactive_enabled": False, "ss_anim_enabled": True,
+            "ss_anim_type": "fade", "ss_anim_ms": 3000,
+            "fullviewer_fit_mode": "fit",
+        }
+        parent = _ViewerParent(config)
+        viewer = pv.FullViewer(parent, paths[0], paths, fit_mode="fit")
+        viewer._loop_mode = "loop"
+        viewer.resize(800, 600)
+        try:
+            viewer.show()
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == paths[0]
+                and not viewer._pix_item.pixmap().isNull()))
+            viewer._next()
+            self.assertEqual(viewer._idx, 1)
+            self.assertEqual(viewer._cur_path, paths[1])
+            self.assertIsNotNone(viewer._anim_state)
+            viewport = viewer._scene_widget.viewport()
+            QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=QPoint(
+                viewport.width() * 3 // 4, viewport.height() // 2))
+            self.app.processEvents()
+            self.assertEqual(viewer._idx, 2)
+            self.assertEqual(viewer._cur_path, paths[2])
+            self.assertIsNone(viewer._anim_state)
+            self.assertIsNone(viewer._transition_suppression)
+            self.assertEqual(viewer._pix_item.pixmap().toImage().pixelColor(0, 0),
+                             QColor(40, 150, 80))
+            viewer._prev()
+            self.assertEqual(viewer._idx, 1)
+            self.assertEqual(viewer._cur_path, paths[1])
+            self.assertIsNotNone(viewer._anim_state)
+        finally:
+            viewer.close()
+            parent.close()
+            self.app.processEvents()
+
+    def test_double_click_during_transition_also_skips_immediately(self):
+        paths = []
+        for index, color in enumerate(((30, 90, 160), (150, 60, 90), (40, 150, 80))):
+            path = ROOT / f"click_double_skip_{index}.png"
+            Image.new("RGB", (320, 240), color).save(path)
+            paths.append(str(path))
+            pv._mem_put(pv._fv_cache_key(str(path), 0), QImage(str(path)))
+        config = {
+            "ss_bgm_folder": "", "ss_voice_folder": "",
+            "ss_reactive_enabled": False, "ss_anim_enabled": True,
+            "ss_anim_type": "fade", "ss_anim_ms": 3000,
+            "fullviewer_fit_mode": "fit",
+        }
+        parent = _ViewerParent(config)
+        viewer = pv.FullViewer(parent, paths[0], paths, fit_mode="fit")
+        viewer.resize(800, 600)
+        try:
+            viewer.show()
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == paths[0]
+                and not viewer._pix_item.pixmap().isNull()))
+            viewer._next()
+            self.assertIsNotNone(viewer._anim_state)
+            viewport = viewer._scene_widget.viewport()
+            position = QPointF(viewport.width() * 0.75, viewport.height() * 0.5)
+            event = QMouseEvent(
+                QEvent.Type.MouseButtonDblClick, position,
+                Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier)
+            QApplication.sendEvent(viewport, event)
+            self.app.processEvents()
+            self.assertEqual(viewer._idx, 2)
+            self.assertEqual(viewer._cur_path, paths[2])
+            self.assertIsNone(viewer._anim_state)
+            self.assertIsNone(viewer._transition_suppression)
+        finally:
+            viewer.close()
+            parent.close()
+            self.app.processEvents()
+
+    def test_async_suppression_survives_placeholder_and_ignores_stale_result(self):
+        paths = []
+        for index, color in enumerate(((30, 90, 160), (150, 60, 90))):
+            path = ROOT / f"click_skip_async_{index}.png"
+            Image.new("RGB", (320, 240), color).save(path)
+            paths.append(str(path))
+        pv._mem_put(pv._fv_cache_key(paths[0], 0), QImage(paths[0]))
+        config = {
+            "ss_bgm_folder": "", "ss_voice_folder": "",
+            "ss_reactive_enabled": False, "ss_anim_enabled": True,
+            "ss_anim_type": "fade", "ss_anim_ms": 3000,
+            "fullviewer_fit_mode": "fit",
+        }
+        parent = _ViewerParent(config)
+        viewer = pv.FullViewer(parent, paths[0], paths, fit_mode="fit")
+        viewer.resize(800, 600)
+        try:
+            viewer.show()
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == paths[0]
+                and not viewer._pix_item.pixmap().isNull()))
+            viewer._cancel_prefetch()
+            with pv._mem_lock:
+                pv._mem.pop(pv._fv_cache_key(paths[1], 0), None)
+            viewer._idx = 1
+            viewer._load_pixmap_async(paths[1], suppress_transition=True)
+            request_id = viewer._image_load_seq
+            token = (paths[1], 0, request_id)
+            self.assertEqual(viewer._transition_suppression, token)
+            viewer._on_pixmap_loaded(paths[1], QImage(paths[1]), request_id - 1)
+            self.assertEqual(viewer._transition_suppression, token)
+            viewer._cur_path = paths[1]
+            viewer._placeholder_path = paths[1]
+            self.assertEqual(viewer._transition_suppression, token)
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == paths[1]
+                and viewer._placeholder_path is None
+                and not viewer._pix_item.pixmap().isNull()))
+            self.assertIsNone(viewer._transition_suppression)
+            self.assertIsNone(viewer._anim_state)
+            self.assertEqual(viewer._pix_item.pixmap().toImage().pixelColor(0, 0),
+                             QColor(150, 60, 90))
+        finally:
+            viewer.close()
+            parent.close()
+            self.app.processEvents()
+
+    def test_failed_suppressed_load_clears_token(self):
+        paths = []
+        for index, color in enumerate(((30, 90, 160), (150, 60, 90))):
+            path = ROOT / f"click_skip_failed_{index}.png"
+            Image.new("RGB", (320, 240), color).save(path)
+            paths.append(str(path))
+        pv._mem_put(pv._fv_cache_key(paths[0], 0), QImage(paths[0]))
+        config = {
+            "ss_bgm_folder": "", "ss_voice_folder": "",
+            "ss_reactive_enabled": False, "ss_anim_enabled": True,
+            "ss_anim_type": "fade", "ss_anim_ms": 3000,
+            "fullviewer_fit_mode": "fit",
+        }
+        parent = _ViewerParent(config)
+        viewer = pv.FullViewer(parent, paths[0], paths, fit_mode="fit")
+        try:
+            viewer.show()
+            self.assertTrue(self.pump_until(
+                lambda: viewer._cur_path == paths[0]
+                and not viewer._pix_item.pixmap().isNull()))
+            viewer._cancel_prefetch()
+            with pv._mem_lock:
+                pv._mem.pop(pv._fv_cache_key(paths[1], 0), None)
+            viewer._idx = 1
+            with patch.object(pv, "_PixmapLoader"):
+                viewer._load_pixmap_async(paths[1], suppress_transition=True)
+                request_id = viewer._image_load_seq
+                self.assertIsNotNone(viewer._transition_suppression)
+                viewer._on_pixmap_failed(paths[1], "decode failed", request_id)
+            self.assertIsNone(viewer._transition_suppression)
+            self.assertIsNone(viewer._anim_state)
         finally:
             viewer.close()
             parent.close()
@@ -416,6 +725,22 @@ class ClickFreezeSmokeTests(unittest.TestCase):
                     viewer._show_image()
                     self.app.processEvents()
                     self.assertIsNotNone(viewer._anim_state)
+                    viewer.resize(1000 + cycle * 100, 700 - cycle * 50)
+                    self.app.processEvents()
+                    rect = viewer._pix_item.boundingRect()
+                    viewport = viewer._scene_widget.viewport()
+                    expected_scale = min(viewport.width() / rect.width(),
+                                         viewport.height() / rect.height())
+                    self.assertAlmostEqual(
+                        viewer._scene_widget.transform().m11(), expected_scale,
+                        delta=0.001)
+                    viewport_center = viewport.rect().center()
+                    image_center = viewer._pix_item.mapToScene(rect.center())
+                    image_viewport_center = viewer._scene_widget.mapFromScene(image_center)
+                    self.assertAlmostEqual(
+                        image_viewport_center.x(), viewport_center.x(), delta=1.0)
+                    self.assertAlmostEqual(
+                        image_viewport_center.y(), viewport_center.y(), delta=1.0)
                     self.assertEqual(
                         viewer._pix_item.pixmap().size(), source.size())
                     self.assertTrue(self.pump_until(
@@ -426,6 +751,14 @@ class ClickFreezeSmokeTests(unittest.TestCase):
                     self.assertAlmostEqual(
                         final_ratio, source_ratio,
                         delta=1.0 / source.height())
+                    viewport_center = viewer._scene_widget.viewport().rect().center()
+                    image_center = viewer._pix_item.mapToScene(
+                        viewer._pix_item.boundingRect().center())
+                    image_viewport_center = viewer._scene_widget.mapFromScene(image_center)
+                    self.assertAlmostEqual(
+                        image_viewport_center.x(), viewport_center.x(), delta=1.0)
+                    self.assertAlmostEqual(
+                        image_viewport_center.y(), viewport_center.y(), delta=1.0)
                     calls = fit_calls[before_calls:]
                     self.assertGreaterEqual(len(calls), 1)
                     for width, height, fitted_width, fitted_height in calls:

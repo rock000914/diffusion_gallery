@@ -139,6 +139,7 @@ class PreHmvFixTests(unittest.TestCase):
         viewer = SimpleNamespace(
             _bgm_player=player,
             _reactive_enabled=lambda: True,
+            _hmv_visuals_active=lambda: True,
             _music_on=True,
             _hmv_paused=False,
             _hmv_analysis_result=analysis,
@@ -577,6 +578,7 @@ class PreHmvFixTests(unittest.TestCase):
             _paths=["a.png", "b.png", "c.png"], _idx=2,
             _loop_mode="loop", _hmv_filter_pending=lambda: False,
             _hmv_filter_active=lambda: False,
+            _manual_view_available=lambda: True,
             _randomize_image_cycle=Mock(), _prefetch_neighbors=Mock(),
             _show_image=Mock(),
         )
@@ -628,6 +630,7 @@ class PreHmvFixTests(unittest.TestCase):
             _overlay_signature=lambda path: path, _slideshow_overlay_cache={},
             parent=lambda: SimpleNamespace(), _pix_item=pixmap_item,
             _anim_enabled=lambda: False, _cur_path="old.png", _commit_new=Mock(),
+            _consume_transition_suppression=Mock(return_value=False),
             _shown_once=False, _placeholder_path=None, _open_t0=None,
             _set_image_info=Mock(), _anim_state={"dur": 350},
             _ss_running=lambda: True, _prefetch_timer=Mock(), _prefetch_neighbors=Mock(),
@@ -685,6 +688,8 @@ class PreHmvFixTests(unittest.TestCase):
             _hmv_effects=effects,
             _hmv_p2=Mock(),
             _reactive_enabled=lambda: False,
+            _hmv_visuals_active=lambda: True,
+            _sync_hmv_source_visibility=Mock(),
         )
         pv.FullViewer._hmv_prepare_image(viewer, None, None)
         effects.set_neon_enabled.assert_called_once_with(False, False)
@@ -872,7 +877,7 @@ class PreHmvFixTests(unittest.TestCase):
         finally:
             grid.close()
 
-    def test_reactive_timer_and_fallback_run_before_analysis(self):
+    def test_reactive_timer_and_fallback_run_only_during_slideshow(self):
         player = Mock()
         player.playbackState.return_value = QMediaPlayer.PlaybackState.PlayingState
         player.position.return_value = 250
@@ -892,7 +897,8 @@ class PreHmvFixTests(unittest.TestCase):
             _hmv_effects=Mock(),
             _pix_item=Mock(),
             _anim_state=None,
-            _ss_running=lambda: False,
+            _ss_running=lambda: True,
+            _hmv_filter_pending=lambda: False,
             _reactive_enabled=lambda: True,
             _music_on=True,
             _hmv_paused=False,
@@ -902,6 +908,20 @@ class PreHmvFixTests(unittest.TestCase):
             _reset_reactive_frame=Mock(),
         )
         viewer._bgm_position_ms = pv.FullViewer._bgm_position_ms.__get__(viewer)
+        render = Mock()
+        director = Mock()
+        viewer._hmv_audio_snapshot = lambda: AudioSnapshot(position_ms=250)
+        viewer._hmv_render_snapshot = render
+        viewer._hmv_director = director
+        viewer._hmv_visuals_active = lambda: False
+        pv.FullViewer._sync_reactive_timer(viewer)
+        timer.start.assert_not_called()
+        viewer._reset_reactive_frame.assert_called_once_with()
+        pv.FullViewer._reactive_step(viewer)
+        render.assert_not_called()
+
+        viewer._hmv_visuals_active = lambda: True
+        viewer._reset_reactive_frame.reset_mock()
         pv.FullViewer._sync_reactive_timer(viewer)
         timer.start.assert_called_once_with()
         snapshot = pv.FullViewer._hmv_audio_snapshot(viewer)
@@ -911,17 +931,16 @@ class PreHmvFixTests(unittest.TestCase):
         self.assertAlmostEqual(snapshot.bar_phase, 0.125)
         self.assertGreater(snapshot.beat, 0.0)
 
-        render = Mock()
-        director = Mock()
-        viewer._hmv_audio_snapshot = lambda: snapshot
-        viewer._hmv_render_snapshot = render
-        viewer._hmv_director = director
+        snapshot = pv.FullViewer._hmv_audio_snapshot(viewer)
         viewer._hmv_last_tick_ms = None
-        viewer._hmv_last_snapshot_position = 0
-        viewer._hmv_event_cursor_ms = 0
+        viewer._hmv_last_snapshot_position = snapshot.position_ms - 10
+        viewer._hmv_event_cursor_ms = snapshot.position_ms - 10
+        start = viewer._hmv_event_cursor_ms
         pv.FullViewer._reactive_step(viewer)
+        rendered_snapshot = render.call_args.args[0]
         self.assertEqual(render.call_args.args[1], ())
-        self.assertEqual(viewer._hmv_event_cursor_ms, snapshot.position_ms + 1)
+        self.assertEqual(viewer._hmv_event_cursor_ms,
+                         max(start, rendered_snapshot.position_ms + 1))
 
     def test_audio_restart_advances_instead_of_resetting_to_first(self):
         queue = ["a.wav", "b.wav", "c.wav", "d.wav"]
@@ -1245,27 +1264,80 @@ class PreHmvFixTests(unittest.TestCase):
         self.assertEqual(set(viewer._paths), {"nsfw-a.png", "nsfw-b.png"})
         self.assertNotIn("ordinary.png", viewer._paths)
 
-    def test_pending_startup_blocks_next_prev_seek_and_random(self):
+    def test_pending_metadata_allows_manual_navigation_but_not_unfiltered_random(self):
         seekbar = Mock()
         seekbar.value.return_value = 1
         viewer = SimpleNamespace(
             _hmv_startup_filter=True, _hmv_playlist_worker=None,
             _hmv_filter_active=lambda: True, _hmv_metadata_ready=lambda: True,
+            _hmv_filter_pending=lambda: (viewer._hmv_startup_filter
+                                         or viewer._hmv_playlist_worker is not None),
             _paths=["sfw.png", "nsfw.png"], _idx=0, _seekbar=seekbar,
-            _show_image=Mock(), _show_hmv_waiting=Mock(),
+            _seek_lbl=Mock(), _info_lbl=Mock(),
+            _zoom=1.0, _at_end=False, _slide_dir=1, _loop_mode="loop",
+            _ss_running=lambda: False, _manual_view_override=False,
+            _manual_view_available=lambda: pv.FullViewer._manual_view_available(viewer),
+            _hmv_safety_mode=lambda: "all", _hmv_playlist_applied=False,
             _hmv_source_paths=["sfw.png", "ordinary.png", "nsfw.png"],
             _sync_hmv_slide_plan=Mock(),
+            _show_image=Mock(), _show_hmv_waiting=Mock(),
         )
-        viewer._hmv_filter_pending = pv.FullViewer._hmv_filter_pending.__get__(viewer)
         pv.FullViewer._next(viewer)
         pv.FullViewer._prev(viewer)
         pv.FullViewer._on_seek_move(viewer, 1)
         pv.FullViewer._on_seek_release(viewer)
+        self.assertEqual(viewer._idx, 1)
+        self.assertEqual(viewer._show_image.call_count, 3)
+        self.assertTrue(viewer._manual_view_override)
         pv.FullViewer._randomize_image_cycle(viewer)
-        self.assertEqual(viewer._idx, 0)
         self.assertEqual(viewer._paths, ["sfw.png", "nsfw.png"])
-        viewer._show_image.assert_not_called()
-        seekbar.setValue.assert_not_called()
+
+        viewer._manual_view_override = False
+        viewer._hmv_startup_filter = False
+        viewer._hmv_playlist_worker = object()
+        viewer._hmv_safety_mode = lambda: "sfw"
+        viewer._hmv_playlist_applied = True
+        calls = viewer._show_image.call_count
+        pv.FullViewer._next(viewer)
+        self.assertEqual(viewer._idx, 1)
+        self.assertFalse(viewer._manual_view_override)
+        self.assertEqual(viewer._show_image.call_count, calls)
+
+        viewer._hmv_playlist_worker = None
+        pv.FullViewer._next(viewer)
+        self.assertEqual(viewer._idx, 0)
+        self.assertTrue(viewer._manual_view_override)
+
+    def test_reapplying_hmv_filter_blocks_manual_access_until_ready(self):
+        worker = Mock()
+        viewer = SimpleNamespace(
+            _hmv_playlist_applied=True, _hmv_startup_filter=False,
+            _hmv_playlist_worker=None, _hmv_filter_active=lambda: True,
+            _hmv_metadata_ready=lambda: True, _hmv_safety_mode=lambda: "nsfw",
+            _show_hmv_waiting=Mock(), _refresh_hmv_tag_summary=Mock(),
+        )
+        viewer._hmv_filter_pending = lambda: pv.FullViewer._hmv_filter_pending(viewer)
+        viewer._manual_view_available = lambda: pv.FullViewer._manual_view_available(viewer)
+        self.assertTrue(viewer._manual_view_available())
+        viewer._hmv_metadata_ready = lambda: False
+        pv.FullViewer._apply_hmv_playlist(viewer)
+        self.assertFalse(viewer._hmv_playlist_applied)
+        self.assertFalse(viewer._manual_view_available())
+
+        viewer._hmv_metadata_ready = lambda: True
+        viewer._audio_cfg = lambda key, default: key == "hmv_tag_filter"
+        viewer._hmv_selected_tags = lambda: ["tag"]
+        viewer._hmv_source_paths = ["sfw.png", "nsfw.png"]
+        viewer._hmv_group_by_tag = lambda: False
+        viewer._cancel_hmv_playlist = Mock()
+        viewer._hmv_playlist_request = 3
+        viewer._hmv_playlist_options = None
+        with patch.object(pv, "HmvPlaylistWorker", return_value=worker), \
+                patch.object(pv.META, "snapshot", return_value={}):
+            pv.FullViewer._apply_hmv_playlist(viewer)
+        self.assertFalse(viewer._hmv_playlist_applied)
+        self.assertFalse(viewer._manual_view_available())
+        worker.start.assert_called_once_with()
 
     def test_safety_change_immediately_refreshes_main_grid(self):
         parent = QWidget()
