@@ -4,6 +4,11 @@ PNG/画像メタデータビューア (PySide6版) — 更新履歴
 
 ---
 
+## [v2.43.26] 2026-12-03
+
+### Performance
+- 起動を高速化。(1) hmv.audio の scipy.signal / scipy.ndimage の import（起動時間の大半、実測で import 全体 3.5 秒のうち約 2.5 秒）を、音声解析の入口で初回だけ読み込む遅延化に変更。(2) librosa の存在チェックを find_spec に変更し、本体 import を起動時に行わない（実 import は従来どおり使用箇所で遅延実行）。(3) python.exe で起動した場合の pythonw.exe への再起動判定を、重い import より前のモジュール先頭へ移動し、import の二重払いを解消。実測で import png_viewer が約 3.5 秒→約 0.8 秒（検証環境）に短縮。音声解析の結果は従来と同一（テスト24件・実ファイル解析で確認）。
+
 ## [v2.43.25] 2026-12-03
 
 ### Fixed

@@ -148,6 +148,22 @@ import subprocess
 import weakref
 import random, webbrowser, csv, concurrent.futures
 import math
+
+# [v2.43.26] 起動高速化: python.exe で起動された場合は pythonw.exe へ再起動する。
+# この判定は重い import (scipy / librosa 等) より前に行い、再起動先で同じ
+# import を二重に払わないようにする。main() 側にも同じ判定が残っているが、
+# 到達時点では exe 名が pythonw になっているため無害に素通りする。
+if os.name == "nt" and not getattr(sys, "frozen", False):
+    if os.path.basename(sys.executable).lower() == "python.exe":
+        _pythonw_path = os.path.join(
+            os.path.dirname(sys.executable), "pythonw.exe")
+        if os.path.exists(_pythonw_path):
+            try:
+                subprocess.Popen([_pythonw_path] + sys.argv,
+                                 creationflags=subprocess.DETACHED_PROCESS)
+                sys.exit(0)
+            except Exception:
+                pass
 from pathlib import Path
 from datetime import datetime, timedelta
 from collections import Counter, OrderedDict
@@ -262,7 +278,12 @@ except Exception as exc:
 # 即決しておき、実際の librosa / numpy は detect_bpm() 内で遅延 import する。
 LIBROSA_IMPORT_ERROR = ""
 try:
-    import librosa  # noqa: F401  (存在チェックのみ)
+    # [v2.43.26] 起動高速化: 存在チェックのみなので find_spec で済ませ、
+    # librosa 本体 (import に数秒) は読み込まない。実 import は従来どおり
+    # detect_bpm() 等の使用箇所で遅延実行される。
+    import importlib.util
+    if importlib.util.find_spec("librosa") is None:
+        raise ImportError("librosa not found")
     HAS_LIBROSA = True
 except Exception as exc:
     LIBROSA_IMPORT_ERROR = _record_optional_import_failure("librosa", exc)
@@ -313,7 +334,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.25"
+APP_VERSION  = "v2.43.26"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:

@@ -23,8 +23,23 @@ from zipfile import BadZipFile
 
 import numpy as np
 import soundfile as sf
-from scipy.ndimage import median_filter, uniform_filter1d
-from scipy.signal import find_peaks
+# [v2.43.26] 起動高速化: scipy.signal / scipy.ndimage は import が重く
+# (起動時間の大半を占める)、音声解析時にしか使わないため、解析関数の
+# 入口で初回だけ読み込んでグローバルへ束縛する。
+find_peaks = None
+median_filter = None
+uniform_filter1d = None
+
+
+def _load_scipy() -> None:
+    global find_peaks, median_filter, uniform_filter1d
+    if find_peaks is None:
+        from scipy.ndimage import median_filter as _median_filter
+        from scipy.ndimage import uniform_filter1d as _uniform_filter1d
+        from scipy.signal import find_peaks as _find_peaks
+        median_filter = _median_filter
+        uniform_filter1d = _uniform_filter1d
+        find_peaks = _find_peaks
 
 from .contracts import (
     SPECTRUM_BIN_COUNT,
@@ -99,6 +114,7 @@ def _shift(values: np.ndarray, frames: int) -> np.ndarray:
 
 
 def _rolling(values: np.ndarray, frame_rate: float, seconds: float) -> np.ndarray:
+    _load_scipy()
     size = max(3, int(round(seconds * frame_rate)) | 1)
     return uniform_filter1d(values, size=size, mode="nearest")
 
@@ -113,6 +129,7 @@ def _db_features(db_values: np.ndarray) -> np.ndarray:
 
 
 def _onset_features(flux: np.ndarray) -> np.ndarray:
+    _load_scipy()
     if flux.size == 0:
         return np.empty(0, dtype=np.float32)
     # A wide median estimates the noise/continuous floor without deleting
@@ -438,6 +455,7 @@ class AudioFeatureAnalyzer:
         result_callback: _ResultCallback | None = None,
     ) -> AudioAnalysisResult:
         """Analyse ``path`` synchronously, returning a cacheable feature result."""
+        _load_scipy()
         self._cancel_requested.clear()
         if progress_callback is not None and not callable(progress_callback):
             raise TypeError("progress_callback must be callable")
@@ -800,6 +818,7 @@ class AudioFeatureAnalyzer:
             priority_only: bool = False,
             decoded_end: float | None = None,
         ) -> AudioAnalysisResult:
+            _load_scipy()
             # 未初期化の未来frameを百分率・median正規化へ混ぜないよう読込済みprefixだけを扱う。
             local_raw = {name: values[:count] for name, values in raw.items()}
             local_times = frame_times[:count]
@@ -1023,6 +1042,7 @@ class AudioFeatureAnalyzer:
         anchor_start: bool = False,
         expand_candidates: bool = False,
     ) -> tuple[float, float, int, np.ndarray]:
+        _load_scipy()
         count = onset.size
         pulse = np.clip(0.10 * onset + 0.90 * low_flux, 0.0, 1.0).astype(np.float32)
         if count < 8 or float(np.max(pulse)) < 0.05:
@@ -1072,6 +1092,7 @@ class AudioFeatureAnalyzer:
             return 0.0, 0.0, 0, pulse
 
         def subframe_times(indices: np.ndarray, values: np.ndarray) -> np.ndarray:
+            _load_scipy()
             times = indices.astype(np.float64)
             interior = (indices > 0) & (indices < values.size - 1)
             if np.any(interior):
@@ -1325,6 +1346,7 @@ class AudioFeatureAnalyzer:
         tightness: float | np.ndarray = 100.0,
         maximum_beats: int | None = None,
     ) -> np.ndarray:
+        _load_scipy()
         count = pulse.size
         if count < 8:
             return np.empty(0, dtype=np.int64)
@@ -1507,6 +1529,7 @@ class AudioFeatureAnalyzer:
         np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
         np.ndarray, np.ndarray, np.ndarray, tuple[BeatRegion, ...], int, _AnchorGrid,
     ]:
+        _load_scipy()
         count = frame_times.size
         low_energy = np.maximum(sub_bass, bass)
         low_kick = _onset_features(np.maximum(low_energy - _shift(low_energy, 2), 0.0))
@@ -1931,6 +1954,7 @@ class AudioFeatureAnalyzer:
         progress_callback: _ProgressCallback | None,
         check_cancel: Callable[[], None],
     ) -> tuple[MusicEvent, ...]:
+        _load_scipy()
         count = frame_times.size
         events: list[MusicEvent] = []
         frame_rate = 1.0 / frame_dt
