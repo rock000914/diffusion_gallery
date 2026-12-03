@@ -313,7 +313,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.24"
+APP_VERSION  = "v2.43.25"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -20405,6 +20405,17 @@ def main():
     app.setWindowIcon(_app_icon)
 
     win = MainWindow(initial_path=initial_path)
+    # [v2.43.25] QOpenGLWidget (ShaderEffectView) の初回生成は、プロセス内の
+    # 全トップレベルウィンドウの再構成 (Hide→Show) を一度だけ引き起こす。
+    # ビューア初回表示時にこれが起きると「一度すべて閉じて開き直す」ように
+    # 見えるため、メインウィンドウがまだ表示されていない起動時点で、
+    # 隠した子ウィジェットとして1つ生成してコストを先に払っておく。
+    try:
+        _gl_warmup = ShaderEffectView(win)
+        _gl_warmup.hide()
+        win._gl_warmup_view = _gl_warmup
+    except Exception:
+        pass
     win.show()
     def _bring_to_front():
         try:
