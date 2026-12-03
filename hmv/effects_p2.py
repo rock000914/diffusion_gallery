@@ -4,7 +4,7 @@ import math
 
 from PIL import Image, ImageFilter
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene
 
 from .contracts import EffectContext, MusicEvent, MusicEventKind
@@ -64,14 +64,17 @@ class P2EffectRenderer:
         self._ring = QGraphicsEllipseItem()
         self._ring_inner = QGraphicsEllipseItem()
         self._arc = QGraphicsPathItem()
+        self._arc_glow = QGraphicsPathItem()
         self._prism_items = tuple(QGraphicsPixmapItem() for _ in range(3))
         self._vortex = QGraphicsPathItem()
-        self._scanlines = tuple(QGraphicsRectItem() for _ in range(14))
+        self._scanline_item = QGraphicsRectItem()
+        self._scanline_pitch = 0.0
         self._aura = QGraphicsPixmapItem()
         self._flash = QGraphicsRectItem()
         self._items = (
             self._ring, self._ring_inner, self._arc, *self._prism_items,
-            self._vortex, *self._scanlines, self._aura, self._flash,
+            self._vortex, self._scanline_item, self._aura, self._flash,
+            self._arc_glow,
         )
         for index, item in enumerate(self._items):
             item.setZValue(40.0 + index * 0.1)
@@ -81,9 +84,7 @@ class P2EffectRenderer:
         self._ring_inner.setPen(QPen(QColor(241, 45, 135), 1.2))
         self._arc.setPen(QPen(QColor(90, 235, 255), 1.6))
         self._vortex.setPen(QPen(QColor(177, 74, 255), 1.3))
-        for item in self._scanlines:
-            item.setPen(Qt.PenStyle.NoPen)
-            item.setBrush(QColor(38, 220, 255, 42))
+        self._scanline_item.setPen(Qt.PenStyle.NoPen)
         self._aura.setZValue(39.0)
         self._flash.setZValue(70.0)
         self._flash.setPen(Qt.PenStyle.NoPen)
@@ -138,6 +139,28 @@ class P2EffectRenderer:
                                                         self._display.height() / 2.0))
         self._aura.setScale(self._display_scale)
         self._flash.setRect(self._rect)
+        self._apply_pen_widths()
+
+    def _apply_pen_widths(self) -> None:
+        short = max(1.0, min(self._rect.width(), self._rect.height()))
+        self._ring.setPen(QPen(QColor(38, 220, 255), max(2.0, short * 0.0083)))
+        self._ring_inner.setPen(QPen(QColor(241, 45, 135), max(1.2, short * 0.0050)))
+        self._arc.setPen(QPen(QColor(90, 235, 255), max(1.6, short * 0.0074)))
+        self._arc_glow.setPen(QPen(QColor(90, 235, 255, 60), max(4.8, short * 0.0222)))
+        self._vortex.setPen(QPen(QColor(177, 74, 255), max(1.3, short * 0.0056)))
+
+    def _ensure_scanline_pattern(self, pitch: float) -> None:
+        if abs(pitch - self._scanline_pitch) < 0.01:
+            return
+        self._scanline_pitch = pitch
+        tile_h = max(2, int(round(pitch)))
+        line_h = max(1, int(round(pitch * 0.46)))
+        tile = QPixmap(64, tile_h)
+        tile.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(tile)
+        painter.fillRect(0, tile_h - line_h, 64, line_h, QColor(38, 220, 255, 80))
+        painter.end()
+        self._scanline_item.setBrush(QBrush(tile))
 
     def _ensure_channels(self) -> None:
         if self._channels_ready or self._display.isNull():
@@ -189,7 +212,7 @@ class P2EffectRenderer:
         self._update_aura(context, strength["energy_aura"])
         self._update_flash(context, strength["beat_flash"])
         if not snapshot.playing and context.intensity > 0.0:
-            for item in (self._arc, *self._prism_items, self._vortex):
+            for item in (self._arc, self._arc_glow, *self._prism_items, self._vortex):
                 item.setOpacity(item.opacity() * 0.85)
 
     def _update_ring(self, context: EffectContext, strength: float, beat_event: bool) -> None:
@@ -206,7 +229,7 @@ class P2EffectRenderer:
         self._ring_inner.setRect(QRectF(self._rect.center().x() - inner,
                                         self._rect.center().y() - inner,
                                         inner * 2, inner * 2))
-        opacity = min(0.85, (0.20 + pulse * 0.55) * strength)
+        opacity = min(0.95, (0.30 + pulse * 0.60) * strength)
         self._ring.setOpacity(opacity)
         self._ring_inner.setOpacity(opacity * 0.72)
         if beat_event:
@@ -215,6 +238,7 @@ class P2EffectRenderer:
     def _update_arc(self, context: EffectContext, strength: float) -> None:
         visible = context.effect_enabled("electric_arc") and strength > 0.0 and not self._rect.isEmpty()
         self._arc.setVisible(visible)
+        self._arc_glow.setVisible(visible)
         if not visible:
             return
         if self._arc_energy > 0.02:
@@ -230,7 +254,9 @@ class P2EffectRenderer:
                 else:
                     path.lineTo(x, y)
             self._arc.setPath(path)
+            self._arc_glow.setPath(path)
         self._arc.setOpacity(min(0.90, self._arc_energy * strength))
+        self._arc_glow.setOpacity(min(0.90, self._arc_energy * strength))
 
     def _update_prism(self, context: EffectContext, strength: float, triggered: bool) -> None:
         active = context.effect_enabled("prism_distortion") and strength > 0.0 and not self._rect.isEmpty()
@@ -245,7 +271,7 @@ class P2EffectRenderer:
             direction = -1.0 if index == 0 else 1.0
             offset = direction * (2.0 + 10.0 * amount) * (index + 1) * min(2.0, strength)
             item.setPos(self._display_pos + QPointF(offset, 0))
-            item.setOpacity(min(0.32, amount * 0.22 * strength))
+            item.setOpacity(min(0.55, amount * 0.38 * strength))
 
     def _update_vortex(self, context: EffectContext, strength: float, dt: float) -> None:
         visible = context.effect_enabled("vortex") and strength > 0.0 and not self._rect.isEmpty()
@@ -266,23 +292,24 @@ class P2EffectRenderer:
                 else:
                     path.lineTo(point)
         self._vortex.setPath(path)
-        self._vortex.setOpacity(min(0.55, (0.12 + context.snapshot.mid * 0.35) * strength))
+        self._vortex.setOpacity(min(0.80, (0.22 + context.snapshot.mid * 0.45) * strength))
 
     def _update_scanlines(self, context: EffectContext, strength: float) -> None:
         active = context.effect_enabled("scanline") and strength > 0.0 and not self._rect.isEmpty()
         if not active:
-            for item in self._scanlines:
-                item.hide()
+            self._scanline_item.hide()
             return
-        spacing = self._rect.height() / len(self._scanlines)
+        short = max(1.0, min(self._rect.width(), self._rect.height()))
+        pitch = max(3.0, short * 0.006)
+        self._ensure_scanline_pattern(pitch)
         speed = self._rect.height() * (0.08 + context.snapshot.high * 0.20)
-        offset = (self._elapsed * speed) % spacing
-        for index, item in enumerate(self._scanlines):
-            local_y = (index * spacing + offset) % self._rect.height()
-            y = self._rect.top() + local_y
-            item.setRect(QRectF(self._rect.left(), y, self._rect.width(), 1.0))
-            item.setOpacity(min(0.65, (0.16 + context.snapshot.high * 0.35) * strength))
-            item.show()
+        offset = (self._elapsed * speed) % pitch
+        brush = self._scanline_item.brush()
+        brush.setTransform(QTransform().translate(0.0, offset))
+        self._scanline_item.setBrush(brush)
+        self._scanline_item.setRect(self._rect)
+        self._scanline_item.setOpacity(min(0.85, (0.26 + context.snapshot.high * 0.45) * strength))
+        self._scanline_item.show()
 
     def _update_aura(self, context: EffectContext, strength: float) -> None:
         if context.effect_enabled("energy_aura") and strength > 0.0:
@@ -298,7 +325,7 @@ class P2EffectRenderer:
         visible = context.effect_enabled("beat_flash") and strength > 0.0 and self._flash_energy > 0.005
         self._flash.setVisible(visible)
         if visible:
-            self._flash.setOpacity(min(0.16, self._flash_energy * 0.16 * strength))
+            self._flash.setOpacity(min(0.38, self._flash_energy * 0.38 * strength))
 
     def reset(self) -> None:
         if self._disposed:
@@ -316,10 +343,10 @@ class P2EffectRenderer:
         self._disposed = True
         for item in self._items:
             self._scene.removeItem(item)
-        for name in ("_ring", "_ring_inner", "_arc", "_vortex", "_aura", "_flash"):
+        for name in ("_ring", "_ring_inner", "_arc", "_arc_glow", "_vortex", "_aura", "_flash"):
             setattr(self, name, None)
         self._prism_items = ()
-        self._scanlines = ()
+        self._scanline_item = None
         self._items = ()
         self._source = QPixmap()
         self._display = QPixmap()

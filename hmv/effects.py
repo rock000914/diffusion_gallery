@@ -74,7 +74,7 @@ _MAX_RENDER_EDGE = 896
 _MAX_FLASH_OPACITY = 0.12
 _MIN_FLASH_INTERVAL_S = 0.50
 _MAX_IMAGE_SCALE = 1.12
-_MAX_PARTICLES = 64
+_MAX_PARTICLES = 96
 _NEON_CACHE_MAX = 6
 _neon_cache: OrderedDict[str, tuple[tuple[QImage, ...], tuple[QImage, ...]]] = OrderedDict()
 _neon_cache_lock = threading.Lock()
@@ -350,6 +350,7 @@ class _Ripple:
     life: float
     strength: float
     shockwave: bool = False
+    radius_offset: float = 0.0
 
 
 @dataclass(slots=True)
@@ -511,11 +512,12 @@ class _LaserItem(QGraphicsItem):
         painter.save()
         painter.setClipRect(self.boundingRect())
         color = _neon_color(self.phase * 0.8)
-        glow = QPen(color, 9.0)
-        glow.setColor(QColor(color.red(), color.green(), color.blue(), 32))
+        short = max(1.0, min(width, height))
+        glow = QPen(color, max(9.0, short * 0.028))
+        glow.setColor(QColor(color.red(), color.green(), color.blue(), 80))
         painter.setPen(glow)
         painter.drawLine(QPointF(x, 0), QPointF(x + slant, height))
-        core = QPen(QColor(205, 252, 255, 225), 1.4)
+        core = QPen(QColor(205, 252, 255, 225), max(1.4, short * 0.0050))
         core.setCosmetic(True)
         painter.setPen(core)
         painter.drawLine(QPointF(x, 0), QPointF(x + slant, height))
@@ -551,8 +553,8 @@ class _TunnelItem(QGraphicsItem):
             rect = QRectF(-width * scale * 0.5, -height * scale * 0.5,
                           width * scale, height * scale)
             color = _neon_color(progress * 0.7 + index * 0.03)
-            color.setAlpha(round(190 * (1.0 - progress) * self.strength))
-            pen = QPen(color, 1.15)
+            color.setAlpha(round(235 * (1.0 - progress) * self.strength))
+            pen = QPen(color, max(1.15, min(width, height) * 0.0030))
             pen.setCosmetic(True)
             painter.setPen(pen)
             angle = math.sin(progress * math.pi) * 5.0 * self.strength
@@ -590,6 +592,7 @@ class HmvEffectLayer:
         self._items: list[QGraphicsItem] = []
         self._elapsed = 0.0
         self._rng = random.Random(0x484D56)
+        self._particle_spawn_seq = 0
         self._kick_env = 0.0
         self._beat_env = 0.0
         self._bar_env = 0.0
@@ -1024,6 +1027,9 @@ class HmvEffectLayer:
                 key: bool(self._context.effect_enabled(key)) for key in _IMPLEMENTED_KEYS
             })
 
+    def beat_pulse_scale(self) -> float:
+        return self._beat_pulse_scale
+
     def _update_image_transform(self, active: dict[str, bool]) -> None:
         kick_scale = (min(0.10, 0.080 * self._response("kick_pulse") * self._kick_env)
                       if active["kick_pulse"] else 0.0)
@@ -1057,14 +1063,14 @@ class HmvEffectLayer:
         else:
             self._outline_item.hide()
         if active["glow"] and self._glow_pixmaps:
-            opacity = min(0.75, (0.18 + 0.40 * snapshot.bass + 0.16 * snapshot.mid)
+            opacity = min(0.90, (0.30 + 0.55 * snapshot.bass + 0.22 * snapshot.mid)
                           * self._response("glow") * self._readability_guard)
             self._glow_item.setOpacity(opacity)
             self._glow_item.show()
         else:
             self._glow_item.hide()
         if active["color_rotation"]:
-            opacity = min(0.24, 0.18 * self._response("color_rotation")
+            opacity = min(0.45, 0.30 * self._response("color_rotation")
                           * (snapshot.energy + self._bar_env * 0.5)
                           * self._readability_guard)
             self._tint_item.setBrush(_neon_color(self._palette_index / 4.0))
@@ -1089,7 +1095,7 @@ class HmvEffectLayer:
 
     def _spawn_ripple(self, strength: float, shockwave: bool) -> None:
         states = self._shockwaves if shockwave else self._line_ripples
-        if len(states) >= (4 if shockwave else 6):
+        if len(states) >= (6 if shockwave else 8):
             return
         pool = self._shock_pool if shockwave else self._line_pool
         item = self._take_ellipse(
@@ -1097,12 +1103,21 @@ class HmvEffectLayer:
             8.0 if shockwave else 7.0, pool,
         )
         color = _neon_color(0.12 if shockwave else 0.58)
-        pen = QPen(color, 3.2 if shockwave else 1.25)
+        short = max(1.0, min(self._fitted.width(), self._fitted.height()))
+        pen = QPen(color, short * (0.0093 if shockwave else 0.0072))
         pen.setCosmetic(True)
         item.setPen(pen)
         item.setPos(self._fitted.center())
         states.append(_Ripple(item, 0.0, 0.72 if shockwave else 0.88,
                               strength, shockwave))
+        if len(states) < (6 if shockwave else 8):
+            companion = self._take_ellipse(
+                "hmv.bass_shockwave" if shockwave else "hmv.line_ripple",
+                8.0 if shockwave else 7.0, pool)
+            companion.setPen(pen)
+            companion.setPos(self._fitted.center())
+            states.append(_Ripple(companion, 0.0, 0.72 if shockwave else 0.88,
+                                  strength * 0.45, shockwave, 0.035))
 
     def _update_ripples(self, active: dict[str, bool], dt: float) -> None:
         minimum = min(self._fitted.width(), self._fitted.height())
@@ -1123,11 +1138,12 @@ class HmvEffectLayer:
                     states.remove(state)
                     continue
                 radius = minimum * ((0.05 if shockwave else 0.07)
-                                    + progress * (0.62 if shockwave else 0.82))
+                                    + progress * (0.62 if shockwave else 0.82)
+                                    + state.radius_offset)
                 state.item.setRect(QRectF(-radius, -radius, radius * 2, radius * 2))
                 opacity = ((1.0 - progress) ** 1.4 * state.strength
                            * self._response(key) * self._readability_guard
-                           * (0.64 if shockwave else 0.76))
+                           * (0.95 if shockwave else 1.0))
                 state.item.setOpacity(_clamp(opacity))
 
     def _spawn_distortion(self, strength: float) -> None:
@@ -1143,8 +1159,8 @@ class HmvEffectLayer:
         self._distortions = [wave for wave in self._distortions if wave.age < wave.life]
         self._distortion_item.waves = tuple(self._distortions)
         self._distortion_item.max_shift = min(
-            self._display.width() * 0.020,
-            self._display.width() * 0.011 * self._response("distortion_ripple")
+            self._display.width() * 0.030,
+            self._display.width() * 0.022 * self._response("distortion_ripple")
             * self._readability_guard,
         )
         self._distortion_item.setVisible(bool(self._distortions))
@@ -1209,7 +1225,7 @@ class HmvEffectLayer:
             return
         response = self._response("particle_burst" if burst else "particles")
         count = min(_MAX_PARTICLES - len(self._particles),
-                    max(2, round((13 if burst else 4) * (0.55 + response)
+                    max(2, round((28 if burst else 16) * (0.55 + response)
                                  * self._readability_guard)))
         minimum = min(self._fitted.width(), self._fitted.height())
         center = self._fitted.center()
@@ -1221,10 +1237,12 @@ class HmvEffectLayer:
                     QGraphicsEllipseItem(),
                     "hmv.particle_burst" if burst else "hmv.particles", 11.0)
                 item.setPen(Qt.PenStyle.NoPen)
+            self._particle_spawn_seq += 1
+            item.setZValue(11.0 + (self._particle_spawn_seq % 512) * 0.0001)
             angle = self._rng.uniform(0.0, math.tau)
             radius = minimum * self._rng.uniform(0.08, 0.24)
             speed = minimum * self._rng.uniform(0.32, 0.72) * (1.25 if burst else 0.65)
-            size = max(1.2, minimum * self._rng.uniform(0.004, 0.010)
+            size = max(1.2, minimum * self._rng.uniform(0.012, 0.026)
                        * (1.15 if burst else 0.85) / self._view_scale)
             color = _neon_color(self._rng.random())
             item.setData(0, "hmv.particle_burst" if burst else "hmv.particles")
@@ -1263,7 +1281,7 @@ class HmvEffectLayer:
             )
             particle.item.setOpacity(_clamp(
                 (1.0 - progress) ** 1.3 * particle.strength
-                * self._response(key) * self._readability_guard * 0.86))
+                * self._response(key) * self._readability_guard))
 
     def _retire_particle(self, particle: _Particle) -> None:
         particle.item.hide()
@@ -1280,9 +1298,9 @@ class HmvEffectLayer:
                                      + dt * (0.32 + snapshot.high * 0.65)) % 1.0
         self._laser_item.phase = self._laser_phase
         opacity = (self._response("laser_sweep")
-                   * (0.20 + snapshot.energy * 0.34 + self._laser_pulse * 0.30)
+                   * (0.35 + snapshot.energy * 0.45 + self._laser_pulse * 0.35)
                    * self._readability_guard)
-        self._laser_item.setOpacity(_clamp(opacity, 0.0, 0.72))
+        self._laser_item.setOpacity(_clamp(opacity, 0.0, 0.90))
         self._laser_item.setVisible(active["laser_sweep"]
                                     and (snapshot.playing or snapshot.energy > 0.02))
 
@@ -1297,8 +1315,8 @@ class HmvEffectLayer:
                                               + snapshot.drop_intensity * 0.20)) % 1.0
         self._tunnel_item.phase = self._tunnel_phase
         self._tunnel_item.strength = self._response("warp_tunnel") * self._readability_guard
-        opacity = (0.16 + snapshot.bass * 0.20 + self._bar_env * 0.14)
-        self._tunnel_item.setOpacity(_clamp(opacity, 0.0, 0.50))
+        opacity = (0.28 + snapshot.bass * 0.30 + self._bar_env * 0.20)
+        self._tunnel_item.setOpacity(_clamp(opacity, 0.0, 0.80))
         self._tunnel_item.setVisible(active["warp_tunnel"]
                                      and (snapshot.playing or snapshot.energy > 0.02))
 
@@ -1336,6 +1354,7 @@ class HmvEffectLayer:
             return
         self._elapsed = 0.0
         self._rng.seed(0x484D56)
+        self._particle_spawn_seq = 0
         self._kick_env = self._beat_env = self._bar_env = 0.0
         self._laser_pulse = self._glitch_burst = self._glitch_level = 0.0
         self._flash_env = 0.0

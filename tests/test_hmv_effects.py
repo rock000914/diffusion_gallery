@@ -427,6 +427,31 @@ class HmvEffectTests(unittest.TestCase):
         self.assertGreater(self._changed_pixels(before, distortion_image), 30)
         self.assertEqual(self.layer._source_item.pixmap().cacheKey(), source_key)
 
+    def test_strengthened_effects_change_substantial_pixels(self):
+        # v2.43.17 visibility pass: stroke/particle effects must cover a
+        # substantial number of pixels at strength 100 (they used to be
+        # hairline-thin and effectively invisible).
+        cases = {
+            "line_ripple": (MusicEventKind.BEAT, 3000),
+            "bass_shockwave": (MusicEventKind.KICK, 3000),
+            "particle_burst": (MusicEventKind.DROP, 900),
+            "particles": (MusicEventKind.BEAT, 250),
+        }
+        for key, (kind, floor) in cases.items():
+            with self.subTest(effect=key):
+                self.layer.reset()
+                self.layer.update(self._context(), (), 0)
+                base = self._render()
+                best = 0
+                for frame in range(40):
+                    events = (MusicEvent(kind),) if frame == 1 else ()
+                    self.layer.update(
+                        self._context((key,), snapshot=_strong_snapshot()),
+                        events, 16)
+                    best = max(best, self._changed_pixels(base, self._render()))
+                self.assertGreater(best, floor,
+                                   f"{key} changed only {best} pixels")
+
     def test_each_p1_effect_changes_visible_pixels_during_playback(self):
         cases = {
             "bass_shockwave": (MusicEventKind.KICK,),

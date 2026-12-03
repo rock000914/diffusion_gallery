@@ -50,6 +50,9 @@ class FxViewMode11Tests(unittest.TestCase):
         self.config = dict(pv.HMV_PRESET_DEFAULTS)
         self.config.update({"ss_bgm_folder": "", "ss_voice_folder": "",
                             "ss_reactive_enabled": True,
+                            # FX鑑賞の分離検証は CPU 経路の update 呼び出しを検査する
+                            # ため、GPU 経路が追加された現在は CPU 固定で検証する
+                            "fx_renderer": "cpu",
                             "fullviewer_fit_mode": "fit"})
         self.parent = _Parent(self.config)
         self.viewer = pv.FullViewer(self.parent, self.paths[0], self.paths)

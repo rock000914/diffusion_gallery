@@ -238,6 +238,8 @@ from hmv.director import PerformanceDirector
 from hmv.effect_widgets import AnimatedToggle, EffectControl, EffectGrid
 from hmv.effects import HmvEffectLayer, prefetch_neon_assets, shutdown_neon_assets
 from hmv.effects_p2 import P2EffectRenderer
+from hmv.gpu_adapter import GPU_EFFECT_KEYS, GpuFxAdapter
+from hmv.gpu_effects import ShaderEffectView
 from hmv.initialization import HmvInitializationError, InitializationProgress
 from hmv.slideshow import SlideshowEngine, SyncMode, click_direction
 
@@ -311,7 +313,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.16"
+APP_VERSION  = "v2.43.23"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -2638,6 +2640,8 @@ HMV_PRESET_DEFAULTS = {
     "hmv_selected_tags": [],
     "hmv_group_by_tag": True,
     "hmv_safety_mode": "all",
+    "fx_renderer": "auto",
+    "fx_quality": "auto",
 }
 for _effect_spec in EFFECT_SPECS:
     HMV_PRESET_DEFAULTS.setdefault(_effect_spec.config_key, _effect_spec.default_enabled)
@@ -6939,6 +6943,9 @@ class FullViewer(QDialog):
                        frames_lbl, self._ss_spin):
             tb.addWidget(widget)
         tb.addWidget(self._info_lbl, 1)
+        self._gpu_status_lbl = QLabel("描画: CPU")
+        self._gpu_status_lbl.setStyleSheet(f"color:{PAL['fg2']};")
+        tb.addWidget(self._gpu_status_lbl)
         # ── DEBUG: エフェクト鑑賞モード（削除予定）──
         tb.addWidget(self._fx_view_btn)
         tb.addWidget(self._fx_prev_btn)
@@ -6975,13 +6982,35 @@ class FullViewer(QDialog):
         self._hmv_effects = HmvEffectLayer(self._scene)
         self._hmv_effects.set_source_visible(False)
         self._hmv_p2 = P2EffectRenderer(self._scene)
+        self._gpu_view = None
+        self._gpu_adapter = None
+        self._gpu_active = False
+        self._gpu_fallback_reason = ""
+        self._gpu_pending_ticks = 0
+        try:
+            self._gpu_view = ShaderEffectView(self)
+            self._gpu_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._gpu_view.setContextMenuPolicy(
+                Qt.ContextMenuPolicy.CustomContextMenu)
+            self._gpu_view.customContextMenuRequested.connect(
+                self._on_scene_context_menu)
+            self._gpu_adapter = GpuFxAdapter()
+        except Exception:
+            self._gpu_view = None
+            self._gpu_adapter = None
         # [v2.17] viewport 側の Resize を監視してフィットを焼き直す。
         # ツールバー／シークバーの出現・消えるはレイアウトだけを変えるため
         # ウィンドウの resizeEvent を経由せず、変換が古い viewport サイズを
         # 使い続けていた（実測 m11=2.7692 / 正 2.6010、下辺が約 6% 切れていた）。
         self._scene_widget.viewport().installEventFilter(self)
 
-        root.addWidget(self._scene_widget, 1)
+        self._view_stack = QStackedLayout()
+        self._view_stack.setContentsMargins(0, 0, 0, 0)
+        self._view_stack.addWidget(self._scene_widget)
+        if self._gpu_view is not None:
+            self._view_stack.addWidget(self._gpu_view)
+        self._view_stack.setCurrentWidget(self._scene_widget)
+        root.addLayout(self._view_stack, 1)
 
         # ── シークバー（下部）
         self._seekbar_frame = QWidget()
@@ -8158,6 +8187,9 @@ class FullViewer(QDialog):
     def _sync_hmv_source_visibility(self):
         if not hasattr(self, "_hmv_effects"):
             return
+        if (not self._hmv_visuals_active()
+                and getattr(self, "_gpu_adapter", None) is not None):
+            self._gpu_set_active(False)
         transitioning = self._anim_state is not None
         active = self._hmv_visuals_active()
         use_effect_source = (HAS_HMV_ANALYSIS and self._reactive_enabled()
@@ -8192,6 +8224,8 @@ class FullViewer(QDialog):
             identity = self._hmv_asset_identity(path) if path else f"pixmap:{px.cacheKey()}"
             self._hmv_effects.set_source_pixmap(px, rect, identity)
             self._hmv_p2.set_source_pixmap(px, rect)
+            if self._gpu_view is not None:
+                self._gpu_view.set_image(px.toImage())
         else:
             self._hmv_effects.set_source_pixmap(None)
             self._hmv_p2.set_source_pixmap(QPixmap(), QRectF())
@@ -8655,12 +8689,64 @@ class FullViewer(QDialog):
                 timestamp_monotonic=time.monotonic())
         return snapshot
 
+    def _gpu_path_decision(self, context):
+        """(use_gpu, fallback_reason) を返す。GPU を使わない理由は '' か短文。"""
+        if self._gpu_view is None or self._gpu_adapter is None:
+            return False, "GPU 初期化不可"
+        setting = str(self._audio_cfg("fx_renderer", "auto") or "auto").lower()
+        if setting not in ("auto", "gpu", "cpu"):
+            setting = "auto"
+        if setting == "cpu":
+            return False, ""
+        if self._gpu_view.gl_error:
+            return False, "OpenGL 初期化失敗"
+        if not self._gpu_view.gl_ready:
+            if self._gpu_pending_ticks > 90:
+                return False, "OpenGL 初期化タイムアウト"
+            return True, ""
+        renderer = self._gpu_view.renderer_info.lower()
+        if setting == "auto" and ("llvmpipe" in renderer
+                                  or "gdi generic" in renderer
+                                  or "software" in renderer):
+            return False, "ソフトウェア描画のため CPU を使用"
+        unsupported = [
+            spec.label for spec in EFFECT_SPECS
+            if (spec.key not in GPU_EFFECT_KEYS
+                    and context.effect_enabled(spec.key))]
+        if unsupported:
+            return False, "未対応エフェクト: " + "、".join(unsupported)
+        return True, ""
+
+    def _gpu_set_active(self, active: bool, reason: str = ""):
+        if active == self._gpu_active and (
+                active or reason == self._gpu_fallback_reason):
+            return
+        self._gpu_active = active
+        self._gpu_last_q_level = 0
+        self._gpu_fallback_reason = "" if active else reason
+        stack = getattr(self, "_view_stack", None)
+        if stack is not None and self._gpu_view is not None:
+            stack.setCurrentWidget(
+                self._gpu_view if active else self._scene_widget)
+        if not active and self._gpu_adapter is not None:
+            self._gpu_adapter.reset()
+        label = getattr(self, "_gpu_status_lbl", None)
+        if label is not None:
+            if active:
+                label.setText("描画: GPU")
+            elif reason:
+                label.setText(f"描画: CPU（{reason}）")
+            else:
+                label.setText("描画: CPU")
+
     def _hmv_render_snapshot(self, snapshot: AudioSnapshot,
                              events: tuple = (), dt_ms: float = 16.0):
         if (self._anim_state is not None or not self._reactive_enabled()
                 or not self._hmv_visuals_active()):
             self._hmv_effects.reset()
             self._hmv_p2.reset()
+            if getattr(self, "_gpu_adapter", None) is not None:
+                self._gpu_set_active(False)
             self._sync_hmv_source_visibility()
             return
         silent = (getattr(self, "_hmv_analysis_result", None) is not None
@@ -8702,6 +8788,31 @@ class FullViewer(QDialog):
             suppress_beat_events=silent,
         )
         view_scale = max(0.0001, float(getattr(self, "_reactive_base_view_scale", 1.0)))
+        if getattr(self, "_gpu_adapter", None) is not None:
+            use_gpu, gpu_reason = self._gpu_path_decision(context)
+            if use_gpu:
+                self._gpu_set_active(True)
+                if self._gpu_view.gl_ready:
+                    self._gpu_pending_ticks = 0
+                else:
+                    self._gpu_pending_ticks += 1
+                self._gpu_adapter.set_beat_pulse_scale(
+                    self._hmv_effects.beat_pulse_scale())
+                self._gpu_view.set_quality_mode(
+                    str(self._audio_cfg("fx_quality", "auto") or "auto"))
+                self._gpu_view.set_frame_params(
+                    self._gpu_adapter.update(context, events, dt_ms))
+                _q_level = self._gpu_view.quality_level
+                if _q_level != getattr(self, "_gpu_last_q_level", 0):
+                    self._gpu_last_q_level = _q_level
+                    _q_label = getattr(self, "_gpu_status_lbl", None)
+                    if _q_label is not None:
+                        _q_label.setText(
+                            "描画: GPU" if _q_level == 0
+                            else f"描画: GPU（軽量化 Lv{_q_level}）")
+                return
+            self._gpu_pending_ticks = 0
+            self._gpu_set_active(False, gpu_reason)
         self._hmv_effects.view_scale(view_scale)
         self._hmv_effects.update(context, events, dt_ms)
         self._hmv_p2.update(context, events, dt_ms)
@@ -12871,6 +12982,29 @@ class SettingsDialog(QDialog):
         self._ss_anim_pulse_origin.setCurrentIndex(
             self._ss_anim_pulse_origin.findData(_origin))
         fg.addRow(T("パルスの拡大起点:"), self._ss_anim_pulse_origin)
+        self._fx_renderer = QComboBox()
+        for _code, _label in (
+                ("auto", T("自動（GPU優先）")),
+                ("gpu", T("GPU（シェーダー）")),
+                ("cpu", T("CPU（従来描画）"))):
+            self._fx_renderer.addItem(_label, _code)
+        _renderer_index = self._fx_renderer.findData(
+            str(self._cfg.get("fx_renderer", "auto")))
+        self._fx_renderer.setCurrentIndex(
+            _renderer_index if _renderer_index >= 0 else 0)
+        fg.addRow(T("エフェクト描画:"), self._fx_renderer)
+        self._fx_quality = QComboBox()
+        for _code, _label in (
+                ("auto", T("自動（負荷で調整）")),
+                ("high", T("高（最高画質）")),
+                ("medium", T("中（軽量化）")),
+                ("low", T("低（最軽量）"))):
+            self._fx_quality.addItem(_label, _code)
+        _quality_index = self._fx_quality.findData(
+            str(self._cfg.get("fx_quality", "auto")))
+        self._fx_quality.setCurrentIndex(
+            _quality_index if _quality_index >= 0 else 0)
+        fg.addRow(T("エフェクト品質:"), self._fx_quality)
         l1.addWidget(grp1b)
         l1.addStretch()
         tabs.addTab(t1, "FullViewer")
@@ -13266,6 +13400,10 @@ class SettingsDialog(QDialog):
             if hasattr(self, "_ss_anim_pulse_origin"):
                 self._cfg["ss_anim_pulse_origin"] = normalize_pulse_origin(
                     self._ss_anim_pulse_origin.currentData())
+            if hasattr(self, "_fx_renderer"):
+                self._cfg["fx_renderer"] = str(self._fx_renderer.currentData())
+            if hasattr(self, "_fx_quality"):
+                self._cfg["fx_quality"] = str(self._fx_quality.currentData())
             if hasattr(self, "_ss_effect_order_mode"):
                 self._cfg["ss_effect_order_mode"] = str(self._ss_effect_order_mode.currentData())
         if hasattr(self, "_ss_anim_pool_boxes"):

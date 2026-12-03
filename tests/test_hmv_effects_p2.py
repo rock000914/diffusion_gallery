@@ -128,7 +128,7 @@ class P2EffectRendererTests(unittest.TestCase):
         )
         self.renderer.update(context, (MusicEvent(MusicEventKind.DOWNBEAT),), 16.0)
         self.assertGreater(self.renderer._flash.opacity(), 0.0)
-        self.assertLessEqual(self.renderer._flash.opacity(), 0.16)
+        self.assertLessEqual(self.renderer._flash.opacity(), 0.38)
 
     def test_large_sources_are_capped_before_channel_and_aura_allocation(self):
         source = QPixmap(2400, 1200)

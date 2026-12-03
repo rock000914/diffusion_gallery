@@ -1,0 +1,162 @@
+import math
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+_ISOLATED_ROOT = tempfile.TemporaryDirectory(prefix="dg_gpu_adapter_p2_")
+for _key in ("LOCALAPPDATA", "APPDATA"):
+    os.environ[_key] = str(Path(_ISOLATED_ROOT.name) / _key)
+os.environ["PNG_VIEWER_DEFAULT_FOLDER"] = _ISOLATED_ROOT.name
+
+from hmv.contracts import (
+    EFFECT_SPECS,
+    AudioSnapshot,
+    EffectContext,
+    MusicEvent,
+    MusicEventKind,
+)
+from hmv.gpu_adapter import (
+    GPU_EFFECT_KEYS,
+    PHASE2_EFFECT_KEYS,
+    GpuFxAdapter,
+)
+
+
+def _context(keys=(), strength=100, intensity=1.0, snapshot=None,
+             pulse_origin="center", sequence_mode=False, sequence_index=0):
+    return EffectContext(
+        snapshot=snapshot if snapshot is not None else AudioSnapshot(),
+        intensity=intensity,
+        enabled={spec.key: spec.key in keys for spec in EFFECT_SPECS},
+        strengths={key: strength for key in keys},
+        pulse_origin=pulse_origin,
+        sequence_mode=sequence_mode,
+        sequence_index=sequence_index,
+    )
+
+
+class GpuFxAdapterPhase2Tests(unittest.TestCase):
+    def setUp(self):
+        self.adapter = GpuFxAdapter()
+
+    def test_phase2_keys_are_in_app_facing_set(self):
+        # Phase 2B integration: the Phase 2A graphic effects are now
+        # accepted by the app path decision.
+        self.assertEqual(len(GPU_EFFECT_KEYS), 22)
+        self.assertEqual(len(PHASE2_EFFECT_KEYS), 8)
+        for key in PHASE2_EFFECT_KEYS:
+            self.assertIn(key, GPU_EFFECT_KEYS)
+
+    def test_line_ripple_spawns_on_beat_with_companion(self):
+        context = _context(keys=("line_ripple",),
+                           snapshot=AudioSnapshot(playing=True))
+        params = self.adapter.update(
+            context, (MusicEvent(MusicEventKind.BEAT, strength=0.9),), 16)
+        self.assertEqual(len(params.line_waves), 2)  # main + companion
+        radius, alpha = params.line_waves[0]
+        self.assertAlmostEqual(radius, 0.07, delta=0.02)
+        self.assertGreater(alpha, 0.5)
+        companion_radius, companion_alpha = params.line_waves[1]
+        self.assertAlmostEqual(companion_radius, 0.07 + 0.035, delta=0.02)
+        self.assertLess(companion_alpha, alpha)
+
+    def test_line_ripple_expires_after_life(self):
+        context = _context(keys=("line_ripple",),
+                           snapshot=AudioSnapshot(playing=True))
+        self.adapter.update(
+            context, (MusicEvent(MusicEventKind.BEAT, strength=0.9),), 16)
+        params = self.adapter.update(context, (), 1000)
+        self.assertEqual(params.line_waves, ())
+
+    def test_shockwave_spawns_on_kick_and_caps(self):
+        context = _context(keys=("bass_shockwave",),
+                           snapshot=AudioSnapshot(playing=True))
+        params = None
+        for _ in range(5):
+            params = self.adapter.update(
+                context, (MusicEvent(MusicEventKind.KICK, strength=1.0),), 16)
+        self.assertLessEqual(len(params.shock_waves), 6)
+        self.assertGreater(len(params.shock_waves), 0)
+
+    def test_spectrum_synth_levels_follow_bass(self):
+        snapshot = AudioSnapshot(playing=True, sub_bass=0.9, bass=0.9,
+                                 mid=0.2, high=0.1, rms=0.5)
+        context = _context(keys=("spectrum",), snapshot=snapshot)
+        params = None
+        for _ in range(30):
+            params = self.adapter.update(context, (), 16)
+        self.assertEqual(len(params.spectrum), 24)
+        self.assertGreater(params.spectrum[0], 0.3)
+        self.assertGreater(params.spectrum_opacity, 0.5)
+
+    def test_spectrum_measured_levels_pass_through(self):
+        measured = tuple(0.02 * i for i in range(24))
+        snapshot = AudioSnapshot(playing=True, spectrum=measured)
+        context = _context(keys=("spectrum",), snapshot=snapshot)
+        params = None
+        for _ in range(30):  # let the tau=0.055 rising smoothing settle
+            params = self.adapter.update(context, (), 16)
+        for got, want in zip(params.spectrum, measured):
+            self.assertAlmostEqual(got, want, delta=0.01)
+
+    def test_spectrum_silent_snapshot_hides_bars(self):
+        context = _context(keys=("spectrum",),
+                           snapshot=AudioSnapshot(playing=True))
+        params = self.adapter.update(context, (), 16)
+        self.assertEqual(params.spectrum_opacity, 0.0)
+
+    def test_laser_phase_uses_bar_phase_and_pulse(self):
+        snapshot = AudioSnapshot(playing=True, bpm=120.0, bar_phase=0.30,
+                                 rms=1.0, bass=1.0)
+        context = _context(keys=("laser_sweep",), snapshot=snapshot)
+        params = self.adapter.update(
+            context, (MusicEvent(MusicEventKind.BEAT, strength=0.8),), 16)
+        self.assertAlmostEqual(params.laser_phase, 0.30, delta=0.001)
+        self.assertGreater(params.laser_opacity, 0.4)
+
+    def test_ring_geometry_and_opacity(self):
+        snapshot = AudioSnapshot(playing=True, beat=0.5, high=0.4)
+        context = _context(keys=("energy_ring",), snapshot=snapshot)
+        params = self.adapter.update(context, (), 16)
+        self.assertAlmostEqual(params.ring_radius, 0.20 + 0.5 * 0.16,
+                               delta=0.001)
+        self.assertAlmostEqual(params.ring_inner,
+                               params.ring_radius * (0.72 + 0.4 * 0.12),
+                               delta=0.001)
+        self.assertAlmostEqual(params.ring_opacity,
+                               min(0.95, (0.30 + 0.5 * 0.60) * 1.0),
+                               delta=0.001)
+
+    def test_scanline_opacity_and_scroll(self):
+        snapshot = AudioSnapshot(playing=True, high=1.0)
+        context = _context(keys=("scanline",), snapshot=snapshot)
+        first = self.adapter.update(context, (), 16)
+        second = self.adapter.update(context, (), 16)
+        self.assertAlmostEqual(first.scan_opacity, 0.71, delta=0.001)
+        self.assertGreater(second.scan_scroll, first.scan_scroll)
+
+    def test_aura_opacity_from_bass(self):
+        snapshot = AudioSnapshot(playing=True, bass=1.0)
+        context = _context(keys=("energy_aura",), snapshot=snapshot)
+        params = self.adapter.update(context, (), 16)
+        self.assertAlmostEqual(params.aura_opacity, 0.59, delta=0.001)
+        self.assertGreater(params.aura_scale, 1.0)
+        self.assertEqual(params.aura_color,
+                         (55 / 255.0, 225 / 255.0, 1.0))
+
+    def test_outline_opacity_formula_and_base_palette(self):
+        snapshot = AudioSnapshot(playing=True, rms=0.5, sub_bass=0.5,
+                                 bass=0.5, mid=0.5, high=0.5)
+        context = _context(keys=("outline",), snapshot=snapshot)
+        params = self.adapter.update(context, (), 16)
+        response = 1.0 - math.exp(-3.0)
+        expected = (0.42 + 0.36 * snapshot.energy) * (0.65 + 0.35 * response)
+        self.assertAlmostEqual(params.outline_opacity, expected, delta=0.01)
+        self.assertEqual(params.outline_color,
+                         (72 / 255.0, 225 / 255.0, 1.0))
+
+
+if __name__ == "__main__":
+    unittest.main()
