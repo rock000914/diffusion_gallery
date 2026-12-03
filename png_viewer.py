@@ -313,7 +313,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.23"
+APP_VERSION  = "v2.43.24"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -17270,7 +17270,14 @@ class MainWindow(QMainWindow):
         # 初回フィルター完了前は検索結果未確定のため、全走査パスを仮sourceにする。
         filter_pending = (self._filter_worker is not None
                           and self._filter_worker.isRunning())
-        paths = self._all_paths if filter_pending else self._grid_source_paths
+        paths = self._grid_source_paths
+        if filter_pending or not paths or path not in paths:
+            # フィルター未確定・グリッド未投入・対象が未収載の間は全走査パスを
+            # 仮sourceにする。空リストで FullViewer を作ると _init_window が
+            # 早期 return して表示されないビューアが残る（起動直後の初回で発生）。
+            paths = self._all_paths
+        if not paths:
+            return
         start_max = self._cfg.get("fullviewer_maximized", False)
         fit_mode = "actual" if self._cfg.get("fullviewer_fit_mode") == "actual" else "fit"
         _t0 = time.perf_counter()  # [v2.38.7] 一時的計装
