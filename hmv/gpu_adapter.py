@@ -73,6 +73,7 @@ _NEON_STOPS = (
 
 _MAX_FLASH_OPACITY = 0.12
 _MIN_FLASH_INTERVAL_S = 0.50
+_KICK_ONSET_REFRACTORY_S = 0.20
 _MAX_IMAGE_SCALE = 1.12
 _DISTORTION_LIFE_S = 0.92
 
@@ -140,6 +141,7 @@ class GpuFxAdapter:
         self._fallback_kick_armed = True
         self._last_fallback_kick = -10.0
         self._last_onset_kick = -10.0
+        self._last_kick_trigger_s = -10.0
         self._previous_onset = 0.0
         self._previous_low = 0.0
         self._context: EffectContext | None = None
@@ -229,8 +231,16 @@ class GpuFxAdapter:
 
         kick = strengths[MusicEventKind.KICK]
         onset = strengths[MusicEventKind.ONSET]
-        if onset >= 0.30:
+        if (onset >= 0.30
+                and self._elapsed - self._last_kick_trigger_s
+                >= _KICK_ONSET_REFRACTORY_S):
+            # ONSET sharing (wave 12) with a refractory window: a
+            # strong onset within 200 ms of a kick trigger is the
+            # same hit seen by the other detector (measured lag
+            # ~170-190 ms on real tracks), not a second pulse.
             kick = max(kick, onset)
+        if kick > 0.0:
+            self._last_kick_trigger_s = self._elapsed
         beat = strengths[MusicEventKind.BEAT]
         downbeat = strengths[MusicEventKind.DOWNBEAT]
         drop_event = strengths[MusicEventKind.DROP]

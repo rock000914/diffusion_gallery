@@ -73,6 +73,7 @@ _NEON_PALETTE_LUT = np.rint(
 _MAX_RENDER_EDGE = 896
 _MAX_FLASH_OPACITY = 0.12
 _MIN_FLASH_INTERVAL_S = 0.50
+_KICK_ONSET_REFRACTORY_S = 0.20
 _MAX_IMAGE_SCALE = 1.12
 _MAX_PARTICLES = 96
 _NEON_CACHE_MAX = 6
@@ -612,6 +613,7 @@ class HmvEffectLayer:
         self._previous_low = 0.0
         self._last_fallback_kick = -1.0
         self._last_onset_kick = -1.0
+        self._last_kick_trigger_s = -1.0
         self._fallback_kick_armed = True
         self._line_ripples: list[_Ripple] = []
         self._line_pool: list[QGraphicsEllipseItem] = []
@@ -826,8 +828,16 @@ class HmvEffectLayer:
 
         kick = strengths[MusicEventKind.KICK]
         onset = strengths[MusicEventKind.ONSET]
-        if onset >= 0.30:
+        if (onset >= 0.30
+                and self._elapsed - self._last_kick_trigger_s
+                >= _KICK_ONSET_REFRACTORY_S):
+            # ONSET sharing (wave 12) with a refractory window: a
+            # strong onset within 200 ms of a kick trigger is the
+            # same hit seen by the other detector (measured lag
+            # ~170-190 ms on real tracks), not a second pulse.
             kick = max(kick, onset)
+        if kick > 0.0:
+            self._last_kick_trigger_s = self._elapsed
         beat = strengths[MusicEventKind.BEAT]
         downbeat = strengths[MusicEventKind.DOWNBEAT]
         drop_event = strengths[MusicEventKind.DROP]
@@ -1368,6 +1378,7 @@ class HmvEffectLayer:
         self._previous_onset = self._previous_low = 0.0
         self._last_fallback_kick = -1.0
         self._last_onset_kick = -1.0
+        self._last_kick_trigger_s = -1.0
         self._fallback_kick_armed = True
         self._spectrum_levels = [0.0] * 24
         self._spectrum_was_active = False
