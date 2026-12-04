@@ -334,7 +334,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.26"
+APP_VERSION  = "v2.43.27"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:

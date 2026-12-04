@@ -22,6 +22,11 @@ v2.43.23: weak-effect pass: wider outline sampling, wider laser / arc
 pens, larger and brighter particle sprites, wider line-ripple pen,
 bloom extract threshold eased to 0.55-1.0 (with the adapter's lower
 base strength, bright photos stay safe under screen blending).
+v2.43.27: sampler uniforms are assigned once in initializeGL via
+raw glUniform1i. setUniformValue(name, int) silently leaves
+sampler uniforms at 0 on PySide6, so u_bloom stayed on unit 0
+and the composite screen-blended the scene with itself (the
+whole image washed out on the GPU path, any effects or none).
 All visual parameters arrive via GpuFxParams; this module contains no
 audio/envelope logic of its own.
 """
@@ -698,6 +703,28 @@ class ShaderEffectView(QOpenGLWidget):
                 self.gl_error = f"{name} link: " + program.log()
                 return
             self._programs[name] = program
+
+        # Sampler units are constant across all passes; assign them
+        # once here with raw glUniform1i. setUniformValue(name, int)
+        # silently leaves sampler uniforms at 0 (verified on PySide6:
+        # u_bloom stayed 0, so the composite sampled the scene texture
+        # as "bloom" and screen-blended the image with itself at gain
+        # 1.0 -- the whole picture washed out on the GPU path no
+        # matter which effects were enabled).
+        sampler_units = {
+            "displace": (("u_tex", 0),),
+            "extract": (("u_tex", 0),),
+            "blur": (("u_tex", 0),),
+            "composite": (("u_scene", 0), ("u_bloom", 1)),
+        }
+        for prog_name, samplers in sampler_units.items():
+            sampler_prog = self._programs[prog_name]
+            sampler_prog.bind()
+            for uniform_name, unit in samplers:
+                location = sampler_prog.uniformLocation(uniform_name)
+                if location >= 0:
+                    core.glUniform1i(location, unit)
+            sampler_prog.release()
 
         import struct
 
