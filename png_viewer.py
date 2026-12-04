@@ -143,10 +143,27 @@ Ctrl+ホイールでしか変えられなかった）。右カラム端にもフ
   8. QAction as QAction2 の重複インポートを削除
 """
 
-import sys, os, re, json, struct, zlib, shutil, hashlib, threading, pickle, time, base64, bisect
+import sys, os, re, json, struct, zlib, shutil, hashlib, threading, time, base64, bisect
 import subprocess
+import weakref
 import random, webbrowser, csv, concurrent.futures
 import math
+
+# [v2.43.26] 起動高速化: python.exe で起動された場合は pythonw.exe へ再起動する。
+# この判定は重い import (scipy / librosa 等) より前に行い、再起動先で同じ
+# import を二重に払わないようにする。main() 側にも同じ判定が残っているが、
+# 到達時点では exe 名が pythonw になっているため無害に素通りする。
+if os.name == "nt" and not getattr(sys, "frozen", False):
+    if os.path.basename(sys.executable).lower() == "python.exe":
+        _pythonw_path = os.path.join(
+            os.path.dirname(sys.executable), "pythonw.exe")
+        if os.path.exists(_pythonw_path):
+            try:
+                subprocess.Popen([_pythonw_path] + sys.argv,
+                                 creationflags=subprocess.DETACHED_PROCESS)
+                sys.exit(0)
+            except Exception:
+                pass
 from pathlib import Path
 from datetime import datetime, timedelta
 from collections import Counter, OrderedDict
@@ -181,7 +198,7 @@ from PySide6.QtCore import (
     QAbstractTableModel, QItemSelectionModel,
     QMimeData, QUrl, QRunnable, QThreadPool, QSaveFile, QIODevice,
     QPropertyAnimation, QEasingCurve,
-    QFileSystemWatcher, QDir, QEvent,
+    QFileSystemWatcher, QDir, QEvent, QLockFile,
 )
 
 try:
@@ -190,22 +207,86 @@ except ImportError:
     print(T("Pillow が見つかりません。pip install Pillow を実行してください。"))
     sys.exit(1)
 
+
+def _record_optional_import_failure(name: str, exc: Exception) -> str:
+    import traceback
+    from datetime import datetime
+
+    detail = f"{type(exc).__name__}: {exc}"
+    try:
+        log_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "diffusion_gallery"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "import_diagnostics.log").open("a", encoding="utf-8") as handle:
+            handle.write(f"[{datetime.now().isoformat(timespec='seconds')}] {name}: {detail}\n")
+            handle.write(traceback.format_exc())
+            handle.write("\n")
+    except Exception:
+        pass
+    return detail
+
+
 # スライドショー音楽再生用 (v2.29)。PySide6 の Multimedia が入っていない環境では
 # 音楽機能を無効化して画像ビューア本体は動かす。
 try:
-    from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+    from PySide6.QtMultimedia import QMediaDevices, QMediaPlayer, QAudioOutput
     HAS_MULTIMEDIA = True
 except ImportError:
     QMediaPlayer = None
     QAudioOutput = None
     HAS_MULTIMEDIA = False
 
+from hmv.config import (
+    effect_context_values, get_effect_setting, normalize_effect_config, set_effect_setting,
+)
+from hmv.contracts import (
+    EFFECT_SPECS,
+    AudioSnapshot,
+    EffectContext,
+    MusicEventKind,
+    PULSE_ORIGINS,
+    SlideDirection,
+    SlidePlan,
+    SlideSource,
+    normalize_pulse_origin,
+    pulse_origin_xy,
+)
+from hmv.director import PerformanceDirector
+from hmv.effect_widgets import AnimatedToggle, EffectControl, EffectGrid
+from hmv.effects import HmvEffectLayer, prefetch_neon_assets, shutdown_neon_assets
+from hmv.effects_p2 import P2EffectRenderer
+from hmv.gpu_adapter import GPU_EFFECT_KEYS, GpuFxAdapter
+from hmv.gpu_effects import ShaderEffectView
+from hmv.initialization import HmvInitializationError, InitializationProgress
+from hmv.slideshow import SlideshowEngine, SyncMode, click_direction
+
+HMV_IMPORT_ERROR = ""
+try:
+    from hmv.audio import (
+        AudioAnalysisCancelled,
+        AudioAnalysisEngine,
+        AudioAnalysisError,
+    )
+    HAS_HMV_ANALYSIS = True
+except Exception as exc:
+    HMV_IMPORT_ERROR = _record_optional_import_failure("hmv.audio", exc)
+    AudioAnalysisEngine = None
+    AudioAnalysisCancelled = RuntimeError
+    AudioAnalysisError = RuntimeError
+    HAS_HMV_ANALYSIS = False
+
 # BPM 自動検出用 (v2.30)。librosa は import に 1-3 秒かかるので、HAS_LIBROSA フラグだけ
 # 即決しておき、実際の librosa / numpy は detect_bpm() 内で遅延 import する。
+LIBROSA_IMPORT_ERROR = ""
 try:
-    import librosa  # noqa: F401  (存在チェックのみ)
+    # [v2.43.26] 起動高速化: 存在チェックのみなので find_spec で済ませ、
+    # librosa 本体 (import に数秒) は読み込まない。実 import は従来どおり
+    # detect_bpm() 等の使用箇所で遅延実行される。
+    import importlib.util
+    if importlib.util.find_spec("librosa") is None:
+        raise ImportError("librosa not found")
     HAS_LIBROSA = True
-except ImportError:
+except Exception as exc:
+    LIBROSA_IMPORT_ERROR = _record_optional_import_failure("librosa", exc)
     HAS_LIBROSA = False
 
 # voice 増幅用 (v2.38.2): 再生前に PCM へゲインを掛けるため soundfile+numpy を使う。
@@ -216,16 +297,56 @@ try:
     HAS_NUMPY = True
 except Exception:
     HAS_NUMPY = False
+SOUNDFILE_IMPORT_ERROR = ""
 try:
     import soundfile  # noqa: F401
     HAS_SOUNDFILE = True
-except Exception:
+except Exception as exc:
+    SOUNDFILE_IMPORT_ERROR = _record_optional_import_failure("soundfile", exc)
     HAS_SOUNDFILE = False
+
+class _ParameterWheelFilter(QObject):
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.Type.Wheel or not isinstance(
+                obj, (QSpinBox, QDoubleSpinBox, QSlider, QComboBox)):
+            return super().eventFilter(obj, event)
+        event.ignore()
+        parent = obj.parentWidget()
+        scroll = None
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                scroll = parent
+                break
+            parent = parent.parentWidget()
+        if scroll is not None:
+            delta_x = event.angleDelta().x()
+            delta_y = event.angleDelta().y()
+            if abs(delta_x) > abs(delta_y):
+                bar = scroll.horizontalScrollBar()
+                steps = delta_x / 120.0
+            else:
+                bar = scroll.verticalScrollBar()
+                steps = delta_y / 120.0
+            bar.setValue(bar.value() - int(round(steps * bar.singleStep() * 3)))
+        return True
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.42.2"
+APP_VERSION  = "v2.43.28"
+
+
+def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
+    duration = max(0.0, float(duration_ms))
+    elapsed = max(0.0, float(elapsed_ms))
+    if duration <= 0.0 or elapsed > duration:
+        return 1.0
+    attack_ms = min(35.0, duration * 0.5)
+    if elapsed < attack_ms:
+        progress = elapsed / attack_ms if attack_ms > 0.0 else 1.0
+        return 1.0 + 0.10 * (1.0 - (1.0 - progress) ** 4)
+    return 1.0 + 0.10 * math.exp(-(elapsed - attack_ms) / 90.0)
 APP_NAME     = "Diffusion Gallery"
 VOLUME_MAX   = 400   # voice 音量スライダー上限(%)。100超は再生前 PCM 増幅(temp)で実現
 APP_AUTHOR   = "nemot"
@@ -234,6 +355,7 @@ _APP_ICON_B64 = (
 )
 
 APP_DIR      = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "diffusion_gallery"
+APP_ROOT     = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 # 旧アプリ名（png_viewer）時代のデータフォルダ。初回起動時に設定・キャッシュを移行する。
 LEGACY_APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "png_viewer"
 SETTINGS_FILE= APP_DIR / "settings.json"
@@ -255,10 +377,21 @@ _LANGUAGE_LABELS = dict(SUPPORTED_LANGUAGES)
 
 def _load_ui_language() -> str:
     try:
-        lang = str(json.loads(SETTINGS_FILE.read_text("utf-8")).get("language", "ja") or "ja")
+        current = json.loads(SETTINGS_FILE.read_text("utf-8"))
     except Exception:
-        lang = "ja"
-    return lang if lang in _LANGUAGE_LABELS else "ja"
+        current = None
+    if isinstance(current, dict):
+        value = current.get("language")
+        return str(value) if value in _LANGUAGE_LABELS else "ja"
+    for path in (SETTINGS_FILE.with_name("settings.json.bak"),
+                 LEGACY_APP_DIR / "settings.json"):
+        try:
+            value = json.loads(path.read_text("utf-8")).get("language")
+        except Exception:
+            continue
+        if value:
+            return str(value) if value in _LANGUAGE_LABELS else "ja"
+    return "ja"
 
 _UI_LANG = _load_ui_language()
 
@@ -297,6 +430,8 @@ def Te(s):
 # キーは画面に表示される文字列そのもの。改行などを含む。未登録の文字列は
 # 日本語のまま表示される。
 _I18N_TABLE = {
+    '前の画像 (←)': {"en": "Previous image (←)", "zh": "上一张图片 (←)", "ko": "이전 이미지 (←)"},
+    '次の画像 (→)': {"en": "Next image (→)", "zh": "下一张图片 (→)", "ko": "다음 이미지 (→)"},
     '1拍（ドクン1回）': {"en": '1 beat (1 thump)', "zh": '1拍（咚1次）', "ko": '1박(두근 1회)'},
     '2拍（ドクン2回）': {"en": '2 beats (2 thumps)', "zh": '2拍（咚2次）', "ko": '2박(두근 2회)'},
     '3拍（ドクン3回）': {"en": '3 beats (3 thumps)', "zh": '3拍（咚3次）', "ko": '3박(두근 3회)'},
@@ -924,9 +1059,9 @@ _I18N_TABLE = {
     '表示レイアウト': {"en": "View layout", "zh": "显示布局", "ko": "표시 레이아웃"},
     'スライド 再生 / 一時停止 (S)': {"en": "Slide play / pause (S)", "zh": "幻灯片 播放 / 暂停 (S)", "ko": "슬라이드 재생 / 일시정지 (S)"},
     'スライド 停止（先頭へ戻る）': {"en": "Stop slide (return to start)", "zh": "停止幻灯片（返回开头）", "ko": "슬라이드 중지(처음으로)"},
-    'スライド音楽 ON/OFF': {"en": "Slide music ON/OFF", "zh": "幻灯片音乐 ON/OFF", "ko": "슬라이드 음악 ON/OFF"},
-    'スライド音楽 ON': {"en": "Slide music ON", "zh": "幻灯片音乐 ON", "ko": "슬라이드 음악 ON"},
-    'スライド音楽 OFF': {"en": "Slide music OFF", "zh": "幻灯片音乐 OFF", "ko": "슬라이드 음악 OFF"},
+    'HMV ON/OFF': {"en": "HMV ON/OFF", "zh": "HMV 开/关", "ko": "HMV 켜기/끄기"},
+    'HMV ON': {"en": "HMV ON", "zh": "HMV 开", "ko": "HMV 켜기"},
+    'HMV OFF': {"en": "HMV OFF", "zh": "HMV 关", "ko": "HMV 끄기"},
     'スライドの音量・速度・タグ': {"en": "Slide volume, speed and tags", "zh": "幻灯片音量、速度和标签", "ko": "슬라이드 볼륨・속도・태그"},
     '原寸': {"en": "Actual", "zh": "原始尺寸", "ko": "원본 크기"},
     'fit': {"en": "fit", "zh": "适合", "ko": "맞춤"},
@@ -967,6 +1102,12 @@ _I18N_TABLE = {
     '※ フォルダ内の .mp3/.wav/.flac/.ogg/.m4a をHMV曲順でループ再生。拍同期は BGM の BPM のみ基準。': {"en": "※ Tracks in the folder loop in HMV order. Beat sync uses only the BGM BPM.", "zh": "※ 文件夹中的音频按HMV曲序循环播放。拍同步仅以BGM的BPM为基准。", "ko": "※ 폴더의 오디오를 HMV 곡 순서로 반복 재생합니다. 박자 동기는 BGM BPM만 기준으로 합니다."},
     '※ 音量・速度・曲順・スライドタグはHMV中の 🔊 ボタン（ポップアップ）で調整します。': {"en": "※ Adjust volume, speed, track order and slide tags with the 🔊 popup during HMV.", "zh": "※ HMV播放中通过 🔊 弹出框调整音量、速度、曲序和幻灯片标签。", "ko": "※ HMV 재생 중 🔊 팝업에서 볼륨, 속도, 곡 순서, 슬라이드 태그를 조절합니다."},
     'HMV スライド切替アニメーション': {"en": "HMV slide transition animation", "zh": "HMV 幻灯片切换动画", "ko": "HMV 슬라이드 전환 애니메이션"},
+    'パルスの拡大起点:': {"en": "Pulse expansion origin:", "zh": "脉冲放大起点：", "ko": "펄스 확대 시작점:"},
+    '中央': {"en": "Center", "zh": "中心", "ko": "중앙"},
+    '上': {"en": "Top", "zh": "顶部", "ko": "위"},
+    '下': {"en": "Bottom", "zh": "底部", "ko": "아래"},
+    '左': {"en": "Left", "zh": "左侧", "ko": "왼쪽"},
+    '右': {"en": "Right", "zh": "右侧", "ko": "오른쪽"},
     '🏷 タグ一覧': {"en": '🏷 Tag list', "zh": '🏷 标签列表', "ko": '🏷 태그 목록'},
     '👀 このグループを表示': {"en": '👀 Show this group', "zh": '👀 显示此分组', "ko": '👀 이 그룹 표시'},
     '👀 選択グループをグリッド表示': {"en": '👀 Show selected groups in grid', "zh": '👀 以网格显示所选分组', "ko": '👀 선택 그룹을 그리드 표시'},
@@ -1040,6 +1181,168 @@ _I18N_TABLE = {
 }
 
 
+import copy as _copy
+
+_SETTINGS_IO_BLOCKED = False
+_SETTINGS_BASELINE = {}
+_SETTINGS_BASELINE_MTIME_NS = 0
+_SETTINGS_LOADED_CFG = None
+_SETTINGS_PENDING_RESTORE = None
+_SETTINGS_MISSING = object()
+
+
+def _settings_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _remember_settings(cfg: dict | None) -> None:
+    global _SETTINGS_BASELINE, _SETTINGS_BASELINE_MTIME_NS
+    global _SETTINGS_LOADED_CFG, _SETTINGS_PENDING_RESTORE
+    _SETTINGS_LOADED_CFG = cfg
+    _SETTINGS_BASELINE = _copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    _SETTINGS_BASELINE_MTIME_NS = _settings_mtime_ns(SETTINGS_FILE)
+    _SETTINGS_PENDING_RESTORE = None
+
+
+def _merge_settings_dict(target: dict, source: dict | None) -> None:
+    if not source:
+        return
+    for key, value in source.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _merge_settings_dict(target[key], value)
+        else:
+            target[key] = _copy.deepcopy(value)
+
+
+def _apply_pending_changes(target: dict, baseline: dict, desired: dict) -> None:
+    for key in baseline:
+        if key not in desired and target.get(key, _SETTINGS_MISSING) == baseline[key]:
+            target.pop(key, None)
+    for key, value in desired.items():
+        if key not in baseline:
+            target_value = target.get(key, _SETTINGS_MISSING)
+            if target_value is _SETTINGS_MISSING:
+                target[key] = _copy.deepcopy(value)
+            elif isinstance(target_value, dict) and isinstance(value, dict):
+                _apply_pending_changes(target_value, {}, value)
+            continue
+        target_value = target.get(key, _SETTINGS_MISSING)
+        if (isinstance(baseline[key], dict) and isinstance(value, dict)
+                and isinstance(target_value, dict)):
+            _apply_pending_changes(target_value, baseline[key], value)
+            continue
+        if target_value != baseline[key]:
+            continue
+        target[key] = _copy.deepcopy(value)
+
+
+def _merge_favorites(target: list, baseline: list, local: list) -> list:
+    removed = [item for item in baseline if item not in local]
+    added = [item for item in local if item not in baseline]
+    merged = []
+    for item in target:
+        if item not in removed and item not in merged:
+            merged.append(item)
+    for item in added:
+        if item not in merged:
+            merged.append(item)
+    return merged
+
+
+def _apply_settings_changes(target: dict, baseline: dict, local: dict) -> None:
+    for key in baseline:
+        if key not in local:
+            target.pop(key, None)
+    for key, value in local.items():
+        if key in baseline and value == baseline[key]:
+            continue
+        base_value = baseline.get(key)
+        target_value = target.get(key)
+        if key == "favorites" and isinstance(value, list):
+            base_list = base_value if isinstance(base_value, list) else []
+            target_list = target_value if isinstance(target_value, list) else []
+            target[key] = _merge_favorites(target_list, base_list, value)
+        elif isinstance(value, dict):
+            nested_baseline = base_value if isinstance(base_value, dict) else {}
+            if not isinstance(target_value, dict):
+                target_value = {}
+                target[key] = target_value
+            _apply_settings_changes(target_value, nested_baseline, value)
+        else:
+            target[key] = _copy.deepcopy(value)
+
+
+def _sync_settings_snapshot(merged: dict) -> None:
+    global _SETTINGS_BASELINE, _SETTINGS_BASELINE_MTIME_NS
+    loaded = _SETTINGS_LOADED_CFG
+    if loaded is not None:
+        for key in list(loaded):
+            if key not in merged:
+                if key == "favorites" and isinstance(loaded[key], list):
+                    loaded[key][:] = []
+                del loaded[key]
+        for key, value in merged.items():
+            if key not in loaded:
+                loaded[key] = _copy.deepcopy(value)
+            elif isinstance(loaded[key], list) and isinstance(value, list):
+                loaded[key][:] = _copy.deepcopy(value)
+            elif loaded[key] != value:
+                loaded[key] = _copy.deepcopy(value)
+    _SETTINGS_BASELINE = _copy.deepcopy(merged)
+    _SETTINGS_BASELINE_MTIME_NS = _settings_mtime_ns(SETTINGS_FILE)
+
+
+def _read_json_dict(path: Path) -> dict | None:
+    try:
+        text = path.read_text("utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeError:
+        return None
+    except OSError:
+        raise
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _lock_settings():
+    lock = QLockFile(str(SETTINGS_FILE.with_name("settings.json.lock")))
+    for _ in range(3):
+        if lock.tryLock(1000):
+            return lock
+        if lock.error() != QLockFile.LockFailedError:
+            break
+    raise OSError("設定ファイルのロックを取得できません")
+
+
+def _atomic_write_json(target: Path, d: dict) -> bool:
+    """JSON を一時ファイル経由で差し替え、保存途中の破損を防ぐ。"""
+    import tempfile as _tf
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _fd, _tmp = _tf.mkstemp(dir=str(target.parent), suffix=".tmp.json")
+        try:
+            with os.fdopen(_fd, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=2)
+            os.replace(_tmp, target)
+            return True
+        except Exception:
+            try:
+                os.replace(_tmp, _tmp + ".failed")
+            except OSError:
+                pass
+            raise
+    except Exception as e:
+        print(f"{target.name}{Te(' の保存に失敗: ')}{e}")
+        return False
+
+
 def _resolve_cache_dir() -> Path:
     """サムネ disk キャッシュの置き場（settings.json の `thumb_cache_dir`）。
 
@@ -1047,9 +1350,17 @@ def _resolve_cache_dir() -> Path:
     未設定・相対パス・読込失敗は従来通り LOCALAPPDATA 配下にフォールバックする。
     """
     try:
-        p = json.loads(SETTINGS_FILE.read_text("utf-8")).get("thumb_cache_dir")
-    except Exception:
-        p = None
+        cfg = _read_json_dict(SETTINGS_FILE)
+        if cfg is None:
+            for candidate in (SETTINGS_FILE.with_name("settings.json.bak"),
+                              LEGACY_APP_DIR / "settings.json"):
+                recovered = _read_json_dict(candidate)
+                if recovered is not None and "thumb_cache_dir" in recovered:
+                    cfg = recovered
+                    break
+    except OSError:
+        cfg = None
+    p = cfg.get("thumb_cache_dir") if cfg is not None else None
     if isinstance(p, str) and p.strip():
         q = Path(p.strip())
         if q.is_absolute():
@@ -1063,16 +1374,16 @@ QUALITY_CACHE_FILE = Path(os.environ.get("APPDATA", Path.home())) / "AIVideoMana
 
 
 def _migrate_legacy_app_dir() -> None:
-    """旧 png_viewer フォルダのデータを diffusion_gallery へ一度だけ引き継ぐ。
-    新 settings.json が既に存在すれば移行しない（旧ランタイムが後から上書きしても安全）。
-    一時ファイル・バックアップ・再生成可能な meta_cache.pkl / debug.log は対象外。"""
+    """旧 png_viewer フォルダのデータを diffusion_gallery へ一度だけ引き継ぐ。"""
     try:
         import shutil as _sh
-        if not LEGACY_APP_DIR.is_dir() or SETTINGS_FILE.exists():
+        marker = APP_DIR / ".legacy_settings_migrated_v1"
+        if not LEGACY_APP_DIR.is_dir() or marker.exists():
             return
+        APP_DIR.mkdir(parents=True, exist_ok=True)
         def _skip(n: str) -> bool:
             return (n.startswith("tmp") or ".bak" in n or "backup" in n
-                    or n in ("debug.log", "meta_cache.pkl"))
+                    or n in ("settings.json", "debug.log", "meta_cache.pkl"))
         for src in LEGACY_APP_DIR.iterdir():
             if _skip(src.name):
                 continue
@@ -1086,6 +1397,37 @@ def _migrate_legacy_app_dir() -> None:
                     _sh.copy2(src, dst)
             except OSError:
                 pass
+        legacy_cfg = _read_json_dict(LEGACY_APP_DIR / "settings.json")
+        if legacy_cfg is None:
+            return
+        lock = _lock_settings()
+        try:
+            current_cfg = _read_json_dict(SETTINGS_FILE)
+            backup_cfg = _read_json_dict(SETTINGS_FILE.with_name("settings.json.bak"))
+            if current_cfg is None:
+                if SETTINGS_FILE.exists():
+                    try:
+                        _sh.copy2(SETTINGS_FILE, SETTINGS_FILE.with_name("settings.json.corrupt"))
+                    except OSError:
+                        pass
+                merged = _copy.deepcopy(legacy_cfg)
+                _merge_settings_dict(merged, backup_cfg)
+                if not _atomic_write_json(SETTINGS_FILE, merged):
+                    return
+            else:
+                merged = _copy.deepcopy(legacy_cfg)
+                _merge_settings_dict(merged, backup_cfg)
+                _merge_settings_dict(merged, current_cfg)
+                if merged != current_cfg:
+                    try:
+                        _sh.copy2(SETTINGS_FILE, SETTINGS_FILE.with_name("settings.json.pre_migration"))
+                    except OSError:
+                        pass
+                    if not _atomic_write_json(SETTINGS_FILE, merged):
+                        return
+            _atomic_write_json(marker, {"migrated": True})
+        finally:
+            lock.unlock()
     except Exception:
         pass
 
@@ -1922,40 +2264,217 @@ def _normalize_path(path: str) -> str:
     except Exception:
         return path
 
-def _atomic_write_json(target: Path, d: dict) -> bool:
-    """JSON を一時ファイル経由で差し替える（途中で落ちても元の内容が残る）。
-
-    write_text の直書きは保存中にクラッシュ／ディスク満杯で 0 バイトになり、
-    settings.json と ratings.json（★評価の実体）を失うと復旧できない。
-    メタキャッシュが既に mkstemp + os.replace を使っているので揃える。
-    """
-    import tempfile as _tf
+def resolve_audio_folder(folder: str, kind: str) -> str:
+    candidate = APP_ROOT / kind
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _fd, _tmp = _tf.mkstemp(dir=str(target.parent), suffix=".tmp.json")
-        try:
-            with os.fdopen(_fd, "w", encoding="utf-8") as f:
-                json.dump(d, f, ensure_ascii=False, indent=2)
-            os.replace(_tmp, target)
-            return True
-        except Exception:
-            try: os.unlink(_tmp)
-            except OSError: pass
-            raise
-    except Exception as e:
-        print(f"{target.name}{Te(' の保存に失敗: ')}{e}")
-        return False
+        candidate.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    folder = str(folder or "").strip()
+    if not folder:
+        return str(candidate)
+    if os.path.isdir(folder):
+        return folder
+    if os.path.basename(os.path.normpath(folder)).lower() != kind:
+        return folder
+    candidate = APP_ROOT / kind
+    return str(candidate) if candidate.is_dir() else folder
+
 
 def load_cfg() -> dict:
-    try: return json.loads(SETTINGS_FILE.read_text("utf-8"))
-    except Exception: return {}
+    global _SETTINGS_IO_BLOCKED, _SETTINGS_BASELINE, _SETTINGS_PENDING_RESTORE
+    try:
+        lock = _lock_settings()
+    except OSError as e:
+        _SETTINGS_IO_BLOCKED = True
+        _remember_settings(None)
+        print(f"settings.json{Te(' の読込を中止: ')}{e}")
+        return {}
+    try:
+        try:
+            current = _read_json_dict(SETTINGS_FILE)
+        except OSError as e:
+            _SETTINGS_IO_BLOCKED = True
+            _remember_settings(None)
+            print(f"settings.json{Te(' の読込を中止: ')}{e}")
+            return {}
+        _SETTINGS_IO_BLOCKED = False
+        recovery_error = False
+        recoveries = []
+        migration_pending = (
+            not (APP_DIR / ".legacy_settings_migrated_v1").exists()
+            and (LEGACY_APP_DIR / "settings.json").is_file())
+        if current is None or migration_pending:
+            for path in (LEGACY_APP_DIR / "settings.json",
+                         SETTINGS_FILE.with_name("settings.json.bak")):
+                try:
+                    recoveries.append(_read_json_dict(path))
+                except OSError as e:
+                    recovery_error = True
+                    recoveries.append(None)
+                    print(f"{path.name}{Te(' の読込を中止: ')}{e}")
+        if current is None and recovery_error:
+            _SETTINGS_IO_BLOCKED = True
+            _remember_settings(None)
+            return {}
+        write_failed = False
+        if current is None:
+            if not any(item is not None for item in recoveries):
+                if SETTINGS_FILE.exists():
+                    import shutil as _sh
+                    try:
+                        _sh.copy2(SETTINGS_FILE, SETTINGS_FILE.with_name("settings.json.corrupt"))
+                    except OSError:
+                        pass
+                cfg = {}
+            else:
+                cfg = {}
+                for recovery in recoveries:
+                    _merge_settings_dict(cfg, recovery)
+                if SETTINGS_FILE.exists():
+                    import shutil as _sh
+                    try:
+                        _sh.copy2(SETTINGS_FILE, SETTINGS_FILE.with_name("settings.json.corrupt"))
+                    except OSError:
+                        pass
+                if not _atomic_write_json(SETTINGS_FILE, cfg):
+                    write_failed = True
+        elif migration_pending:
+            cfg = {}
+            for recovery in recoveries:
+                _merge_settings_dict(cfg, recovery)
+            _merge_settings_dict(cfg, current)
+            if cfg != current and not _atomic_write_json(SETTINGS_FILE, cfg):
+                write_failed = True
+        else:
+            cfg = current
+        baseline_cfg = _copy.deepcopy(cfg)
+        migrated = {}
+        for kind in ("bgm", "voice"):
+            key = f"ss_{kind}_folder"
+            old = cfg.get(key, "")
+            resolved = resolve_audio_folder(old, kind) if isinstance(old, str) else old
+            if resolved != old:
+                cfg[key] = resolved
+                migrated[key] = resolved
+        migration_ok = True
+        if migrated:
+            migration_ok = _save_cfg_unlocked(migrated) is not None
+            if not migration_ok:
+                write_failed = True
+        _remember_settings(cfg)
+        if not migration_ok:
+            _SETTINGS_BASELINE = baseline_cfg
+        if write_failed:
+            try:
+                pending_base = _read_json_dict(SETTINGS_FILE) or {}
+            except OSError:
+                pending_base = {}
+            _SETTINGS_PENDING_RESTORE = (_copy.deepcopy(pending_base),
+                                         _copy.deepcopy(cfg))
+        return cfg
+    finally:
+        lock.unlock()
 
-def save_cfg(d: dict):
-    _atomic_write_json(SETTINGS_FILE, d)
+
+def _save_cfg_unlocked(
+        d: dict, baseline: dict | None = None,
+        pending_restore: tuple[dict, dict] | None = None) -> dict | None:
+    previous = _read_json_dict(SETTINGS_FILE)
+    full_snapshot = baseline is not None
+    if previous is None:
+        if SETTINGS_FILE.exists():
+            import shutil as _sh
+            try:
+                _sh.copy2(SETTINGS_FILE, SETTINGS_FILE.with_name("settings.json.corrupt"))
+            except OSError:
+                pass
+        if full_snapshot:
+            merged = _copy.deepcopy(baseline)
+            backup_path = SETTINGS_FILE.with_name("settings.json.bak")
+            if _settings_mtime_ns(backup_path) > _SETTINGS_BASELINE_MTIME_NS:
+                _merge_settings_dict(merged, _read_json_dict(backup_path))
+        else:
+            merged = {}
+            for path in (LEGACY_APP_DIR / "settings.json",
+                         SETTINGS_FILE.with_name("settings.json.bak")):
+                recovery = _read_json_dict(path)
+                _merge_settings_dict(merged, recovery)
+        if pending_restore is not None:
+            _apply_pending_changes(merged, *pending_restore)
+        if full_snapshot:
+            _apply_settings_changes(merged, baseline, d)
+        else:
+            _merge_settings_dict(merged, d)
+        return merged if _atomic_write_json(SETTINGS_FILE, merged) else None
+    merged = _copy.deepcopy(previous)
+    if pending_restore is not None:
+        _apply_pending_changes(merged, *pending_restore)
+    if baseline is None:
+        _merge_settings_dict(merged, d)
+    else:
+        _apply_settings_changes(merged, baseline, d)
+    if merged == previous:
+        return merged
+    if not _atomic_write_json(SETTINGS_FILE.with_name("settings.json.bak"), previous):
+        return None
+    return merged if _atomic_write_json(SETTINGS_FILE, merged) else None
+
+
+def save_cfg(d: dict) -> bool:
+    global _SETTINGS_IO_BLOCKED, _SETTINGS_PENDING_RESTORE
+    if not isinstance(d, dict):
+        return False
+    if _SETTINGS_IO_BLOCKED:
+        try:
+            _read_json_dict(SETTINGS_FILE)
+        except OSError:
+            return False
+        _SETTINGS_IO_BLOCKED = False
+    try:
+        lock = _lock_settings()
+    except OSError as e:
+        _SETTINGS_IO_BLOCKED = True
+        print(f"settings.json{Te(' の保存を中止: ')}{e}")
+        return False
+    try:
+        baseline = _SETTINGS_BASELINE if d is _SETTINGS_LOADED_CFG else None
+        merged = _save_cfg_unlocked(d, baseline, _SETTINGS_PENDING_RESTORE)
+        if merged is None:
+            return False
+        _SETTINGS_PENDING_RESTORE = None
+        _sync_settings_snapshot(merged)
+        return True
+    except OSError as e:
+        _SETTINGS_IO_BLOCKED = True
+        print(f"settings.json{Te(' の保存を中止: ')}{e}")
+        return False
+    finally:
+        lock.unlock()
+
+def _preserve_corrupt_json(path: Path):
+    corrupt = path.with_name(path.name + ".corrupt")
+    if corrupt.exists():
+        corrupt = corrupt.with_name(corrupt.name + f".{time.time_ns()}")
+    try:
+        shutil.copy2(path, corrupt)
+        print(f"{Te('壊れた設定を保存しました: ')}{corrupt}")
+    except OSError as e:
+        print(f"{Te('壊れた設定の保存に失敗: ')}{e}")
+
 
 def load_ratings() -> dict:
-    try: return json.loads(RATINGS_FILE.read_text("utf-8"))
-    except Exception: return {}
+    if not RATINGS_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(RATINGS_FILE.read_text("utf-8"))
+    except (OSError, ValueError, TypeError):
+        _preserve_corrupt_json(RATINGS_FILE)
+        return {}
+    if not isinstance(raw, dict):
+        _preserve_corrupt_json(RATINGS_FILE)
+        return {}
+    return raw
 
 def save_ratings(d: dict):
     _atomic_write_json(RATINGS_FILE, d)
@@ -2012,11 +2531,17 @@ def remove_safety_overrides(paths: list[str]):
     return changed
 
 def load_quality_cache() -> dict:
+    if not QUALITY_CACHE_FILE.exists():
+        return {}
     try:
         raw = json.loads(QUALITY_CACHE_FILE.read_text("utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except Exception:
+    except (OSError, ValueError, TypeError):
+        _preserve_corrupt_json(QUALITY_CACHE_FILE)
         return {}
+    if not isinstance(raw, dict):
+        _preserve_corrupt_json(QUALITY_CACHE_FILE)
+        return {}
+    return raw
 
 # ── PNG / 画像メタ ──────────────────────────────────────────────────────────
 _RE_NORM      = re.compile(r"[\s_]+")
@@ -2110,8 +2635,11 @@ HMV_PRESET_DEFAULTS = {
     "ss_anim_enabled": False,
     "ss_anim_type": "fade",
     "ss_anim_ms": 350,
+    "ss_anim_sync_mode": "short",
+    "ss_anim_every_beat": True,
+    "ss_anim_pulse_origin": "center",
+    "ss_effect_order_mode": "all",
     "ss_anim_pool": ["fade", "slide_lr", "slide_ud", "zoom", "pulse"],
-    "ss_anim_pulse_beats": 1,
     "ss_bgm_speed": 1.0,
     "ss_bgm_bpm": 0,
     "ss_bgm_beat": 4,
@@ -2122,6 +2650,7 @@ HMV_PRESET_DEFAULTS = {
     "ss_reactive_edm": True,
     "ss_reactive_outline": True,
     "ss_reactive_zoom": True,
+    "ss_reactive_pulse": True,
     "ss_reactive_ripple": True,
     "ss_reactive_glow": True,
     "ss_reactive_particles": True,
@@ -2132,7 +2661,13 @@ HMV_PRESET_DEFAULTS = {
     "hmv_selected_tags": [],
     "hmv_group_by_tag": True,
     "hmv_safety_mode": "all",
+    "fx_renderer": "auto",
+    "fx_quality": "auto",
 }
+for _effect_spec in EFFECT_SPECS:
+    HMV_PRESET_DEFAULTS.setdefault(_effect_spec.config_key, _effect_spec.default_enabled)
+    HMV_PRESET_DEFAULTS.setdefault(
+        f"{_effect_spec.config_key}_strength", _effect_spec.default_strength)
 HMV_PRESET_KEYS = tuple(HMV_PRESET_DEFAULTS)
 
 
@@ -2148,13 +2683,18 @@ def _hmv_base_tag(tag: str) -> str:
         value = stripped
 
 
-def infer_image_safety(meta: dict) -> str:
-    tags = {_hmv_base_tag(raw) for raw in tag_list(meta.get("prompt", ""))}
+def infer_tag_safety(tags) -> str:
+    tags = set(tags)
     if tags & HMV_NSFW_TAGS:
         return "nsfw"
     if tags & HMV_SFW_TAGS:
         return "sfw"
-    return "sfw" if tags else "unknown"
+    # 明示的なSFWタグがなければ、タグの有無にかかわらず未分類とする。
+    return "unknown"
+
+
+def infer_image_safety(meta: dict) -> str:
+    return infer_tag_safety(_hmv_base_tag(raw) for raw in tag_list(meta.get("prompt", "")))
 
 
 def image_safety(path: str, meta: dict | None = None,
@@ -2212,15 +2752,76 @@ def hmv_keys_from_prompt(text: str) -> list[str]:
     return keys
 
 
+def hmv_keys_from_text(text: str) -> list[str]:
+    keys: list[str] = []
+    normalized_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    tokens: list[str] = []
+    for line in normalized_text.split("\n"):
+        pending_lora = ""
+        for part in _split_prompt_tokens(line):
+            value = part.strip()
+            prefix, separator, _rest = value.partition(":")
+            prefix = prefix.lower() if separator else ""
+            if pending_lora:
+                if prefix in HMV_TAG_CATEGORIES or _RE_LORA_FULL.match(value):
+                    tokens.append(pending_lora)
+                    pending_lora = ""
+                else:
+                    pending_lora += "," + value
+                    continue
+            if prefix == "lora":
+                pending_lora = value
+            else:
+                tokens.append(value)
+        if pending_lora:
+            tokens.append(pending_lora)
+    for token in tokens:
+        match = _RE_LORA_FULL.match(token.strip())
+        if match:
+            category, tag = "lora", match.group(1)
+        else:
+            category = ""
+            value = token.strip()
+            prefix, separator, rest = value.partition(":")
+            if separator and prefix.lower() in HMV_TAG_CATEGORIES:
+                category, value = prefix.lower(), rest
+            tag = _hmv_base_tag(value)
+            if not category:
+                category = "act" if tag in HMV_ACT_TAGS else "tag"
+        if tag:
+            key = hmv_tag_key(category, tag)
+            if key not in keys:
+                keys.append(key)
+    return keys
+
+
+def sanitize_hmv_keys(values) -> list[str]:
+    keys: list[str] = []
+    for value in values if isinstance(values, (list, tuple)) else []:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        prefix, separator, rest = value.strip().partition(":")
+        if separator and prefix.lower() in HMV_TAG_CATEGORIES:
+            parsed = [hmv_tag_key(prefix.lower(), rest)]
+        else:
+            parsed = hmv_keys_from_text(value)
+        for key in parsed:
+            if key not in keys:
+                keys.append(key)
+    return keys
+
+
 def hmv_image_tag_entries(meta: dict) -> list[tuple[str, str, str]]:
     extracted = hmv_prompt_tags(meta)
     return [(tag, hmv_tag_key(category, tag), category)
             for category in HMV_TAG_CATEGORIES for tag in extracted[category]]
 
 
-def hmv_tag_catalog(paths: list[str], meta_snap: dict) -> dict[str, list[tuple[str, int, str]]]:
+def hmv_tag_catalog(paths: list[str], meta_snap: dict, cancelled=None) -> dict[str, list[tuple[str, int, str]]]:
     counts = {category: {} for category in HMV_TAG_CATEGORIES}
     for path in paths:
+        if cancelled is not None and cancelled():
+            return {category: [] for category in HMV_TAG_CATEGORIES}
         meta = meta_snap.get(path)
         if not meta:
             continue
@@ -2276,11 +2877,31 @@ def _hmv_alternating_blocks(paths: list[str], safety_by_path: dict) -> list[list
 
 def hmv_build_playlist(paths: list[str], meta_snap: dict, selected: list[str],
                        group_by_tag: bool = True,
-                       safety_mode: str = "all") -> list[str]:
+                       safety_mode: str = "all", cancelled=None,
+                       progress_callback=None) -> list[str]:
     mode = safety_mode if safety_mode in HMV_SAFETY_MODES else "all"
-    safety_by_path = {
-        path: image_safety(path, meta_snap.get(path)) for path in paths
-    }
+    selected = sanitize_hmv_keys(selected)
+    safety_by_path = {}
+    tag_keys_by_path = {}
+    total = len(paths)
+    for index, path in enumerate(paths, 1):
+        if cancelled is not None and cancelled():
+            return []
+        if progress_callback is not None and (index % 64 == 0 or index == total):
+            progress_callback(index, total)
+        meta = meta_snap.get(path)
+        extracted = hmv_prompt_tags(meta or {}) if selected or mode != "all" else None
+        if mode != "all":
+            override = SAFETY_OVERRIDES.get(path)
+            safety_by_path[path] = (
+                override if override in ("sfw", "nsfw")
+                else infer_tag_safety(extracted["act"] + extracted["tag"] + extracted["lora"]))
+        if selected and meta:
+            tag_keys_by_path[path] = {
+                hmv_tag_key(category, tag)
+                for category in HMV_TAG_CATEGORIES
+                for tag in extracted[category]
+            }
     if mode != "all":
         allowed = {"sfw", "nsfw"} if mode == "both" else {mode}
         paths = [path for path in paths if safety_by_path.get(path) in allowed]
@@ -2293,10 +2914,10 @@ def hmv_build_playlist(paths: list[str], meta_snap: dict, selected: list[str],
         return list(paths)
     groups = {key: [] for key in selected}
     for path in paths:
-        meta = meta_snap.get(path)
-        if not meta:
+        available = tag_keys_by_path.get(path)
+        if not available:
             continue
-        match = hmv_match_tag(meta, selected)
+        match = next((key for key in selected if key in available), None)
         if match is not None:
             groups[match].append(path)
     if mode == "both":
@@ -2638,6 +3259,18 @@ def _extract_raw_from_exif(img) -> str:
 
 
 _MAX_PNG_CHUNK = 64 * 1024 * 1024  # チャンク長上限 (64MB) で DoS/OOM 対策
+_MAX_PNG_TEXT = 16 * 1024 * 1024
+
+
+def _decompress_png_text(data: bytes) -> bytes:
+    try:
+        obj = zlib.decompressobj()
+        text = obj.decompress(data, _MAX_PNG_TEXT + 1)
+        if len(text) > _MAX_PNG_TEXT or obj.unconsumed_tail or not obj.eof or obj.unused_data:
+            return b""
+        return text
+    except zlib.error:
+        return b""
 
 
 def _decode_text_bytes(b: bytes) -> str:
@@ -2665,7 +3298,7 @@ def _decode_png_text_chunk(chunk_type: bytes, data: bytes):
         if len(rest) < 2 or rest[0] != 0:      # 圧縮メソッドは 0 (zlib) のみ定義
             return key, ""
         try:
-            return key, _decode_text_bytes(zlib.decompress(rest[1:]))
+            return key, _decode_text_bytes(_decompress_png_text(rest[1:]))
         except Exception:
             return key, ""
     # iTXt: keyword\0 comp_flag comp_method language\0 translated_keyword\0 text
@@ -2684,7 +3317,7 @@ def _decode_png_text_chunk(chunk_type: bytes, data: bytes):
         if comp_method != 0:
             return key, ""
         try:
-            text = zlib.decompress(text)
+            text = _decompress_png_text(text)
         except Exception:
             return key, ""
     return key, text.decode("utf-8", "replace")   # iTXt のテキストは UTF-8 必須
@@ -3120,9 +3753,9 @@ def save_png_params(src: str, parameters: str):
     with open(src, "rb") as f: raw = f.read()
     if not raw.startswith(b"\x89PNG\r\n\x1a\n"): raise ValueError(T("PNGではありません"))
     def mk(kw, txt):
-        d = (kw + "\x00" + txt).encode("latin-1", "replace")
-        c = zlib.crc32(b"tEXt" + d) & 0xFFFFFFFF
-        return struct.pack(">I", len(d)) + b"tEXt" + d + struct.pack(">I", c)
+        d = kw.encode("latin-1") + b"\x00\x00\x00\x00\x00" + txt.encode("utf-8")
+        c = zlib.crc32(b"iTXt" + d) & 0xFFFFFFFF
+        return struct.pack(">I", len(d)) + b"iTXt" + d + struct.pack(">I", c)
     out = [b"\x89PNG\r\n\x1a\n"]; p = 8; ins = False
     while p < len(raw):
         # [v2.05 FIX] S4: チャンク境界チェック
@@ -3130,7 +3763,7 @@ def save_png_params(src: str, parameters: str):
         ln = struct.unpack(">I", raw[p:p+4])[0]; ct = raw[p+4:p+8]
         if len(raw) - p < 12 + ln: break
         chunk = raw[p:p+12+ln]; p += 12 + ln
-        if ct == b"tEXt":
+        if ct in (b"tEXt", b"iTXt"):
             kw = chunk[8:8+ln].split(b"\x00", 1)[0].decode("latin-1", "replace")
             if kw == "parameters":
                 if not ins: out.append(mk("parameters", parameters)); ins = True
@@ -3196,20 +3829,56 @@ def _thumb_pixel_size(size: int, pixel_ratio: float = 1.0) -> int:
     return max(1, int(round(max(1.0, float(pixel_ratio)) * max(1, int(size)))))
 
 
-def _thumb_mem_key(path: str, size: int, pixel_ratio: float = 1.0) -> str:
-    return f"{path}:{size}:{float(pixel_ratio):.4f}"
+_file_token_cache = {}
+_file_token_lock = threading.Lock()
+_FILE_TOKEN_TTL = 1.0
 
 
-def _cache_key(path: str, size: int) -> Path:
-    try: mt = f"{os.path.getmtime(path):.0f}"
-    except Exception: mt = "0"
-    h = hashlib.md5(f"{path}:{size}:{mt}".encode()).hexdigest()
+def _remember_file_token(path: str, stat_result) -> str:
+    token = f"{stat_result.st_size}:{stat_result.st_mtime_ns}"
+    with _file_token_lock:
+        _file_token_cache[path] = (token, time.monotonic())
+    return token
+
+
+def _file_cache_token(path: str, refresh: bool = False) -> str:
+    now = time.monotonic()
+    with _file_token_lock:
+        cached = _file_token_cache.get(path)
+        if cached is not None and not refresh and now - cached[1] <= _FILE_TOKEN_TTL:
+            return cached[0]
+    try:
+        return _remember_file_token(path, os.stat(path))
+    except OSError:
+        return "0:0"
+
+
+def _thumb_mem_key(path: str, size: int, pixel_ratio: float = 1.0,
+                   token: str | None = None) -> str:
+    token = token or _file_cache_token(path)
+    return f"{path}:{token}:{size}:{float(pixel_ratio):.4f}"
+
+
+def _preview_mem_key(path: str, token: str | None = None) -> str:
+    token = token or _file_cache_token(path)
+    return f"__prev__{path}:{token}"
+
+
+def _fv_cache_key(path: str, rot: int, token: str | None = None) -> str:
+    token = token or _file_cache_token(path)
+    return f"__fv__{path}:{token}:{int(rot)}"
+
+
+def _cache_key(path: str, size: int, token: str | None = None) -> Path:
+    token = token or _file_cache_token(path, refresh=True)
+    h = hashlib.md5(f"{path}:{size}:{token}".encode()).hexdigest()
     return CACHE_DIR / f"{h}.raw"
 
 def load_thumb_image(path: str, size: int, pixel_ratio: float = 1.0) -> QImage | None:
     pixel_ratio = max(1.0, float(pixel_ratio))
     pixel_size = _thumb_pixel_size(size, pixel_ratio)
-    k = _thumb_mem_key(path, size, pixel_ratio)
+    token = _file_cache_token(path, refresh=True)
+    k = _thumb_mem_key(path, size, pixel_ratio, token)
     t0 = time.perf_counter()
     cached = _mem_get(k)
     if cached is not None:
@@ -3219,7 +3888,7 @@ def load_thumb_image(path: str, size: int, pixel_ratio: float = 1.0) -> QImage |
         if isinstance(cached, QPixmap):
             return cached.toImage()
         return None
-    ck = _cache_key(path, pixel_size)
+    ck = _cache_key(path, pixel_size, token)
     qi = None
     try:
         with ck.open("rb") as cache:
@@ -3298,8 +3967,9 @@ def load_thumb(path: str, size: int, pixel_ratio: float = 1.0) -> QPixmap | None
 def load_preview_image(path: str, max_w: int, max_h: int) -> QImage | None:
     """プレビュー用: QImageReaderで高速に読み込み、アスペクト比を保ちつつ
     max_w×max_h に収める。Pillowより高速でメモリ効率が良い（v1.80）。
-    キャッシュキーはパスのみ（サイズ違いで増殖しない）。"""
-    k = f"__prev__{path}"
+    キャッシュキーはパスとファイル更新情報（サイズ違いで増殖しない）。"""
+    token = _file_cache_token(path, refresh=True)
+    k = _preview_mem_key(path, token)
     t0 = time.perf_counter()
     cached = _mem_get(k)
     if cached is not None:
@@ -3341,6 +4011,15 @@ def load_preview_image(path: str, max_w: int, max_h: int) -> QImage | None:
         return qimg
     except Exception:
         return None
+
+def _preview_from_full_image(path: str, image: QImage) -> QImage | None:
+    if image.isNull():
+        return None
+    preview = image.scaled(1600, 1600, Qt.AspectRatioMode.KeepAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+    _mem_put(_preview_mem_key(path), preview)
+    return preview
+
 
 def load_preview_pixmap(path: str, max_w: int, max_h: int) -> QPixmap | None:
     """要求ボックスに収めた Pixmap を返す（重複判定ダイアログの 148px アイコン用）。
@@ -3664,6 +4343,7 @@ class MetaCache:
     def __init__(self):
         self._d: dict = {}
         self._lock = threading.Lock()
+        self._inflight: dict[str, threading.Event] = {}
         self.load_from_disk()
 
     def load_from_disk(self):
@@ -3686,18 +4366,15 @@ class MetaCache:
                         self._d = data
             except (OSError, ValueError) as e:
                 print(f"{Te('メタキャッシュの読み込みに失敗: ')}{e}")
-        elif self._LEGACY_CACHE_FILE.exists():
-            # 旧 pickle 形式からの移行
+        if self._LEGACY_CACHE_FILE.exists():
+            disabled = self._LEGACY_CACHE_FILE.with_name(self._LEGACY_CACHE_FILE.name + ".disabled")
+            if disabled.exists():
+                disabled = disabled.with_name(disabled.name + f".{time.time_ns()}")
             try:
-                with open(self._LEGACY_CACHE_FILE, "rb") as f:
-                    data = pickle.load(f)  # security-check: allow 自アプリが書き出した旧キャッシュのみ、読了後即 unlink
-                    if isinstance(data, dict):
-                        with self._lock:
-                            self._d = data
-                self._LEGACY_CACHE_FILE.unlink(missing_ok=True)
-                print(T("メタキャッシュを JSON 形式へ移行しました"))
-            except Exception as e:
-                print(f"{Te('旧メタキャッシュの移行に失敗: ')}{e}")
+                self._LEGACY_CACHE_FILE.replace(disabled)
+                print(T("旧メタキャッシュを無効化しました"))
+            except OSError as e:
+                print(f"{Te('旧メタキャッシュの無効化に失敗: ')}{e}")
 
     def save_to_disk(self):
         """アプリ終了時にメタデータを永続化する"""
@@ -3706,50 +4383,66 @@ class MetaCache:
                 keys = list(self._d.keys())
                 for k in keys[:len(self._d) - self._MAX_META_ENTRIES]:
                     self._d.pop(k, None)
-            # [v2.05.1 OPT] S2: orjson + アトミック書き込み
+            snapshot = dict(self._d)
+        # [v2.05.1 OPT] S2: orjson + アトミック書き込み
+        try:
+            import orjson as _json_mod
+            payload = _json_mod.dumps(snapshot, option=_json_mod.OPT_NON_STR_KEYS)
+        except ImportError:
+            import json as _stdlib_json
+            payload = _stdlib_json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            import tempfile as _tf
+            _fd, _tmp = _tf.mkstemp(dir=APP_DIR, suffix=".json")
             try:
-                import orjson as _json_mod
-                payload = _json_mod.dumps(self._d, option=_json_mod.OPT_NON_STR_KEYS)
-            except ImportError:
-                import json as _stdlib_json
-                payload = _stdlib_json.dumps(self._d, ensure_ascii=False).encode("utf-8")
-            try:
-                APP_DIR.mkdir(parents=True, exist_ok=True)
-                import tempfile as _tf
-                _fd, _tmp = _tf.mkstemp(dir=APP_DIR, suffix=".json")
-                try:
-                    with os.fdopen(_fd, "wb") as f:
-                        f.write(payload)
-                    os.replace(_tmp, self._CACHE_FILE)
-                except Exception:
-                    try: os.unlink(_tmp)
-                    except OSError: pass
-                    raise
-            except Exception as e:
-                print(f"{Te('メタキャッシュの保存に失敗: ')}{e}")
+                with os.fdopen(_fd, "wb") as f:
+                    f.write(payload)
+                os.replace(_tmp, self._CACHE_FILE)
+            except Exception:
+                try: os.unlink(_tmp)
+                except OSError: pass
+                raise
+        except Exception as e:
+            print(f"{Te('メタキャッシュの保存に失敗: ')}{e}")
 
     def get(self, p: str) -> dict:
-        with self._lock:
-            if p in self._d:
-                # mtime チェック（外部で変更された場合に無効化）
-                try:
-                    cur_mtime = os.path.getmtime(p)
-                    if self._d[p].get("mtime") == cur_mtime:
-                        return self._d[p]
-                except Exception:
-                    pass
-                # mtimeが変わっていたらキャッシュを無効化
-                del self._d[p]
-        meta = parse_meta(p)
-        with self._lock:
-            if p not in self._d:
-                # LRU近似: 上限超過時に古い 20% を削除
-                if len(self._d) >= self._MAX_META_ENTRIES:
-                    evict_count = self._MAX_META_ENTRIES // 5
-                    for old_key in list(self._d)[:evict_count]:
-                        del self._d[old_key]
-                self._d[p] = meta
-            return self._d[p]
+        while True:
+            with self._lock:
+                if p in self._d:
+                    try:
+                        cur_mtime = os.path.getmtime(p)
+                        if self._d[p].get("mtime") == cur_mtime:
+                            return self._d[p]
+                    except Exception:
+                        pass
+                    self._d.pop(p, None)
+                event = self._inflight.get(p)
+                owner = event is None
+                if owner:
+                    event = threading.Event()
+                    self._inflight[p] = event
+            if not owner:
+                event.wait()
+                continue
+            try:
+                meta = parse_meta(p)
+            except Exception:
+                with self._lock:
+                    self._inflight.pop(p, None)
+                    event.set()
+                raise
+            with self._lock:
+                if p not in self._d:
+                    if len(self._d) >= self._MAX_META_ENTRIES:
+                        evict_count = self._MAX_META_ENTRIES // 5
+                        for old_key in list(self._d)[:evict_count]:
+                            del self._d[old_key]
+                    self._d[p] = meta
+                result = self._d[p]
+                self._inflight.pop(p, None)
+                event.set()
+                return result
 
     def snapshot(self) -> dict:
         """現在のキャッシュ内容のコピーをロックを取得して返す。
@@ -3793,7 +4486,7 @@ META = MetaCache()
 # ══════════════════════════════════════════════════════════════════════════════
 #  ロゴオーバーレイ管理  (v2.03)
 # ══════════════════════════════════════════════════════════════════════════════
-class OverlayManager:
+class OverlayManager(QObject):
     """非破壊タイトルロゴ・オーバーレイ設定を管理する。
     overlay_data: {
         image_path: {
@@ -3815,8 +4508,13 @@ class OverlayManager:
     MAX_MARGIN_REL = 0.25
 
     def __init__(self):
+        super().__init__()
         self.overlay_data: dict = {}
         self.tag_to_logo:  dict = {}
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(250)
+        self._save_timer.timeout.connect(self.save)
         self._load()
 
     def _normalize_entry(self, info: dict | None) -> dict | None:
@@ -3870,7 +4568,11 @@ class OverlayManager:
         except Exception:
             pass
 
+    def _schedule_save(self):
+        self._save_timer.start()
+
     def save(self):
+        self._save_timer.stop()
         try:
             APP_DIR.mkdir(parents=True, exist_ok=True)
             self._SAVE_FILE.write_text(
@@ -3946,6 +4648,13 @@ class OverlayManager:
         self.overlay_data.pop(path, None)
         self.save()
 
+    def rename_path(self, old_path: str, new_path: str) -> bool:
+        if old_path not in self.overlay_data:
+            return False
+        self.overlay_data[new_path] = self.overlay_data.pop(old_path)
+        self.save()
+        return True
+
     def auto_apply(self, path: str, tags_str: str):
         """プロンプト文字列からタグを探し、tag_to_logo に一致があれば自動設定する。
         手動設定済みの画像はスキップ。"""
@@ -3964,7 +4673,7 @@ class OverlayManager:
                     "corner": self.DEFAULT_CORNER,
                     "margin_rel": self.DEFAULT_MARGIN_REL,
                 })
-                self.save()
+                self._schedule_save()
                 return
 
 OVERLAY = OverlayManager()
@@ -4077,6 +4786,7 @@ class ScanWorker(QThread):
                                     try:
                                         st = entry.stat(follow_symlinks=False)
                                         stats[p] = (st.st_mtime, st.st_ctime, st.st_size)
+                                        _remember_file_token(p, st)
                                     except Exception:
                                         stats[p] = (0, 0, 0)
                 except Exception:
@@ -4094,6 +4804,7 @@ class ScanWorker(QThread):
                                 try:
                                     st = entry.stat(follow_symlinks=False)
                                     stats[p] = (st.st_mtime, st.st_ctime, st.st_size)
+                                    _remember_file_token(p, st)
                                 except Exception:
                                     stats[p] = (0, 0, 0)
             except Exception:
@@ -4156,8 +4867,8 @@ class PreloadWorker(QThread):
                 if not self._cancelled:
                     self.progress.emit(c, total)
 
-        # サムネ生成の I/O を阻害しないよう優先度低いバックグラウンドとして最大4スレッドに制限
-        max_workers = min(4, os.cpu_count() or 4)
+        # クリック時のデコードとI/Oを奪わないよう、メタデータ先読みは直列化する。
+        max_workers = 1
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = []
             for p in to_process:
@@ -4170,6 +4881,43 @@ class PreloadWorker(QThread):
 
         if not self._cancelled:
             self.done.emit()
+
+
+class VoiceBoostWorker(QThread):
+    result_ready = Signal(str, str, bool)
+
+    def __init__(self, path: str, gain: float, output: Path, parent=None):
+        super().__init__(parent)
+        self._path = path
+        self._gain = float(gain)
+        self._output = Path(output)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        part = self._output.with_name(
+            f"{self._output.stem}.{os.getpid()}.{threading.get_ident()}.part.wav")
+        try:
+            import numpy as np
+            import soundfile as sf
+            data, sample_rate = sf.read(self._path, dtype="float32", always_2d=True)
+            if self._cancelled:
+                return
+            data = np.clip(data * np.float32(self._gain), -1.0, 1.0)
+            sf.write(str(part), data, sample_rate, subtype="PCM_16")
+            os.replace(part, self._output)
+        except Exception:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if not self._cancelled:
+                self.result_ready.emit(self._path, "", False)
+            return
+        if not self._cancelled:
+            self.result_ready.emit(self._path, str(self._output), True)
 
 
 class FilterWorker(QThread):
@@ -4395,6 +5143,49 @@ class TagCountWorker(QThread):
         items = [(k, v) for k, v in counter.most_common() if q in k]
         if not self._cancelled:
             self.finished.emit(items)
+
+
+class HmvCatalogWorker(QThread):
+    result_ready = Signal(dict)
+
+    def __init__(self, paths, meta_snap, parent=None):
+        super().__init__(parent)
+        self._paths = list(paths)
+        self._meta = dict(meta_snap)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        catalog = hmv_tag_catalog(self._paths, self._meta, lambda: self._cancelled)
+        if not self._cancelled:
+            self.result_ready.emit(catalog)
+
+
+class HmvPlaylistWorker(QThread):
+    result_ready = Signal(list)
+    progress = Signal(int, int)
+
+    def __init__(self, paths, meta_snap, selected, group_by_tag, safety_mode, parent=None):
+        super().__init__(parent)
+        self._paths = list(paths)
+        self._meta = dict(meta_snap)
+        self._selected = list(selected)
+        self._group_by_tag = bool(group_by_tag)
+        self._safety_mode = safety_mode
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        playlist = hmv_build_playlist(
+            self._paths, self._meta, self._selected,
+            self._group_by_tag, self._safety_mode, lambda: self._cancelled,
+            self.progress.emit)
+        if not self._cancelled:
+            self.result_ready.emit(playlist)
 
 
 class ModelListWorker(QThread):
@@ -4624,11 +5415,46 @@ class ThumbLoader(QRunnable):
 
 
 
+class ThumbBatchLoader(QRunnable):
+    class Signals(QObject):
+        progress = Signal(int, int)
+        done = Signal(int)
+
+    def __init__(self, paths, size: int, generation: int, pixel_ratio: float,
+                 generation_getter=None):
+        super().__init__()
+        self.paths = tuple(paths)
+        self.size = size
+        self.generation = generation
+        self.pixel_ratio = max(1.0, float(pixel_ratio))
+        self.generation_getter = generation_getter
+        self.signals = ThumbBatchLoader.Signals()
+        self.setAutoDelete(True)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        processed = 0
+        for index, path in enumerate(self.paths, 1):
+            if self._cancelled:
+                break
+            if self.generation_getter is not None and self.generation_getter() != self.generation:
+                break
+            load_thumb_image(path, self.size, self.pixel_ratio)
+            processed = index
+            if index % 16 == 0 or index == len(self.paths):
+                self.signals.progress.emit(index, len(self.paths))
+        self.signals.done.emit(processed)
+
+
 class PreviewLoader(QRunnable):
     """preview image async loader (QThreadPool, v1.80).
     cancel flag attached. emits signals.loaded on completion."""
     class Signals(QObject):
         loaded = Signal(str, object)
+        failed = Signal(str, str)
 
     def __init__(self, path: str):
         super().__init__()
@@ -4644,6 +5470,8 @@ class PreviewLoader(QRunnable):
         qi = load_preview_image(self.path, 1600, 1600)
         if qi and not self._cancelled:
             self.signals.loaded.emit(self.path, qi)
+        elif not self._cancelled:
+            self.signals.failed.emit(self.path, "")
 
 
 class _ScrollRuler(QWidget):
@@ -5095,7 +5923,7 @@ class VirtualGrid(QWidget):
         key = resolve_lineage(meta.get("model", ""), meta.get("raw", ""), meta.get("loras"))
         text, bg = LINEAGE_BADGES.get(key, ("", None))
         cell.set_lineage_badge(text, bg)
-        cell.set_safety_badge(image_safety(cell.path, meta))
+        cell.set_safety(image_safety(cell.path, meta))
 
     def _refresh_cell_badges(self):
         for cell in self._visible_cells.values():
@@ -5403,8 +6231,6 @@ class _ThumbCell(QWidget):
         self._badge_font.setBold(True)
         self._badge_px = QPixmap()
         self._safety = ""
-        self._safety_px = QPixmap()
-        self._safety_size = QSize(38, 16)
         self._render_px_normal = QPixmap()
         self._render_px_selected = QPixmap()
         self._render_px_multi = QPixmap()
@@ -5445,7 +6271,6 @@ class _ThumbCell(QWidget):
             self._px = px
         self._rebuild_name_cache()
         self._refresh_lineage_badge()
-        self._refresh_safety_badge()
         self._rebuild_render_cache()
         self.update()
 
@@ -5455,6 +6280,14 @@ class _ThumbCell(QWidget):
             self._refresh_for_dpr(self.devicePixelRatioF())
 
     def _rebuild_render_cache(self):
+        safety_overlay = {
+            "sfw": QColor(52, 132, 82, 20),
+            "nsfw": QColor(176, 58, 82, 18),
+        }.get(self._safety)
+        safety_border = {
+            "sfw": QColor("#365f46"),
+            "nsfw": QColor("#653642"),
+        }.get(self._safety)
         for attr, bg, border, name_px in (
                 ("_render_px_normal", PAL["bg3"], PAL["bg3"], self._name_px_normal),
                 ("_render_px_selected", PAL["sel_dim"], PAL["accent"], self._name_px_selected),
@@ -5465,6 +6298,8 @@ class _ThumbCell(QWidget):
             render_px.fill(Qt.GlobalColor.transparent)
             painter = QPainter(render_px)
             painter.fillRect(self.rect(), QColor(bg))
+            if safety_overlay is not None:
+                painter.fillRect(self.rect(), safety_overlay)
             if not self._px.isNull():
                 px = self._px
                 logical_w = px.width() / self._dpr
@@ -5475,11 +6310,10 @@ class _ThumbCell(QWidget):
                     px)
             if not self._badge_px.isNull():
                 painter.drawPixmap(5, 5, self._badge_px)
-            if not self._safety_px.isNull():
-                painter.drawPixmap(self._safety_rect().topLeft(), self._safety_px)
             painter.drawPixmap(0, self._size + 4, name_px)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(QPen(QColor(border), 2, Qt.PenStyle.SolidLine))
+            border_color = safety_border if attr == "_render_px_normal" and safety_border else QColor(border)
+            painter.setPen(QPen(border_color, 2, Qt.PenStyle.SolidLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(self.rect(), 4, 4)
             painter.end()
@@ -5515,60 +6349,13 @@ class _ThumbCell(QWidget):
         else:
             self._badge_px = QPixmap()
 
-    def set_safety_badge(self, value: str):
+    def set_safety(self, value: str):
         value = value if value in ("sfw", "nsfw", "unknown") else "unknown"
         if value == self._safety:
             return
         self._safety = value
-        self._refresh_safety_badge()
         self._rebuild_render_cache()
         self.update()
-
-    def _refresh_safety_badge(self):
-        if not self._safety:
-            self._safety_px = QPixmap()
-            return
-        text, bg = {
-            "sfw": ("SFW", "#207a4a"),
-            "nsfw": ("NSFW", "#a8324a"),
-            "unknown": (T("未分類"), "#5b6470"),
-        }[self._safety]
-        max_width = max(1, self.width() - 6)
-        badge_font = QFont(self._badge_font)
-        metrics = QFontMetrics(badge_font)
-        text_width = max(1, max_width - 8)
-        while metrics.horizontalAdvance(text) > text_width and badge_font.pointSize() > 5:
-            badge_font.setPointSize(badge_font.pointSize() - 1)
-            metrics = QFontMetrics(badge_font)
-        display_text = metrics.elidedText(
-            text, Qt.TextElideMode.ElideRight, text_width)
-        width = min(max_width, max(38, metrics.horizontalAdvance(display_text) + 8))
-        self._safety_size = QSize(width, 16)
-        badge_px = QPixmap(_thumb_pixel_size(width, self._dpr),
-                           _thumb_pixel_size(16, self._dpr))
-        badge_px.setDevicePixelRatio(self._dpr)
-        badge_px.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(badge_px)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(bg))
-        painter.drawRoundedRect(QRect(0, 0, width, 16), 3, 3)
-        painter.setFont(badge_font)
-        painter.setPen(QColor("#ffffff"))
-        painter.drawText(QRect(0, 0, width, 16), Qt.AlignmentFlag.AlignCenter, display_text)
-        painter.end()
-        self._safety_px = badge_px
-
-    def _safety_rect(self) -> QRect:
-        if self._safety_px.isNull():
-            return QRect()
-        width, height = self._safety_size.width(), self._safety_size.height()
-        x = max(3, self.width() - width - 5)
-        y = 5
-        if not self._badge_px.isNull():
-            lineage_w = self._badge_px.width() / self._dpr
-            if x < 5 + lineage_w + 3:
-                y = 23
-        return QRect(x, y, width, height)
 
     def set_pixmap(self, px: QPixmap):
         if px.isNull():
@@ -5604,8 +6391,6 @@ class _ThumbCell(QWidget):
         inner = QRegion(self.rect().adjusted(3, 3, -3, -3))
         region = (outer - inner).united(
             QRect(0, self._size + 2, self.width(), 24))
-        if not self._safety_px.isNull():
-            region = region.united(self._safety_rect())
         pixel_size = _thumb_pixel_size(self._size, self._dpr)
         if not self._px.isNull() and (
                 self._px.hasAlphaChannel()
@@ -5725,10 +6510,13 @@ class _PixmapLoader(QThread):
     def run(self):
         if self._cancelled:
             return
-        cache_key = f"__fv__{self._path}:{self._rot}"
+        token = _file_cache_token(self._path, refresh=True)
+        cache_key = _fv_cache_key(self._path, self._rot, token)
         # メモリキャッシュにあれば即返す（デコード不要）
         cached = _mem_get(cache_key)
         if cached is not None:
+            if self._fit_size is None and self._rot == 0 and isinstance(cached, QImage):
+                _preview_from_full_image(self._path, cached)
             if not self._cancelled:
                 self.loaded.emit(self._path, cached)
             return
@@ -5751,6 +6539,8 @@ class _PixmapLoader(QThread):
             if self._rot:
                 tf = QTransform().rotate(self._rot)
                 qi = qi.transformed(tf, Qt.TransformationMode.SmoothTransformation)
+            if self._fit_size is None and self._rot == 0:
+                _preview_from_full_image(self._path, qi)
             if self._fit_size is not None:
                 # fit版: _mem(`__fv__`)には格納せず、呼び出し側で即時表示(FullViewer._on_fit_loaded)
                 if not self._cancelled:
@@ -5761,7 +6551,7 @@ class _PixmapLoader(QThread):
                 if len(fv_keys) > 8:
                     for old_k in fv_keys[:4]:
                         _mem.pop(old_k, None)
-            _mem_put(cache_key, qi.copy())
+            _mem_put(cache_key, qi)
             _record_load("fullview", t0)  # v2.06 計測: 全画面デコード所要時間
             if not self._cancelled:
                 self.loaded.emit(self._path, qi)
@@ -5784,10 +6574,12 @@ def _read_fit(path: str, target: QSize) -> QImage:
         if tw > 0 and th > 0:
             r = QImageReader(path)
             r.setAutoTransform(True)
-            try:
-                r.setScaledSize(QSize(tw, th))
-            except Exception:
-                pass
+            source_size = r.size()
+            if tw > 0 and th > 0 and source_size.isValid():
+                fitted = source_size.scaled(
+                    QSize(tw, th), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation)
+                r.setScaledSize(fitted)
             if r.canRead():
                 qi = r.read()
                 if not qi.isNull():
@@ -5837,14 +6629,46 @@ ANIM_KINDS = ("fade", "slide_lr", "slide_ud", "zoom", "pulse", "stripes")
 ANIM_DEFAULT_POOL = ("fade", "slide_lr", "slide_ud", "zoom", "pulse")
 
 
+class _ReactiveRippleWarpItem(QGraphicsPixmapItem):
+    def __init__(self):
+        super().__init__()
+        self.warp_ripples = []
+        self.warp_bands = 28
+
+    def paint(self, painter, option, widget=None):
+        px = self.pixmap()
+        if px.isNull() or not self.warp_ripples:
+            return
+        w, h = px.width(), px.height()
+        band_h = h / self.warp_bands
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        for index in range(self.warp_bands):
+            y = index * band_h
+            distance = math.hypot(0.5, (y + band_h / 2.0) / h - 0.5)
+            shift = 0.0
+            for radius, strength, phase in self.warp_ripples:
+                influence = math.exp(-((distance - radius) / 0.065) ** 2)
+                shift += math.sin((y / h) * math.tau * 3.0 + phase) * influence * strength
+            dx = max(-w * 0.018, min(w * 0.018, w * 0.012 * shift))
+            painter.drawPixmap(
+                QRectF(dx, y, w, band_h + 0.5), px,
+                QRectF(0, y, w, band_h))
+
+
 class FullViewer(QDialog):
     """全画面画像ビューア"""
     _HIDE_DELAY = 2500
     _BUSY_DELAY = 300      # ms. 超えて待たされた時だけ「読み込み中...」を出す
-    _REACTIVE_INTERVAL = 33
+    _REACTIVE_INTERVAL = 16
     _REACTIVE_OUTLINE_CAP = 1280
+    _SILENT_ENERGY_THRESHOLD = 0.05
     _REACTIVE_RIPPLE_CAP = 5
     _REACTIVE_PARTICLE_CAP = 20
+    _VOICE_BOOST_CACHE_SIZE = 8
+    _REACTIVE_PALETTE = (
+        (70, 190, 255), (255, 105, 220), (175, 125, 255),
+        (120, 255, 190), (255, 190, 90), (255, 120, 140),
+    )
 
     def __init__(self, parent, path: str, paths: list,
                  loop_mode: str = "loop", slideshow: bool = False,
@@ -5854,6 +6678,7 @@ class FullViewer(QDialog):
         super().__init__(parent)
         self.setWindowTitle(APP_NAME)
         self.setWindowFlags(Qt.WindowType.Window)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
         self._paths = list(paths)
         self._idx = self._paths.index(path) if path in self._paths else 0
@@ -5865,7 +6690,23 @@ class FullViewer(QDialog):
         self._at_end = False
         self._ss_job: QTimer | None = None
         self._hmv_paused = False
+        # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+        self._fx_view_mode = False
+        self._fx_view_index = 0
+        self._fx_view_was_running = False
+        self._fx_view_was_paused = False
+        self._fx_view_started_audio = False
+        # ── DEBUG ここまで ──
         self._hmv_source_paths = list(paths)
+        self._hmv_playlist_worker = None
+        # 保存された安全分類を初期画像へ適用するまで表示を保留する。
+        self._hmv_startup_filter = self._hmv_filter_active()
+        self._manual_view_override = False
+        self._hmv_playlist_applied = False
+        self._hmv_start_pending = False
+        self._retired_hmv_workers = []
+        self._hmv_playlist_request = 0
+        self._hmv_playlist_options = None
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._hide_ui)
@@ -5873,6 +6714,10 @@ class FullViewer(QDialog):
         self._pix_loader: _PixmapLoader | None = None  # 非同期デコードローダー
         self._fit_loader: _PixmapLoader | None = None  # [v2.38.10] fit版ローダー(即時表示用)
         self._image_load_seq = 0
+        # 起動直後の連続 resizeEvent が同一デコードを再依頼して打ち消し合わさない
+        # ための進行中トラッカー (path, rot, seq)。完了/失敗/取り消しで解消される。
+        self._load_pending_key: tuple[str, int] | None = None
+        self._load_pending_seq = -1
         self._retired_image_loaders: list[_PixmapLoader] = []
 
         # 開いた時のウィンドウ状態を記録（全画面解除時に戻す）
@@ -5880,11 +6725,12 @@ class FullViewer(QDialog):
         self._normal_size = None                # 通常ウィンドウサイズ（画像に合わせる）
         self._immersive_prev_mode = None        # 没入前の fit モード（解除時に復元）
         self._prefetch: dict = {}               # {path: _PixmapLoader} 隣接画像の先読み
+        self._slideshow_overlay_cache: OrderedDict[tuple, QPixmap] = OrderedDict()
 
         # [v2.17] 「読み込み中...」は実際に待たされた時だけ出すための遅延タイマー
         self._busy_timer = QTimer(self)
         self._busy_timer.setSingleShot(True)
-        self._busy_timer.timeout.connect(self._show_busy_overlay)
+        self._busy_timer.timeout.connect(self._show_busy_status)
 
         # [v2.29] スライドショー音楽エンジン（BGM + 音声・セリフ 2系統）
         self._bgm_player = None
@@ -5899,22 +6745,37 @@ class FullViewer(QDialog):
         self._bgm_playing_path: str | None = None  # 連打時の setSource 多重起動(クラッシュ)防止
         self._voice_idx: int = 0
         self._voice_playing_path: str | None = None
-        self._voice_boost_cache: dict = {}  # [v2.38.2] voice 100%超 temp 増幅のキャッシュ
+        self._voice_boost_cache: dict = {}
+        self._voice_boost_worker: VoiceBoostWorker | None = None
+        self._voice_boost_pending_path: str | None = None
+        self._voice_play_after_boost = False
+        self._voice_resume_position_ms = 0
+        self._voice_volume_timer = QTimer(self)
+        self._voice_volume_timer.setSingleShot(True)
+        self._voice_volume_timer.setInterval(150)
+        self._voice_volume_timer.timeout.connect(self._apply_live_voice_volume)
         self._music_on: bool = False
         self._audio_ready: bool = False
+        self._audio_warning = ""
+        self._audio_errors = {}
+        self._audio_generations = {"bgm": 0, "voice": 0}
+        self._audio_error_advances = set()
         # [v2.33] 波形同期（実ビート時刻追従）
         self._beat_times: list[float] = []        # 現 BGM 曲のビート時刻(秒)
         self._beat_slide_times: list[float] = []  # 拍数で間引いた送り時刻(秒)
         self._beat_worker = None  # _BeatDetectWorker | None
         self._beat_sync_timer = QTimer(self)
         self._beat_sync_timer.setSingleShot(True)
+        self._beat_sync_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._beat_sync_timer.timeout.connect(self._on_beat_slide)
+        self._beat_slide_due_s: float | None = None
         self._wavesync_active: bool = False
         # [v2.34] スライド切替アニメーション
         self._fx_item = None  # 送り前画像を一時的に重ねる QGraphicsPixmapItem | None
         self._stripe_item = None  # [v2.35] グリッチ縞の合成画像用（初回のみ生成し使い回す）
         self._stripe_px = None      # [v2.35] 合成 QPixmap（サイズが変わった時だけ再生成）
         self._anim_state = None  # dict | None 進行中のトランジション情報
+        self._transition_suppression = None  # (path, rot, request_id) | None
         self._shown_once = False  # [v2.35] 初回は遷移せず即時確定（残骸防止）
         self._open_t0 = None      # [v2.38.7] 一時的計装: ダブルクリックからの起点
         self._shown_logged = False
@@ -5924,9 +6785,21 @@ class FullViewer(QDialog):
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._anim_step)
+        self._prefetch_timer = QTimer(self)
+        self._prefetch_timer.setSingleShot(True)
+        self._prefetch_timer.timeout.connect(self._prefetch_neighbors)
         self._reactive_timer = QTimer(self)
         self._reactive_timer.setInterval(self._REACTIVE_INTERVAL)
         self._reactive_timer.timeout.connect(self._reactive_step)
+        self._beat_pulse_timer = QTimer(self)
+        self._beat_pulse_timer.setInterval(16)
+        self._beat_pulse_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._beat_pulse_timer.timeout.connect(self._beat_pulse_step)
+        self._beat_pulse_started_at = None
+        self._beat_pulse_last_index = -1
+        self._beat_pulse_log = []
+        self._effect_sequence_index = 0
+        self._effect_sequence_path = None
         self._reactive_features = None
         self._reactive_feature_rate = 22050.0 / 512.0
         self._reactive_smoothed = [0.0] * 5
@@ -5935,17 +6808,50 @@ class FullViewer(QDialog):
         self._reactive_last_beat_index = -1
         self._reactive_last_onset = 0.0
         self._reactive_media_position = None
+        self._bgm_clock_position_ms = 0
+        self._bgm_clock_monotonic = 0.0
+        self._bgm_clock_rate = 1.0
+        self._bgm_clock_playing = False
         self._reactive_view_scale = 1.0
         self._reactive_base_view_scale = 1.0
         self._reactive_applied_scale = None
         self._reactive_outline_item = None
         self._reactive_outline_key = None
         self._reactive_outline_base = (1.0, 1.0)
+        self._reactive_outline_cache = {}
+        self._reactive_outline_base_px = None
+        self._reactive_color_index = 0
+        self._reactive_warp_item = None
+        self._reactive_warp_key = None
         self._reactive_flash_item = None
         self._reactive_ripples = []
         self._reactive_ripple_pool = []
         self._reactive_particles = []
         self._reactive_particle_pool = []
+        self._hmv_director = PerformanceDirector()
+        self._hmv_analysis_worker = None
+        self._hmv_analysis_result = None
+        self._hmv_analysis_path = ""
+        self._hmv_analysis_cache = OrderedDict()
+        self._hmv_last_tick_ms = None
+        self._hmv_event_cursor_ms = 0
+        self._hmv_last_snapshot_position = 0
+        self._hmv_init_progress = InitializationProgress()
+        self._hmv_init_image_complete = False
+        self._hmv_init_prefetch_complete = False
+        self._hmv_prefetch_accounted = False
+        self._hmv_prefetch_done = 0
+        self._hmv_prefetch_total = 0
+        self._hmv_waiting_completed = 0
+        self._hmv_waiting_total = 0
+        self._hmv_init_playback_complete = False
+        self._hmv_init_started = False
+        self._hmv_effect_controls = {}
+        self._hmv_random_cycle_initialized = False
+        self._hmv_slide_engine = SlideshowEngine(
+            interval_ms=max(16, int(self._audio_cfg("ss_interval_frames", 180) * 1000 / 60)))
+        self._audio_cycle_remaining = {"bgm": [], "voice": []}
+        self._audio_cycle_anchor = {"bgm": None, "voice": None}
         self._init_audio_state()
 
         self._build_ui()
@@ -5978,9 +6884,8 @@ class FullViewer(QDialog):
         self._info_lbl.setMinimumWidth(60)
         self._info_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
-        def tbtn(text, tip=""):
+        def tbtn(text):
             b = QPushButton(text); b.setFixedHeight(28)
-            b.setToolTip(tip)
             # フォーカスを持たせない → Space/Enter キーがボタンに吸われない
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setStyleSheet(
@@ -5995,7 +6900,6 @@ class FullViewer(QDialog):
 
         self._ss_spin = QSpinBox(); self._ss_spin.setRange(1,1800)
         self._ss_spin.setValue(int(self._audio_cfg("ss_interval_frames", 180)))
-        self._ss_spin.setToolTip(T("送り間隔 (フレーム, 60fps 基準) / 1F≈16.67ms / 60F=1秒 / 180F=3秒"))
         # 幅48px だと up/down ボタンと数字が重なる（実環境で「3」が矢印の下に沈む）
         # → ボタン幅 16px + 数字側 padding を確保し、sub-control を明示配置する
         self._ss_spin.setFixedWidth(80); self._ss_spin.setFixedHeight(28)
@@ -6015,33 +6919,44 @@ class FullViewer(QDialog):
             f"width:16px;height:13px;border-left:1px solid #333;background:#262626;"
             f"border-bottom-right-radius:3px;}}"
             f"QSpinBox::up-button:hover,QSpinBox::down-button:hover{{background:#333;}}")
-        self._ss_btn = tbtn("▶ スライド", T("スライド 再生 / 一時停止 (S)")); self._ss_btn.clicked.connect(self._toggle_ss)
-        self._ss_stop_btn = tbtn("⏹", T("スライド 停止（先頭へ戻る）")); self._ss_stop_btn.clicked.connect(self._stop_ss)
+        self._ss_btn = tbtn("▶ スライド"); self._ss_btn.clicked.connect(self._toggle_ss)
+        self._ss_stop_btn = tbtn("⏹"); self._ss_stop_btn.clicked.connect(self._stop_ss)
         self._ss_stop_btn.setEnabled(False)
-        self._music_btn = tbtn("🎵 " + T("スライド音楽 OFF"), T("スライド音楽 ON"))
+        self._music_btn = tbtn("🎵 " + T("HMV OFF"))
         self._music_btn.setCheckable(True)
         self._music_btn.setChecked(False)
         self._music_btn.clicked.connect(self._toggle_music)
         if not HAS_MULTIMEDIA:
             self._music_btn.setEnabled(False)
-            self._music_btn.setToolTip(T("PySide6.QtMultimedia が無効"))
         else:
             self._update_music_button()
-        self._fs_btn = tbtn(T("全画面"), T("没入モード (Space/F11)"))
+        self._fs_btn = tbtn(T("全画面"))
         self._fs_btn.clicked.connect(self._toggle_immersive)
-        self._fit_btn = tbtn(T("原寸") if self._fit_mode == "actual" else T("fit"),
-                             T("実寸/fitモード切替"))
+        self._fit_btn = tbtn(T("原寸") if self._fit_mode == "actual" else T("fit"))
         self._fit_btn.clicked.connect(self._toggle_actual_size)
-        rot_btn  = tbtn("↺", T("回転 (R)"));  rot_btn.clicked.connect(self._rotate)
-        zin_btn  = tbtn("🔍+", T("拡大 (+)")); zin_btn.clicked.connect(self._zoom_in)
-        zout_btn = tbtn("🔍−", T("縮小 (-)")); zout_btn.clicked.connect(self._zoom_out)
-        self._z1_btn = tbtn("100%", T("等倍 (0)")); self._z1_btn.clicked.connect(self._zoom_reset)
+        rot_btn  = tbtn("↺");  rot_btn.clicked.connect(self._rotate)
+        zin_btn  = tbtn("🔍+"); zin_btn.clicked.connect(self._zoom_in)
+        zout_btn = tbtn("🔍−"); zout_btn.clicked.connect(self._zoom_out)
+        self._z1_btn = tbtn("100%"); self._z1_btn.clicked.connect(self._zoom_reset)
         # [v2.32] 音量・速度調整ポップアップ + 環境設定ボタン
-        self._vol_btn = tbtn("🔊", T("スライドの音量・速度・タグ")); self._vol_btn.clicked.connect(self._open_volume_popup)
+        self._vol_btn = tbtn("🔊"); self._vol_btn.clicked.connect(self._open_volume_popup)
         if not HAS_MULTIMEDIA:
             self._vol_btn.setEnabled(False)
-            self._vol_btn.setToolTip(T("PySide6.QtMultimedia が無効"))
-        self._cfg_btn = tbtn("⚙", T("環境設定（HMVタブへ）")); self._cfg_btn.clicked.connect(self._open_settings_from_viewer)
+        self._cfg_btn = tbtn("⚙"); self._cfg_btn.clicked.connect(self._open_settings_from_viewer)
+        self._prev_btn = tbtn("←"); self._prev_btn.clicked.connect(self._prev)
+        self._next_btn = tbtn("→"); self._next_btn.clicked.connect(self._next)
+        # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+        self._fx_view_btn = tbtn("FX鑑賞")
+        self._fx_view_btn.setCheckable(True)
+        self._fx_view_btn.toggled.connect(self._set_fx_view_mode)
+        self._fx_prev_btn = tbtn("◀")
+        self._fx_next_btn = tbtn("▶")
+        self._fx_name_lbl = QLabel("")
+        self._fx_name_lbl.setStyleSheet(f"color:{PAL['fg1']};")
+        self._fx_prev_btn.clicked.connect(lambda: self._cycle_fx_view(-1))
+        self._fx_next_btn.clicked.connect(lambda: self._cycle_fx_view(1))
+        self._sync_fx_view_controls()
+        # ── DEBUG ここまで ──
 
         frames_lbl = QLabel(T("フレーム"))
         frames_lbl.setStyleSheet(f"color:{PAL['fg2']};")
@@ -6049,6 +6964,17 @@ class FullViewer(QDialog):
                        frames_lbl, self._ss_spin):
             tb.addWidget(widget)
         tb.addWidget(self._info_lbl, 1)
+        self._gpu_status_lbl = QLabel("描画: CPU")
+        self._gpu_status_lbl.setStyleSheet(f"color:{PAL['fg2']};")
+        tb.addWidget(self._gpu_status_lbl)
+        # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+        tb.addWidget(self._fx_view_btn)
+        tb.addWidget(self._fx_prev_btn)
+        tb.addWidget(self._fx_name_lbl)
+        tb.addWidget(self._fx_next_btn)
+        # ── DEBUG ここまで ──
+        tb.addWidget(self._prev_btn)
+        tb.addWidget(self._next_btn)
         for widget in (self._fs_btn, self._fit_btn, rot_btn, zin_btn, zout_btn, self._z1_btn,
                        self._cfg_btn):
             tb.addWidget(widget)
@@ -6074,32 +7000,38 @@ class FullViewer(QDialog):
         self._pix_item = QGraphicsPixmapItem()
         self._pix_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self._scene.addItem(self._pix_item)
+        self._hmv_effects = HmvEffectLayer(self._scene)
+        self._hmv_effects.set_source_visible(False)
+        self._hmv_p2 = P2EffectRenderer(self._scene)
+        self._gpu_view = None
+        self._gpu_adapter = None
+        self._gpu_active = False
+        self._gpu_fallback_reason = ""
+        self._gpu_pending_ticks = 0
+        try:
+            self._gpu_view = ShaderEffectView(self)
+            self._gpu_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._gpu_view.setContextMenuPolicy(
+                Qt.ContextMenuPolicy.CustomContextMenu)
+            self._gpu_view.customContextMenuRequested.connect(
+                self._on_scene_context_menu)
+            self._gpu_adapter = GpuFxAdapter()
+        except Exception:
+            self._gpu_view = None
+            self._gpu_adapter = None
         # [v2.17] viewport 側の Resize を監視してフィットを焼き直す。
         # ツールバー／シークバーの出現・消えるはレイアウトだけを変えるため
         # ウィンドウの resizeEvent を経由せず、変換が古い viewport サイズを
         # 使い続けていた（実測 m11=2.7692 / 正 2.6010、下辺が約 6% 切れていた）。
         self._scene_widget.viewport().installEventFilter(self)
-        # オーバーレイテキスト
-        self._overlay_item = self._scene.addText("")
-        self._overlay_item.setDefaultTextColor(QColor("#ffffff"))
-        font = QFont("Segoe UI", 22, QFont.Weight.Bold)
-        self._overlay_item.setFont(font)
-        self._overlay_item.setZValue(10)
-        self._overlay_item.hide()
 
-        # [v2.32.1] 音量 OSD: 没入モードで info_lbl が隠れても音量変更が見えるよう、
-        # シーンウィジェットの子として常に最前面に浮遊させる。
-        self._vol_osd = QLabel(self._scene_widget)
-        self._vol_osd.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self._vol_osd.setStyleSheet(
-            "QLabel{background:rgba(0,0,0,190);color:#4fc3f7;"
-            "padding:6px 12px;border-radius:4px;font-size:11pt;font-weight:bold;}")
-        self._vol_osd.hide()
-        self._vol_osd_timer = QTimer(self)
-        self._vol_osd_timer.setSingleShot(True)
-        self._vol_osd_timer.timeout.connect(self._vol_osd.hide)
-
-        root.addWidget(self._scene_widget, 1)
+        self._view_stack = QStackedLayout()
+        self._view_stack.setContentsMargins(0, 0, 0, 0)
+        self._view_stack.addWidget(self._scene_widget)
+        if self._gpu_view is not None:
+            self._view_stack.addWidget(self._gpu_view)
+        self._view_stack.setCurrentWidget(self._scene_widget)
+        root.addLayout(self._view_stack, 1)
 
         # ── シークバー（下部）
         self._seekbar_frame = QWidget()
@@ -6117,19 +7049,23 @@ class FullViewer(QDialog):
         self._seekbar.sliderReleased.connect(self._on_seek_release)
         root.addWidget(self._seekbar_frame)
 
+        self._hmv_status_lbl = QLabel("")
+        self._hmv_status_lbl.setFixedHeight(24)
+        self._hmv_status_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._hmv_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._hmv_status_lbl.setStyleSheet(
+            "QLabel{background:#111;color:#9feeff;border-top:1px solid #333;"
+            "padding:2px 10px;font-size:9pt;}")
+        root.addWidget(self._hmv_status_lbl)
+        self._hmv_status_lbl.hide()
+
     # ── ウィンドウ初期化（画像サイズに合わせる） ─────────────────────────
     def _init_window(self):
         """起動後に画像サイズに合わせてウィンドウをリサイズし、画像を表示する。"""
-        audio_cfg = getattr(self, "_audio_cfg", None)
-        tag_filter = (audio_cfg is not None and audio_cfg("hmv_tag_filter", False)
-                      and self._hmv_selected_tags())
-        safety_filter = (audio_cfg is not None
-                         and audio_cfg("hmv_safety_mode", "all") != "all")
-        if (tag_filter or safety_filter) and self._hmv_filter_pending():
-            self._show_hmv_waiting()
-        elif (tag_filter or safety_filter) and self._hmv_metadata_ready():
-            if not self._apply_hmv_playlist(show_image=False):
-                self._fallback_hmv_filters(show_image=False)
+        if self._hmv_startup_filter:
+            self._show_hmv_waiting(T("HMV条件を適用中..."), pause=False)
+            self.show()
+            self._apply_hmv_playlist(show_image=True, keep_current=True)
         if not self._paths:
             return
         self._toolbar.layout().activate()
@@ -6278,21 +7214,40 @@ class FullViewer(QDialog):
 
     def eventFilter(self, obj, e):
         """viewport のサイズ変化（chrome の出現／格納、レイアウト確定）で変換を焼き直す。"""
+        sw = getattr(self, "_scene_widget", None)
+        if sw is not None and obj is sw.viewport() and e.type() in (
+                QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            modifiers = e.modifiers()
+            button = e.button()
+            if button == Qt.MouseButton.MiddleButton or (
+                    button == Qt.MouseButton.RightButton
+                    and modifiers & Qt.KeyboardModifier.ControlModifier):
+                self._on_scene_context_menu(e.position().toPoint())
+                return True
+            if not modifiers and self._paths and not self._hmv_filter_pending():
+                if button == Qt.MouseButton.RightButton:
+                    self._slide_dir = 1
+                    self._next(skip_transition=self._anim_state is not None)
+                    return True
+                if button == Qt.MouseButton.LeftButton:
+                    direction = click_direction(e.position().x(), obj.width())
+                    self._slide_dir = 1 if direction is SlideDirection.NEXT else -1
+                    skip_transition = self._anim_state is not None
+                    if direction is SlideDirection.NEXT:
+                        self._next(skip_transition=skip_transition)
+                    else:
+                        self._prev(skip_transition=skip_transition)
+                    return True
         if e.type() == QEvent.Type.Resize:
-            sw = getattr(self, "_scene_widget", None)
             if sw is not None and obj is sw.viewport():
                 self._apply_view()
-                # [v2.32.1] リサイズに合わせて音量 OSD の位置も更新
-                osd = getattr(self, "_vol_osd", None)
-                if osd is not None and osd.isVisible():
-                    self._update_osd_pos()
         return super().eventFilter(obj, e)
 
     # ── 画像表示 ──────────────────────────────────────────────────────────
     def _load_pixmap(self, path: str) -> QPixmap | None:
         """キャッシュから同期的にPixmapを返す。
         [v2.05.1 OPT] T1-opt: cached.copy() を廃止。"""
-        cache_key = f"__fv__{path}:{self._rot}"
+        cache_key = _fv_cache_key(path, self._rot)
         cached = _mem_get(cache_key)
         if isinstance(cached, QImage):
             return QPixmap.fromImage(cached)  # copy なし
@@ -6340,8 +7295,19 @@ class FullViewer(QDialog):
         except Exception:
             pass
 
+    def _retire_view_loader(self, loader, timeout=2000):
+        loader.cancel()
+        _disconnect_worker_signals(loader, ("loaded", "failed", "finished"))
+        if loader.isRunning() and not loader.wait(timeout):
+            _retain_detached_worker(loader)
+        else:
+            loader.deleteLater()
+
     def _cancel_image_requests(self):
         self._image_load_seq += 1
+        self._transition_suppression = None
+        self._load_pending_key = None
+        self._load_pending_seq = -1
         for attr in ("_pix_loader", "_fit_loader"):
             loader = getattr(self, attr, None)
             if loader is not None:
@@ -6356,15 +7322,26 @@ class FullViewer(QDialog):
             return False
         return bool(self._paths) and path == self._paths[self._idx]
 
-    def _load_pixmap_async(self, path: str):
+    def _consume_transition_suppression(self, path: str,
+                                        request_id: int | None) -> bool:
+        token = (path, self._rot, request_id)
+        if self._transition_suppression != token:
+            return False
+        self._transition_suppression = None
+        return True
+
+    def _load_pixmap_async(self, path: str, suppress_transition: bool = False):
         """非同期でPixmapをデコードし、完了後に _on_pixmap_loaded を呼ぶ。
-        キャッシュにあれば即シグナルを発火。読み込み中はインジケータを表示。"""
+        キャッシュにあれば即シグナルを発火。待機表示は画像領域外へ出す。"""
         self._cancel_image_requests()
         request_id = self._image_load_seq
-        self._overlay_item.hide()
+        if suppress_transition:
+            self._transition_suppression = (path, self._rot, request_id)
+        self._load_pending_key = (path, self._rot)
+        self._load_pending_seq = request_id
         self._placeholder_path = None
 
-        cache_key = f"__fv__{path}:{self._rot}"
+        cache_key = _fv_cache_key(path, self._rot)
         # [v2.05 FIX] T1+D6: ロック付きキャッシュ参照
         cached = _mem_get(cache_key)
         if isinstance(cached, QImage):
@@ -6388,7 +7365,7 @@ class FullViewer(QDialog):
             self._busy_timer.start(self._BUSY_DELAY)
             return
 
-        # [v2.17] 待機表示は「本当に待たされた時だけ」出す。
+        # [v2.17] 待機表示は「本当に待たされた時だけ」画像領域外へ出す。
         # 従来はキャッシュミス即（デコード 10ms 程度でも）画面中央に文字を重ねており、
         # ←/→ の送り 12 回中 12 回出ていた（実測）。_BUSY_DELAY 経過時点で
         # まだローダーが生きていたら出す。
@@ -6424,38 +7401,120 @@ class FullViewer(QDialog):
         self._pix_loader = loader
         loader.start()
 
+    def _overlay_signature(self, path: str):
+        mw = self.parent()
+        rating = mw._rating_badge_text(path) if hasattr(mw, "_rating_badge_text") else ""
+        return path, self._rot, _file_cache_token(path, refresh=True), repr(OVERLAY.get(path)), rating
+
+    def _prefetch_overlay(self, path: str, image: QImage) -> QPixmap | None:
+        mw = self.parent()
+        if not hasattr(mw, "_compose_overlay") or image is None or image.isNull():
+            return None
+        signature = self._overlay_signature(path)
+        cached = self._slideshow_overlay_cache.get(signature)
+        if cached is not None:
+            self._slideshow_overlay_cache.move_to_end(signature)
+            return cached
+        px = QPixmap.fromImage(image)
+        composed = mw._compose_overlay(px, path, px.width(), px.height(), 1.0)
+        self._slideshow_overlay_cache[signature] = composed
+        self._slideshow_overlay_cache.move_to_end(signature)
+        while len(self._slideshow_overlay_cache) > 4:
+            self._slideshow_overlay_cache.popitem(last=False)
+        return composed
+
+    def _hmv_asset_identity(self, path: str) -> str:
+        return f"{path}|{self._rot}|{self._overlay_signature(path)!r}"
+
+    def _prefetch_hmv_assets(self, path: str, image: QImage) -> None:
+        if (not HAS_HMV_ANALYSIS or not self._reactive_enabled()
+                or not self._hmv_visuals_active()
+                or image is None or image.isNull()):
+            return
+        config = self._hmv_effect_config()
+        outline = bool(config.get("ss_reactive_outline", True))
+        glow = bool(config.get("ss_reactive_glow", True))
+        prefetch_neon_assets(
+            image, self._hmv_asset_identity(path),
+            QRectF(0, 0, image.width(), image.height()), outline, glow,
+        )
+
+    def _prefetch_slide_assets(self, path: str, image: QImage) -> None:
+        composed = self._prefetch_overlay(path, image)
+        neon_image = composed.toImage() if composed is not None else image
+        self._prefetch_hmv_assets(path, neon_image)
+
     def _prefetch_neighbors(self):
         """左右の隣画像を裏でデコードして _mem に置く。
         実測で cold デコード中央値 208ms・最大 343ms、キャッシュヒットは中央値 41ms。
         先読みしておけば送りがヒット経路になり、待ち時間も「読み込み中...」も消える。"""
         n = len(self._paths)
+        forward_slideshow = (self._ss_running() and getattr(self, "_slide_dir", 1) == 1)
+        loop = getattr(self, "_loop_mode", "loop") == "loop"
+        if not n:
+            neighbor_indices = ()
+        elif forward_slideshow:
+            if self._idx + 1 < n:
+                neighbor_indices = (self._idx + 1,)
+            elif loop and getattr(self, "_hmv_filter_active", lambda: False)():
+                neighbor_indices = (0,)
+            else:
+                neighbor_indices = ()
+        else:
+            next_idx = (self._idx + 1) % n if loop else self._idx + 1
+            prev_idx = (self._idx - 1) % n if loop else self._idx - 1
+            neighbor_indices = (next_idx, prev_idx)
+        neighbors = list(dict.fromkeys(
+            self._paths[j] for j in neighbor_indices if 0 <= j < n))
+        if self._hmv_init_started and not self._hmv_prefetch_accounted:
+            self._hmv_prefetch_total = len(neighbors)
+            self._hmv_prefetch_done = 0
+            self._hmv_prefetch_accounted = True
+            if neighbors:
+                self._hmv_show_init_update("prefetch", 0, len(neighbors), "隣接画像を先読み")
+            else:
+                self._hmv_complete_init_stage("prefetch", "先読み対象なし")
         if n < 2:
             return
-        keep = {self._paths[j] for j in (self._idx - 1, self._idx + 1) if 0 <= j < n}
+        keep = set(neighbors)
         # 隣でなくなった先読みは止める（送り順が変わった時の無駄打ち防止）
         for p in [p for p in self._prefetch if p not in keep]:
             ldr = self._prefetch.pop(p)
             ldr.cancel()
             if ldr not in self._retired_image_loaders:
                 self._retired_image_loaders.append(ldr)
-        for off in (1, -1):
-            j = self._idx + off
-            if j < 0 or j >= n:
-                continue
-            p = self._paths[j]
+        for p in neighbors:
             if p in self._prefetch:
                 continue
-            if isinstance(_mem_get(f"__fv__{p}:{self._rot}"), QImage):
+            cached = _mem_get(_fv_cache_key(p, self._rot))
+            if isinstance(cached, QImage):
+                self._prefetch_slide_assets(p, cached)
+                self._hmv_prefetch_item_done()
                 continue
             ldr = _PixmapLoader(p, self._rot, self)
-            # 完了したら台帳から外す（結果はローダー側で _mem に入り済み、シグナルは繋がない）
+            ldr.loaded.connect(lambda _path, _qi: self._prefetch_slide_assets(_path, _qi))
+            # 完了したら台帳から外す（結果はローダー側で _mem に入り済み）
             ldr.finished.connect(lambda _l=ldr, _p=p: self._drop_prefetch(_p, _l))
             self._prefetch[p] = ldr
             ldr.start()
 
+    def _hmv_prefetch_item_done(self):
+        if not self._hmv_init_started:
+            return
+        if self._hmv_init_progress.state("prefetch").status == "completed":
+            return
+        self._hmv_prefetch_done += 1
+        total = max(self._hmv_prefetch_done, self._hmv_prefetch_total)
+        if self._hmv_prefetch_done >= total:
+            self._hmv_complete_init_stage("prefetch", "隣接画像の先読み完了")
+        else:
+            self._hmv_show_init_update("prefetch", self._hmv_prefetch_done, total,
+                                       "隣接画像を先読み")
+
     def _drop_prefetch(self, path: str, ldr) -> None:
         if self._prefetch.get(path) is ldr:
             self._prefetch.pop(path, None)
+            self._hmv_prefetch_item_done()
 
     def _cancel_prefetch(self):
         for ldr in list(self._prefetch.values()):
@@ -6464,20 +7523,11 @@ class FullViewer(QDialog):
                 self._retired_image_loaders.append(ldr)
         self._prefetch.clear()
 
-    def _show_busy_overlay(self):
-        """_BUSY_DELAY 経過後もデコード中なら「読み込み中...」を出す。"""
-        if self._pix_loader is None:      # 完了済み（or キャンセル済み）なら出さない
+    def _show_busy_status(self):
+        """_BUSY_DELAY 経過後もデコード中ならツールバーへ「読み込み中...」を出す。"""
+        if self._pix_loader is None:
             return
-        self._overlay_item.setPlainText(T("読み込み中..."))
-        br = self._overlay_item.boundingRect()
-        sr = self._scene.sceneRect()
-        if sr.width() > 0 and sr.height() > 0:
-            self._overlay_item.setPos(
-                sr.center().x() - br.width() / 2,
-                sr.center().y() - br.height() / 2)
-        else:
-            self._overlay_item.setPos(100, 100)
-        self._overlay_item.show()
+        self._info_lbl.setText(T("読み込み中..."))
 
     @Slot(str, QImage)
     def _on_pixmap_loaded(self, path: str, qi: QImage, request_id: int | None = None):
@@ -6487,10 +7537,15 @@ class FullViewer(QDialog):
         if not self._is_current_image_request(path, request_id):
             return
         self._busy_timer.stop()
-        self._pix_loader = None        # 完了したので「待機中」状態を解除（_show_busy_overlay の判定材料）
+        self._load_pending_key = None
+        self._pix_loader = None        # 完了したので「待機中」状態を解除（_show_busy_status の判定材料）
         px = QPixmap.fromImage(qi)  # copy なし (Qt COW 管理)
         mw = self.parent()
-        if hasattr(mw, "_compose_overlay"):
+        signature = self._overlay_signature(path)
+        prepared = self._slideshow_overlay_cache.pop(signature, None)
+        if prepared is not None:
+            px = prepared
+        elif hasattr(mw, "_compose_overlay"):
             try:
                 source_ratio = max(1.0, px.devicePixelRatioF())
                 px = mw._compose_overlay(
@@ -6498,11 +7553,14 @@ class FullViewer(QDialog):
                     px.height() / source_ratio, source_ratio)
             except Exception:
                 pass
-        self._overlay_item.hide()
         old_px = self._pix_item.pixmap()
         # [v2.35.2] 同じ画像の再表示（起動時の多重ロードや resize）では遷移しない。
         # 実際の送り（パスが変わった）時だけアニメを再生する。
-        if (self._anim_enabled() and not old_px.isNull()
+        suppress_transition = self._consume_transition_suppression(path, request_id)
+        if suppress_transition:
+            self._finish_transition()
+            self._commit_new(px, path)
+        elif (self._anim_enabled() and not old_px.isNull()
                 and self._cur_path is not None and self._cur_path != path):
             self._start_transition(old_px, px, path)
         else:
@@ -6518,27 +7576,24 @@ class FullViewer(QDialog):
             if hasattr(_mw, "_perf"):
                 _mw._perf(" dbl→初回画像表示", (time.perf_counter() - _t0) * 1000)
         self._set_image_info(path, px)
-        self._prefetch_neighbors()     # [v2.17] 次は先読み済み＝送り待ちゼロにする
+        if self._anim_state is not None and self._ss_running():
+            self._prefetch_timer.start(max(0, int(self._anim_state["dur"]) + 50))
+        else:
+            self._prefetch_neighbors()
 
     @Slot(str, str)
     def _on_pixmap_failed(self, path: str, error: str, request_id: int | None = None):
         """非同期デコード失敗コールバック。"""
         if not self._is_current_image_request(path, request_id):
             return
+        self._transition_suppression = None
         self._busy_timer.stop()
+        self._load_pending_key = None
         # [v2.05 FIX] D7: scene.clear() を廃止しピクスマップのみクリア
         self._finish_transition()
         self._placeholder_path = None
         self._reset_reactive_frame()
         self._pix_item.setPixmap(QPixmap())
-        self._overlay_item.setPlainText(f"{Te('読み込めませんでした: ')}{error}")
-        br = self._overlay_item.boundingRect()
-        sr = self._scene.sceneRect()
-        if sr.width() > 0 and sr.height() > 0:
-            self._overlay_item.setPos(
-                sr.center().x() - br.width() / 2,
-                sr.center().y() - br.height() / 2)
-        self._overlay_item.show()
         self._set_image_info(path, error=error)
 
     @Slot(str, QImage)
@@ -6549,9 +7604,11 @@ class FullViewer(QDialog):
             if not self._is_current_image_request(path, request_id):
                 return
             if qi is None or qi.isNull():
+                self._consume_transition_suppression(path, request_id)
                 return
             if (self._cur_path == path and self._shown_once
                     and self._placeholder_path != path):
+                self._consume_transition_suppression(path, request_id)
                 return  # フル版済み → fit 差し替え不要
             if (self._anim_enabled() and not self._pix_item.pixmap().isNull()
                     and self._cur_path and self._cur_path != path):
@@ -6566,6 +7623,7 @@ class FullViewer(QDialog):
                         px.height() / source_ratio, source_ratio)
                 except Exception:
                     pass
+            self._consume_transition_suppression(path, request_id)
             self._finish_transition()
             self._commit_new(px, path)
             self._cur_path = path
@@ -6629,16 +7687,16 @@ class FullViewer(QDialog):
 
     def _anim_ms(self) -> int:
         try:
-            return max(0, int(self._audio_cfg("ss_anim_ms", 350)))
+            duration = max(0, int(self._audio_cfg("ss_anim_ms", 350)))
         except (TypeError, ValueError):
-            return 350
-
-    def _anim_pulse_beats(self) -> int:
-        # [v2.35.3] パルス 1 回の「ドクン」回数 (1/2/3)。既定 1 拍。
-        try:
-            return min(3, max(1, int(self._audio_cfg("ss_anim_pulse_beats", 1))))
-        except (TypeError, ValueError):
-            return 1
+            duration = 350
+        if self._wavesync_active:
+            mode = str(self._audio_cfg("ss_anim_sync_mode", "short"))
+            if mode == "off":
+                return 0
+            if mode == "short":
+                return min(duration, 80)
+        return duration
 
     def _anim_pool(self) -> tuple:
         """ランダム選択の対象になるアニメ種別（ユーザーが有効にしたもの）。"""
@@ -6659,6 +7717,13 @@ class FullViewer(QDialog):
             return t
         return pool[0] if pool else "fade"
 
+    def _pulse_origin(self) -> str:
+        return normalize_pulse_origin(self._audio_cfg("ss_anim_pulse_origin", "center"))
+
+    def _apply_pulse_origin(self, item, width: int, height: int) -> None:
+        item.setTransformOriginPoint(QPointF(*pulse_origin_xy(
+            width, height, self._pulse_origin())))
+
     def _commit_new(self, px: QPixmap, path: str | None = None):
         """新画像を最終状態（pos 0,0 / scale 1 / fx 非表示）で描画。"""
         self._pix_item.setPixmap(px)
@@ -6666,14 +7731,14 @@ class FullViewer(QDialog):
         self._pix_item.setPos(0, 0)
         self._pix_item.setScale(1.0)
         self._pix_item.setZValue(0)
-        self._pix_item.setTransformOriginPoint(QPointF(0, 0))
+        self._apply_pulse_origin(self._pix_item, px.width(), px.height())
         self._hide_fx()
         self._hide_stripe()
         self._apply_view()
         prepare = getattr(self, "_reactive_prepare_image", None)
         if prepare is not None:
             prepare(path or getattr(self, "_cur_path", None), px)
-        self._sync_reactive_timer()
+        self._sync_reactive_timer(prepare_path=path)
 
     def _hide_fx(self):
         if self._fx_item is not None:
@@ -6699,11 +7764,19 @@ class FullViewer(QDialog):
             self._pix_item.setPos(0, 0)
             self._pix_item.setScale(1.0)
             self._pix_item.setZValue(0)
+            self._apply_pulse_origin(
+                self._pix_item, self._pix_item.pixmap().width(), self._pix_item.pixmap().height())
         self._hide_fx()
         self._hide_stripe()
+        sync_source = getattr(self, "_sync_hmv_source_visibility", None)
+        if sync_source is not None:
+            sync_source()
+        if HAS_HMV_ANALYSIS and self._reactive_enabled() and self._hmv_visuals_active():
+            self._hmv_render_snapshot(self._hmv_audio_snapshot(), dt_ms=0.0)
         sync = getattr(self, "_sync_reactive_timer", None)
         if sync is not None:
             sync()
+        self._apply_view()
 
     def _build_stripe_bands(self, cw: int, ch: int):
         # [v2.35] 縦縞の出現順・しきい値・横ずれ（グリッチ感）を事前計算
@@ -6718,15 +7791,24 @@ class FullViewer(QDialog):
             bands.append((bi * bw, bw, ch, rt, jit))
         return bands
 
+    @staticmethod
+    def _fit_transition_pixmap(px: QPixmap, size: QSize) -> QPixmap:
+        canvas = QPixmap(size)
+        canvas.fill(Qt.GlobalColor.black)
+        painter = QPainter(canvas)
+        fitted = px.scaled(size, Qt.AspectRatioMode.KeepAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+        painter.drawPixmap((size.width() - fitted.width()) // 2,
+                           (size.height() - fitted.height()) // 2, fitted)
+        painter.end()
+        return canvas
+
     def _start_transition(self, old_px: QPixmap, new_px: QPixmap, path: str | None = None):
         """旧→新の切替アニメを開始。dur<=0 は即時確定のみ。"""
         self._finish_transition()          # 前回の残りを確定
-        stop_reactive = getattr(self, "_stop_reactive", None)
-        if stop_reactive is not None:
-            stop_reactive()
+        self._beat_pulse_started_at = None
+        self._hmv_effects.set_beat_pulse_scale(1.0)
         self._commit_new(new_px, path)     # 新画像を最終状態へ
-        self._reactive_timer.stop()
-        self._hide_reactive_outline()
         kind = self._anim_type()
         dur = self._anim_ms()
         if dur <= 0:
@@ -6742,8 +7824,8 @@ class FullViewer(QDialog):
             self._fx_item.setZValue(10)
             self._fx_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
             self._scene.addItem(self._fx_item)
-        state = {"kind": kind, "dur": dur, "t": 0, "w": w, "h": h,
-                 "dir": getattr(self, "_slide_dir", 1)}
+        state = {"kind": kind, "dur": dur, "started_at": time.perf_counter(),
+                 "w": w, "h": h, "dir": getattr(self, "_slide_dir", 1)}
         if kind == "stripes":
             # グリッチ: 旧画像を薄く敷いた上へ新画像を縦縞で Assemble する。
             self._fx_item.hide()           # stripe_item が旧描画を兼ねる
@@ -6752,12 +7834,8 @@ class FullViewer(QDialog):
             cw = max(1, int(w * s))
             ch = max(1, int(h * s))
             try:
-                old_small = old_px.scaled(
-                    cw, ch, Qt.AspectRatioMode.IgnoreAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation)
-                new_small = new_px.scaled(
-                    cw, ch, Qt.AspectRatioMode.IgnoreAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation)
+                old_small = self._fit_transition_pixmap(old_px, QSize(cw, ch))
+                new_small = self._fit_transition_pixmap(new_px, QSize(cw, ch))
             except Exception:
                 return
             if self._stripe_item is None:
@@ -6777,14 +7855,16 @@ class FullViewer(QDialog):
                           "new_small": new_small,
                           "bands": self._build_stripe_bands(cw, ch)})
         else:
+            cap = 1600
+            scale = min(1.0, cap / max(w, h))
+            size = QSize(max(1, round(w * scale)), max(1, round(h * scale)))
             try:
-                scaled = old_px.scaled(
-                    w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation)
+                scaled = self._fit_transition_pixmap(old_px, size)
             except Exception:
                 scaled = old_px
+                scale = 1.0
             self._fx_item.setOpacity(1.0)
-            self._fx_item.setScale(1.0)
+            self._fx_item.setScale(1.0 / scale if scale > 0 else 1.0)
             self._fx_item.setPos(0, 0)
             self._fx_item.setPixmap(scaled)
             self._fx_item.show()
@@ -6796,9 +7876,9 @@ class FullViewer(QDialog):
             else:
                 self._fx_item.setZValue(10)
                 self._pix_item.setZValue(0)
-            # ズーム・パルス用に回転中心を画像中央へ
-            self._pix_item.setTransformOriginPoint(QPointF(w / 2.0, h / 2.0))
+            self._apply_pulse_origin(self._pix_item, w, h)
         self._anim_state = state
+        self._sync_hmv_source_visibility()
         self._anim_step()                  # 初帧を即時描画
         if self._anim_state is not None:   # dur が短いと 1 帧で終わる事がある
             self._anim_timer.start()
@@ -6809,8 +7889,8 @@ class FullViewer(QDialog):
         if st is None:
             self._anim_timer.stop()
             return
-        st["t"] += self._anim_timer.interval()
-        p = 1.0 if st["dur"] <= 0 else min(1.0, st["t"] / st["dur"])
+        elapsed_ms = max(0.0, (time.perf_counter() - st["started_at"]) * 1000.0)
+        p = 1.0 if st["dur"] <= 0 else min(1.0, elapsed_ms / st["dur"])
         e = p * p * (3.0 - 2.0 * p)        # smoothstep
         kind = st["kind"]; w = st["w"]; h = st["h"]
         fx = self._fx_item
@@ -6829,9 +7909,7 @@ class FullViewer(QDialog):
             if fx is not None:
                 fx.setOpacity(1.0 - e)
         elif kind == "pulse":
-            # キック風: ドクンを n 回（拍数で選択, 既定1）。abs(sin) で n 個の膨らみ、終端は 1.0
-            n = self._anim_pulse_beats()
-            self._pix_item.setScale(1.0 + 0.15 * abs(math.sin(math.pi * n * e)))
+            self._pix_item.setScale(_transition_pulse_scale(elapsed_ms, st["dur"]))
             if fx is not None:
                 fx.setOpacity(max(0.0, 1.0 - e * 1.8))
         elif kind == "stripes":
@@ -6871,12 +7949,82 @@ class FullViewer(QDialog):
             self._stripe_item.setPixmap(px)
             self._stripe_item.update()
 
+    # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+    def _sync_fx_view_controls(self):
+        visible = self._fx_view_mode
+        self._fx_prev_btn.setVisible(visible)
+        self._fx_next_btn.setVisible(visible)
+        self._fx_name_lbl.setVisible(visible)
+        label = self._fx_view_label()
+        self._fx_name_lbl.setText(label)
+        self._fx_name_lbl.setMinimumWidth(
+            self._fx_name_lbl.fontMetrics().horizontalAdvance(label) + 8 if visible else 0)
+
+    def _fx_view_analysis_pending(self):
+        current = self._bgm_queue[self._bgm_idx] if self._bgm_queue else ""
+        result = self._hmv_analysis_result
+        return bool(current) and (self._hmv_analysis_path != current
+                                  or result is None
+                                  or not getattr(result, "complete", True))
+
+    def _fx_view_label(self):
+        label = EFFECT_SPECS[self._fx_view_index].label
+        if self._fx_view_mode and self._fx_view_analysis_pending():
+            label += "（解析中…）"
+        return label
+
+    def _set_fx_view_mode(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self._fx_view_mode:
+            return
+        if enabled:
+            if self._fx_view_analysis_pending():
+                self._kick_beat_detect()
+            self._fx_view_was_running = self._ss_running()
+            self._fx_view_was_paused = self._hmv_paused
+            if self._ss_job is not None:
+                self._ss_job.stop()
+            self._stop_beat_sync()
+            player = getattr(self, "_bgm_player", None)
+            if (self._music_on and not self._hmv_paused and player is not None
+                    and player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
+                self._start_audio_playback()
+                self._fx_view_started_audio = True
+        self._fx_view_mode = enabled
+        if not enabled:
+            if self._fx_view_started_audio:
+                self._stop_audio_playback()
+                self._fx_view_started_audio = False
+            if self._fx_view_was_running:
+                self._start_ss()
+            elif self._fx_view_was_paused:
+                self._hmv_paused = True
+        self._manual_view_override = False
+        self._sync_fx_view_controls()
+        self._sync_reactive_timer()
+        self._sync_hmv_source_visibility()
+        self._update_hmv_buttons()
+
+    def _cycle_fx_view(self, delta):
+        if not self._fx_view_mode:
+            return
+        self._fx_view_index = (self._fx_view_index + delta) % len(EFFECT_SPECS)
+        self._sync_fx_view_controls()
+        self._sync_hmv_source_visibility()
+
+    def _fx_view_effect_key(self):
+        return EFFECT_SPECS[self._fx_view_index].key if self._fx_view_mode else None
+    # ── DEBUG ここまで ──
+
     def _reactive_enabled(self) -> bool:
-        return bool(self._audio_cfg("ss_reactive_enabled", False))
+        return self._fx_view_mode or bool(self._audio_cfg("ss_reactive_enabled", False))
+
+    def _hmv_visuals_active(self) -> bool:
+        return (self._ss_running() or self._fx_view_mode) and not self._hmv_filter_pending()
 
     def _reactive_intensity(self) -> float:
         try:
-            return max(0.0, min(1.0, float(self._audio_cfg("ss_reactive_intensity", 65)) / 100.0))
+            return max(0.0, min(2.0, float(self._audio_cfg("ss_reactive_intensity", 65)) / 100.0))
         except (TypeError, ValueError):
             return 0.65
 
@@ -6912,14 +8060,14 @@ class FullViewer(QDialog):
         edm = self._reactive_edm()
         if glow_enabled:
             glow = edges.filter(ImageFilter.GaussianBlur(
-                max(3.0 if edm else 2.0, min(sw, sh) / (110.0 if edm else 160.0))))
-            glow_layer = Image.new("RGBA", (sw, sh), (70, 190, 255, 0))
-            glow_layer.putalpha(glow.point(lambda v: int(v * (0.95 if edm else 0.85))))
+                max(4.0 if edm else 2.0, min(sw, sh) / (80.0 if edm else 160.0))))
+            glow_layer = Image.new("RGBA", (sw, sh), (255, 255, 255, 0))
+            glow_layer.putalpha(glow.point(lambda v: int(v * (1.0 if edm else 0.9))))
             layers.append(glow_layer)
         if outline_enabled:
             core = edges.filter(ImageFilter.MaxFilter(5 if edm else 3)).filter(ImageFilter.GaussianBlur(0.55))
-            core_layer = Image.new("RGBA", (sw, sh), (225, 250, 255, 0))
-            core_layer.putalpha(core.point(lambda v: int(v * (0.9 if edm else 0.75))))
+            core_layer = Image.new("RGBA", (sw, sh), (255, 255, 255, 0))
+            core_layer.putalpha(core.point(lambda v: int(v * (0.98 if edm else 0.8))))
             layers.append(core_layer)
         if not layers:
             return QPixmap()
@@ -6930,14 +8078,210 @@ class FullViewer(QDialog):
                       QImage.Format.Format_RGBA8888).copy()
         return QPixmap.fromImage(qimg)
 
+    def _set_hmv_status(self, message: str, error: bool = False):
+        color = "#ff8a80" if error else "#9feeff"
+        self._hmv_status_lbl.setStyleSheet(
+            "QLabel{background:#111;color:" + color + ";border-top:1px solid #333;"
+            "padding:2px 10px;font-size:9pt;}")
+        self._hmv_status_lbl.setText(message)
+        self._hmv_status_lbl.show()
+
+    def _hmv_show_init_update(self, stage: str, completed: float, total: float,
+                              message: str = ""):
+        update = self._hmv_init_progress.update(stage, completed, total, message)
+        state = self._hmv_init_progress.state(stage)
+        percent = int(round(update.completed * 100.0 / update.total)) if update.total > 0 else 0
+        detail = f"{state.spec.label} {percent}%"
+        if update.message:
+            detail += f" — {update.message}"
+        self._set_hmv_status(detail)
+
+    def _hmv_complete_init_stage(self, stage: str, message: str = ""):
+        state = self._hmv_init_progress.state(stage)
+        if state.status == "completed":
+            return
+        update = self._hmv_init_progress.complete_stage(stage, message)
+        detail = f"{state.spec.label} 100%"
+        if update.message:
+            detail += f" — {update.message}"
+        self._set_hmv_status(detail)
+        if self._hmv_init_progress.complete:
+            QTimer.singleShot(180, self._hmv_status_lbl.hide)
+
+    def _hmv_fail_init_stage(self, stage: str, message: str):
+        state = self._hmv_init_progress.state(stage)
+        try:
+            self._hmv_init_progress.fail(stage, message)
+        except HmvInitializationError:
+            pass
+        self._set_hmv_status(f"{state.spec.label}: {message}", error=True)
+
+    def _begin_hmv_initialization(self):
+        self._hmv_init_progress = InitializationProgress()
+        self._hmv_init_started = True
+        self._hmv_init_image_complete = False
+        self._hmv_init_prefetch_complete = False
+        self._hmv_prefetch_accounted = False
+        self._hmv_prefetch_done = 0
+        self._hmv_prefetch_total = 0
+        self._hmv_init_playback_complete = False
+        self._set_hmv_status("HMVを準備中...")
+        self._hmv_init_progress.begin("audio", 1, "音声再生の準備")
+        self._hmv_show_init_update("audio", 0, 1, "音声再生を準備")
+        self._hmv_init_progress.begin("effects", 1, "演出レンダラーの準備")
+        self._hmv_complete_init_stage("effects", "22種類の演出を登録")
+        self._hmv_init_progress.begin("current_image", 1, "現在画像の読込")
+        if self._shown_once:
+            self._hmv_complete_init_stage("current_image", "現在画像を表示済み")
+        self._hmv_init_progress.begin("prefetch", 1, "次画像の先読み")
+        self._hmv_init_progress.begin("playback", 1, "再生開始")
+        if not self._hmv_filter_active():
+            self._hmv_complete_init_stage("metadata", "メタデータフィルタなし")
+        self._prefetch_neighbors()
+
+    def _mark_hmv_playback_started(self):
+        bgm_enabled = bool(self._audio_cfg("ss_bgm_enabled", False)) and bool(self._bgm_queue)
+        player = getattr(self, "_bgm_player", None)
+        bgm_playing = (player is not None
+                       and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+        if not bgm_enabled or bgm_playing:
+            self._hmv_complete_init_stage("audio", "音声再生を開始" if bgm_playing else "BGMなし")
+        if not bgm_enabled and self._hmv_init_progress.state("analysis").status != "completed":
+            if self._hmv_init_progress.state("analysis").status == "failed":
+                self._hmv_init_progress.begin("analysis", 1, "BGMなし。タイマー同期")
+            self._hmv_complete_init_stage("analysis", "BGMなし。タイマー同期")
+        self._hmv_complete_init_stage("playback", "スライドショーを開始")
+
+    def _hmv_effect_config(self) -> dict:
+        mw = self.parent()
+        raw = getattr(mw, "_cfg", {}) if mw is not None else {}
+        source = dict(raw) if isinstance(raw, dict) else {}
+        if "ss_reactive_color_rotation" not in source and "ss_reactive_edm" in source:
+            source["ss_reactive_color_rotation"] = source["ss_reactive_edm"]
+        merged = dict(HMV_PRESET_DEFAULTS)
+        merged.update(source)
+        return normalize_effect_config(merged)
+
+    def _on_effect_control_changed(self, key: str, state: dict):
+        config = self._hmv_effect_config()
+        setting = set_effect_setting(config, key, bool(state["enabled"]), int(state["strength"]))
+        mw = self.parent()
+        if mw is not None and hasattr(mw, "_cfg"):
+            spec = next(spec for spec in EFFECT_SPECS if spec.key == key)
+            mw._cfg[spec.config_key] = setting.enabled
+            mw._cfg[f"{spec.config_key}_strength"] = setting.strength
+            try:
+                save_cfg(mw._cfg)
+            except Exception:
+                pass
+        if HAS_HMV_ANALYSIS and self._anim_state is None:
+            self._hmv_render_snapshot(self._hmv_audio_snapshot(), dt_ms=0.0)
+
+    def _set_reactive_master(self, value: int):
+        value = max(0, min(200, int(value)))
+        self._save_hmv_option("ss_reactive_intensity", value)
+        label = getattr(self, "_pop_master_value", None)
+        if label is not None:
+            label.setText(f"{value}%")
+        if HAS_HMV_ANALYSIS and self._anim_state is None:
+            self._hmv_render_snapshot(self._hmv_audio_snapshot(), dt_ms=0.0)
+
+    def _sync_hmv_effect_controls(self):
+        config = self._hmv_effect_config()
+        for key, control in self._hmv_effect_controls.items():
+            setting = get_effect_setting(config, key)
+            control.toggle.blockSignals(True)
+            control.strength_slider.blockSignals(True)
+            control.toggle.setChecked(setting.enabled)
+            control.strength_slider.setValue(setting.strength)
+            control.toggle.blockSignals(False)
+            control.strength_slider.blockSignals(False)
+        master = getattr(self, "_pop_master_strength", None)
+        if master is not None:
+            master.blockSignals(True)
+            master.setValue(int(config.get("ss_reactive_intensity", 100)))
+            master.blockSignals(False)
+            label = getattr(self, "_pop_master_value", None)
+            if label is not None:
+                label.setText(f"{master.value()}%")
+
+    def _sync_hmv_source_visibility(self):
+        if not hasattr(self, "_hmv_effects"):
+            return
+        if (not self._hmv_visuals_active()
+                and getattr(self, "_gpu_adapter", None) is not None):
+            self._gpu_set_active(False)
+        transitioning = self._anim_state is not None
+        active = self._hmv_visuals_active()
+        use_effect_source = (HAS_HMV_ANALYSIS and self._reactive_enabled()
+                             and active and not transitioning
+                             and not self._pix_item.pixmap().isNull())
+        self._hmv_effects.set_visuals_suspended(transitioning or not active)
+        self._hmv_effects.set_source_visible(use_effect_source)
+        self._hmv_p2.set_visuals_suspended(transitioning or not active)
+        self._pix_item.setVisible(not use_effect_source)
+        if not active or not self._reactive_enabled():
+            self._hmv_effects.reset()
+            self._hmv_p2.reset()
+            self._hide_reactive_outline()
+            self._recycle_reactive_transients()
+
+    def _hmv_prepare_image(self, path: str | None, px: QPixmap):
+        config = self._hmv_effect_config()
+        self._hmv_effects.set_neon_enabled(
+            bool(config.get("ss_reactive_outline", True)),
+            bool(config.get("ss_reactive_glow", True)))
+        if not self._hmv_visuals_active() or not self._reactive_enabled():
+            self._hmv_effects.set_source_pixmap(None)
+            self._hmv_p2.set_source_pixmap(QPixmap(), QRectF())
+            self._sync_hmv_source_visibility()
+            return
+        if px is None or px.isNull():
+            self._hmv_effects.set_source_pixmap(None)
+            self._hmv_p2.set_source_pixmap(QPixmap(), QRectF())
+            return
+        rect = QRectF(0, 0, px.width(), px.height())
+        if self._reactive_enabled():
+            identity = self._hmv_asset_identity(path) if path else f"pixmap:{px.cacheKey()}"
+            self._hmv_effects.set_source_pixmap(px, rect, identity)
+            self._hmv_p2.set_source_pixmap(px, rect)
+            if self._gpu_view is not None:
+                self._gpu_view.set_image(px.toImage())
+        else:
+            self._hmv_effects.set_source_pixmap(None)
+            self._hmv_p2.set_source_pixmap(QPixmap(), QRectF())
+        self._sync_hmv_source_visibility()
+        if self._hmv_init_started and (
+                path == self._paths[self._idx] if self._paths else False):
+            self._hmv_complete_init_stage("current_image")
+
     def _reactive_prepare_image(self, path: str | None, px: QPixmap):
+        if HAS_HMV_ANALYSIS:
+            self._hmv_prepare_image(path, px)
         self._reactive_kick = 0.0
         self._recycle_reactive_transients()
+        if HAS_HMV_ANALYSIS and self._reactive_enabled():
+            self._hide_reactive_outline()
+            if self._reactive_flash_item is not None:
+                self._reactive_flash_item.hide()
+            if self._reactive_warp_item is not None:
+                self._reactive_warp_item.hide()
+            return
+        if not self._reactive_enabled():
+            self._reactive_outline_key = None
+            self._reactive_outline_base_px = None
+            self._reactive_outline_cache.clear()
+            self._hide_reactive_outline()
+            if self._reactive_warp_item is not None:
+                self._reactive_warp_item.hide()
+                self._reactive_warp_item.warp_ripples = []
+            return
         flash = getattr(self, "_reactive_flash_item", None)
         if flash is not None and px is not None and not px.isNull():
             flash.setRect(QRectF(0, 0, px.width(), px.height()))
             flash.hide()
             flash.setOpacity(0.0)
+        self._prepare_reactive_warp(px)
         if px is None or px.isNull():
             self._hide_reactive_outline()
             return
@@ -6945,6 +8289,8 @@ class FullViewer(QDialog):
         want_glow = self._reactive_option("ss_reactive_glow", True)
         if not self._reactive_enabled() or not (want_outline or want_glow):
             self._reactive_outline_key = None
+            self._reactive_outline_base_px = None
+            self._reactive_outline_cache.clear()
             self._hide_reactive_outline()
             return
         key = (path, self._rot, want_outline, want_glow, self._reactive_edm(),
@@ -6956,15 +8302,18 @@ class FullViewer(QDialog):
             sy = px.height() / max(1, outline.height())
             self._reactive_outline_base = (sx, sy)
             self._set_reactive_outline_scale(sx, sy)
+            self._apply_reactive_outline_color()
             return
         try:
             outline = self._build_reactive_outline(px, want_outline, want_glow)
             if self._reactive_outline_item is None:
                 self._reactive_outline_item = QGraphicsPixmapItem()
-                self._reactive_outline_item.setZValue(7)
+                self._reactive_outline_item.setZValue(23)
                 self._reactive_outline_item.setTransformationMode(
                     Qt.TransformationMode.SmoothTransformation)
                 self._scene.addItem(self._reactive_outline_item)
+            self._reactive_outline_base_px = outline
+            self._reactive_outline_cache.clear()
             self._reactive_outline_item.setPixmap(outline)
             self._reactive_outline_item.setPos(0, 0)
             sx = px.width() / max(1, outline.width())
@@ -6972,10 +8321,35 @@ class FullViewer(QDialog):
             self._reactive_outline_base = (sx, sy)
             self._set_reactive_outline_scale(sx, sy)
             self._reactive_outline_key = key
+            if self._reactive_edm():
+                self._reactive_color_index = random.randrange(len(self._REACTIVE_PALETTE))
+            else:
+                self._reactive_color_index = 0
+            self._apply_reactive_outline_color()
             self._reactive_outline_item.hide()
         except Exception:
             self._reactive_outline_key = None
             self._hide_reactive_outline()
+
+    def _apply_reactive_outline_color(self):
+        item = self._reactive_outline_item
+        base = self._reactive_outline_base_px
+        if item is None or base is None or base.isNull():
+            return
+        index = self._reactive_color_index if self._reactive_edm() else 0
+        key = (self._reactive_outline_key, index)
+        tinted = self._reactive_outline_cache.get(key)
+        if tinted is None:
+            tinted = QPixmap(base.size())
+            tinted.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(tinted)
+            painter.drawPixmap(0, 0, base)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            painter.fillRect(tinted.rect(), QColor(*self._REACTIVE_PALETTE[index]))
+            painter.end()
+            self._reactive_outline_cache[key] = tinted
+        if item.pixmap().cacheKey() != tinted.cacheKey():
+            item.setPixmap(tinted)
 
     def _set_reactive_outline_scale(self, sx: float, sy: float):
         """非等比縮小とパルスを輪郭中央基準で適用する。"""
@@ -7005,7 +8379,8 @@ class FullViewer(QDialog):
         view = self._scene_widget
         center = None if recenter else view.mapToScene(view.viewport().rect().center())
         scale = max(0.0001, float(getattr(self, "_reactive_base_view_scale", 1.0)))
-        scale *= max(0.5, min(1.5, float(getattr(self, "_reactive_view_scale", 1.0))))
+        if not HAS_HMV_ANALYSIS:
+            scale *= max(0.5, min(1.5, float(getattr(self, "_reactive_view_scale", 1.0))))
         applied = getattr(self, "_reactive_applied_scale", None)
         if not recenter and applied is not None and abs(scale - applied) < 0.0002:
             return
@@ -7034,9 +8409,9 @@ class FullViewer(QDialog):
     def _ensure_reactive_flash(self, w: int, h: int):
         if self._reactive_flash_item is None:
             self._reactive_flash_item = QGraphicsRectItem()
-            self._reactive_flash_item.setZValue(4)
+            self._reactive_flash_item.setZValue(20)
             self._reactive_flash_item.setPen(Qt.PenStyle.NoPen)
-            self._reactive_flash_item.setBrush(QColor(215, 240, 255))
+            self._reactive_flash_item.setBrush(QColor(245, 248, 255))
             self._scene.addItem(self._reactive_flash_item)
         self._reactive_flash_item.setRect(QRectF(0, 0, w, h))
         self._reactive_flash_item.hide()
@@ -7052,16 +8427,71 @@ class FullViewer(QDialog):
             item = self._reactive_ripple_pool.pop()
         else:
             item = QGraphicsEllipseItem()
-            item.setZValue(6)
+            item.setZValue(21)
             item.setBrush(Qt.BrushStyle.NoBrush)
             self._scene.addItem(item)
         edm = self._reactive_edm()
-        color = QColor(255, 105, 220) if edm and random.random() < 0.35 else QColor(105, 215, 255)
+        color = (QColor(*random.choice(self._REACTIVE_PALETTE)) if edm
+                 else QColor(105, 215, 255))
         item.setPen(QPen(color, max(1.0, min(w, h) * (0.006 if edm else 0.003))))
         item.setPos(w / 2.0, h / 2.0)
         item.setOpacity(0.0)
         item.show()
         self._reactive_ripples.append({"item": item, "age": 0.0, "strength": strength})
+
+    def _prepare_reactive_warp(self, px: QPixmap):
+        if (px is None or px.isNull() or not self._reactive_edm()
+                or not self._reactive_option("ss_reactive_ripple", True)):
+            if self._reactive_warp_item is not None:
+                self._reactive_warp_item.hide()
+                self._reactive_warp_item.warp_ripples = []
+            return
+        key = (px.cacheKey(), px.width(), px.height())
+        if self._reactive_warp_item is None:
+            self._reactive_warp_item = _ReactiveRippleWarpItem()
+            self._reactive_warp_item.setZValue(19)
+            self._reactive_warp_item.setTransformationMode(
+                Qt.TransformationMode.SmoothTransformation)
+            self._scene.addItem(self._reactive_warp_item)
+        if key != self._reactive_warp_key:
+            scale = min(1.0, 1280.0 / max(px.width(), px.height(), 1))
+            small = px.scaled(max(1, round(px.width() * scale)),
+                              max(1, round(px.height() * scale)),
+                              Qt.AspectRatioMode.IgnoreAspectRatio,
+                              Qt.TransformationMode.SmoothTransformation)
+            self._reactive_warp_item.setPixmap(small)
+            self._reactive_warp_item.setTransform(QTransform().scale(
+                px.width() / small.width(), px.height() / small.height()))
+            self._reactive_warp_item.setPos(0, 0)
+            self._reactive_warp_key = key
+        self._reactive_warp_item.hide()
+        self._reactive_warp_item.warp_ripples = []
+
+    def _update_reactive_warp(self, intensity: float, boost: float):
+        item = self._reactive_warp_item
+        if (item is None or not self._reactive_edm()
+                or not self._reactive_option("ss_reactive_ripple", True)
+                or not self._reactive_ripples):
+            if item is not None:
+                item.hide()
+                item.warp_ripples = []
+            return
+        w, h = self._pix_item.pixmap().width(), self._pix_item.pixmap().height()
+        if w <= 0 or h <= 0:
+            item.hide()
+            return
+        life = 1.1 if boost > 1.0 else 0.85
+        warps = []
+        for st in self._reactive_ripples[-3:]:
+            progress = st["age"] / life
+            radius = min(w, h) * ((0.12 if boost > 1.0 else 0.18)
+                                  + (0.75 if boost > 1.0 else 0.58) * progress)
+            strength = ((1.0 - progress) ** 1.4 * st["strength"]
+                        * intensity * min(1.5, boost))
+            warps.append((radius / max(1.0, min(w, h)), strength, st["age"] * 9.0))
+        item.warp_ripples = warps
+        item.setOpacity(0.9)
+        item.show()
 
     def _trigger_reactive_particles(self, strength: float):
         edm = self._reactive_edm()
@@ -7080,7 +8510,7 @@ class FullViewer(QDialog):
                 item = self._reactive_particle_pool.pop()
             else:
                 item = QGraphicsEllipseItem()
-                item.setZValue(8)
+                item.setZValue(22)
                 item.setPen(Qt.PenStyle.NoPen)
                 self._scene.addItem(item)
             item.setBrush(random.choice(palette) if edm else QColor(130, 225, 255))
@@ -7130,6 +8560,9 @@ class FullViewer(QDialog):
             item.hide()
         for item in self._reactive_particle_pool:
             item.hide()
+        if self._reactive_warp_item is not None:
+            self._reactive_warp_item.hide()
+            self._reactive_warp_item.warp_ripples = []
 
     def _reset_reactive_frame(self):
         self._reactive_timer.stop()
@@ -7148,6 +8581,10 @@ class FullViewer(QDialog):
             self._reactive_flash_item.hide()
             self._reactive_flash_item.setOpacity(0.0)
         self._recycle_reactive_transients()
+        if getattr(self, "_hmv_effects", None) is not None:
+            self._hmv_effects.reset()
+            self._hmv_p2.reset()
+            self._sync_hmv_source_visibility()
         if getattr(self, "_scene_widget", None) is not None:
             self._apply_reactive_view()
 
@@ -7158,6 +8595,11 @@ class FullViewer(QDialog):
         self._stop_reactive()
         self._reactive_features = None
         self._reactive_media_position = None
+        self._hmv_analysis_result = None
+        self._hmv_analysis_path = ""
+        self._hmv_event_cursor_ms = 0
+        self._hmv_last_snapshot_position = 0
+        self._hmv_last_tick_ms = None
 
     def _set_reactive_features(self, features):
         self._reactive_features = features
@@ -7165,26 +8607,281 @@ class FullViewer(QDialog):
         self._reset_reactive_frame()
         self._sync_reactive_timer()
 
-    def _sync_reactive_timer(self):
+    def _sync_reactive_timer(self, prepare_path=None):
         player = getattr(self, "_bgm_player", None)
-        active = (self._reactive_enabled() and self._music_on and not self._hmv_paused
-                  and player is not None and self._reactive_features is not None
-                  and getattr(self, "_anim_state", None) is None
-                  and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+        playing = (self._music_on and not self._hmv_paused and player is not None
+                   and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+        active = self._reactive_enabled() and playing and self._hmv_visuals_active()
         if active:
             if not self._reactive_timer.isActive():
                 self._reactive_timer.start()
+            prepare = getattr(self, "_hmv_prepare_image", None)
+            if (prepare is not None and self._anim_state is None
+                    and not self._pix_item.pixmap().isNull()):
+                prepare(prepare_path if prepare_path is not None
+                        else getattr(self, "_cur_path", None), self._pix_item.pixmap())
         else:
             self._reset_reactive_frame()
+        pulse_active = (playing and (self._ss_running() or self._fx_view_mode)
+                        and bool(self._audio_cfg("ss_anim_every_beat", True)))
+        if pulse_active:
+            if not self._beat_pulse_timer.isActive():
+                self._beat_pulse_last_index = -1
+                self._beat_pulse_timer.start()
+        else:
+            self._beat_pulse_timer.stop()
+            self._beat_pulse_started_at = None
+            self._beat_pulse_last_index = -1
+            self._hmv_effects.set_beat_pulse_scale(1.0)
+            if self._anim_state is None:
+                self._pix_item.setScale(1.0)
+
+    def _beat_pulse_step(self):
+        player = getattr(self, "_bgm_player", None)
+        if (player is None or not self._music_on or self._hmv_paused
+                or not (self._ss_running() or self._fx_view_mode)
+                or player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
+            self._beat_pulse_timer.stop()
+            return
+        snapshot = self._hmv_audio_snapshot()
+        if (getattr(self, "_hmv_analysis_result", None) is not None
+                and snapshot.energy < self._SILENT_ENERGY_THRESHOLD):
+            self._beat_pulse_started_at = None
+            self._pix_item.setScale(1.0)
+            self._hmv_effects.set_beat_pulse_scale(1.0)
+            return
+        if snapshot.beat_index >= 0 and snapshot.beat_index != self._beat_pulse_last_index:
+            self._beat_pulse_last_index = snapshot.beat_index
+            during_transition = self._anim_state is not None
+            self._beat_pulse_log.append({
+                "beat_index": snapshot.beat_index,
+                "media_seconds": snapshot.position_ms / 1000.0,
+                "perf": time.perf_counter(),
+                "during_transition": during_transition,
+            })
+            del self._beat_pulse_log[:-256]
+            if not during_transition:
+                self._beat_pulse_started_at = time.perf_counter()
+        started = self._beat_pulse_started_at
+        if started is None or self._anim_state is not None:
+            return
+        duration_ms = max(1, int(self._audio_cfg("ss_anim_ms", 350)))
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        scale = _transition_pulse_scale(elapsed_ms, duration_ms)
+        self._pix_item.setScale(scale)
+        self._hmv_effects.set_beat_pulse_scale(scale)
+        if elapsed_ms >= duration_ms:
+            self._beat_pulse_started_at = None
+            self._pix_item.setScale(1.0)
+            self._hmv_effects.set_beat_pulse_scale(1.0)
+
+    def _hmv_audio_snapshot(self) -> AudioSnapshot:
+        player = getattr(self, "_bgm_player", None)
+        if player is None:
+            return AudioSnapshot()
+        position = self._bgm_position_ms()
+        offset = self._reactive_offset_ms()
+        position = max(0, position + offset)
+        playing = (self._music_on and not self._hmv_paused
+                   and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+        speed = float(self._audio_cfg("ss_bgm_speed", 1.0))
+        if self._hmv_analysis_result is not None:
+            snapshot = self._hmv_analysis_result.snapshot(
+                position, playing=playing, speed=speed,
+                timestamp_monotonic=time.monotonic())
+        else:
+            try:
+                bpm = float(self._audio_cfg("ss_bgm_bpm", 0) or 120)
+            except (TypeError, ValueError):
+                bpm = 120.0
+            bpm = max(30.0, min(300.0, bpm))
+            period_ms = 60000.0 / bpm
+            beat_coordinate = position / period_ms
+            beat_index = int(math.floor(beat_coordinate))
+            beat_phase = beat_coordinate - beat_index
+            bar_index = beat_index // 4
+            bar_phase = ((beat_index % 4) + beat_phase) / 4.0
+            snapshot = AudioSnapshot(
+                position_ms=position, duration_ms=max(0, int(player.duration())),
+                playing=playing, speed=speed, bpm=bpm,
+                beat_index=beat_index, bar_index=bar_index,
+                beat_phase=beat_phase, bar_phase=bar_phase,
+                beat=math.exp(-beat_phase * 6.0),
+                timestamp_monotonic=time.monotonic())
+        return snapshot
+
+    def _gpu_path_decision(self, context):
+        """(use_gpu, fallback_reason) を返す。GPU を使わない理由は '' か短文。"""
+        if self._gpu_view is None or self._gpu_adapter is None:
+            return False, "GPU 初期化不可"
+        setting = str(self._audio_cfg("fx_renderer", "auto") or "auto").lower()
+        if setting not in ("auto", "gpu", "cpu"):
+            setting = "auto"
+        if setting == "cpu":
+            return False, ""
+        if self._gpu_view.gl_error:
+            return False, "OpenGL 初期化失敗"
+        if not self._gpu_view.gl_ready:
+            if self._gpu_pending_ticks > 90:
+                return False, "OpenGL 初期化タイムアウト"
+            return True, ""
+        renderer = self._gpu_view.renderer_info.lower()
+        if setting == "auto" and ("llvmpipe" in renderer
+                                  or "gdi generic" in renderer
+                                  or "software" in renderer):
+            return False, "ソフトウェア描画のため CPU を使用"
+        unsupported = [
+            spec.label for spec in EFFECT_SPECS
+            if (spec.key not in GPU_EFFECT_KEYS
+                    and context.effect_enabled(spec.key))]
+        if unsupported:
+            return False, "未対応エフェクト: " + "、".join(unsupported)
+        return True, ""
+
+    def _gpu_set_active(self, active: bool, reason: str = ""):
+        if active == self._gpu_active and (
+                active or reason == self._gpu_fallback_reason):
+            return
+        self._gpu_active = active
+        self._gpu_last_q_level = 0
+        self._gpu_fallback_reason = "" if active else reason
+        stack = getattr(self, "_view_stack", None)
+        if stack is not None and self._gpu_view is not None:
+            stack.setCurrentWidget(
+                self._gpu_view if active else self._scene_widget)
+        if not active and self._gpu_adapter is not None:
+            self._gpu_adapter.reset()
+        label = getattr(self, "_gpu_status_lbl", None)
+        if label is not None:
+            if active:
+                label.setText("描画: GPU")
+            elif reason:
+                label.setText(f"描画: CPU（{reason}）")
+            else:
+                label.setText("描画: CPU")
+
+    def _hmv_render_snapshot(self, snapshot: AudioSnapshot,
+                             events: tuple = (), dt_ms: float = 16.0):
+        if (self._anim_state is not None or not self._reactive_enabled()
+                or not self._hmv_visuals_active()):
+            self._hmv_effects.reset()
+            self._hmv_p2.reset()
+            if getattr(self, "_gpu_adapter", None) is not None:
+                self._gpu_set_active(False)
+            self._sync_hmv_source_visibility()
+            return
+        silent = (getattr(self, "_hmv_analysis_result", None) is not None
+                  and snapshot.energy < self._SILENT_ENERGY_THRESHOLD)
+        if silent:
+            events = tuple(event for event in events
+                           if event.kind not in (MusicEventKind.BEAT,
+                                                 MusicEventKind.DOWNBEAT))
+        directive = self._hmv_director.update(snapshot, events)
+        config = self._hmv_effect_config()
+        self._hmv_effects.set_neon_enabled(
+            bool(config.get("ss_reactive_outline", True)),
+            bool(config.get("ss_reactive_glow", True)))
+        enabled, strengths = effect_context_values(config)
+        # ── DEBUG: エフェクト鑑賞モード（削除予定）──
+        fx_key = (self._fx_view_effect_key()
+                  if getattr(self, "_fx_view_mode", False) else None)
+        if fx_key is not None:
+            enabled = {key: key == fx_key for key in enabled}
+        # ── DEBUG ここまで ──
+        strengths = {
+            key: max(0.0, min(200.0, value * directive.effect_multipliers.get(key, 1.0)))
+            for key, value in strengths.items()
+        }
+        intensity = min(2.0, self._reactive_intensity() * directive.master_intensity)
+        context = EffectContext(
+            snapshot=snapshot,
+            elapsed_ms=snapshot.position_ms,
+            intensity=intensity,
+            viewport_width=self._scene_widget.viewport().width(),
+            viewport_height=self._scene_widget.viewport().height(),
+            device_pixel_ratio=self._scene_widget.devicePixelRatioF(),
+            enabled=enabled,
+            strengths=strengths,
+            sequence_mode=(fx_key is None
+                           and str(config.get("ss_effect_order_mode", "all")) == "sequence"),
+            sequence_index=self._effect_sequence_index,
+            pulse_origin=self._pulse_origin(),
+            suppress_beat_events=silent,
+        )
+        view_scale = max(0.0001, float(getattr(self, "_reactive_base_view_scale", 1.0)))
+        if getattr(self, "_gpu_adapter", None) is not None:
+            use_gpu, gpu_reason = self._gpu_path_decision(context)
+            if use_gpu:
+                self._gpu_set_active(True)
+                if self._gpu_view.gl_ready:
+                    self._gpu_pending_ticks = 0
+                else:
+                    self._gpu_pending_ticks += 1
+                self._gpu_adapter.set_beat_pulse_scale(
+                    self._hmv_effects.beat_pulse_scale())
+                self._gpu_view.set_quality_mode(
+                    str(self._audio_cfg("fx_quality", "auto") or "auto"))
+                self._gpu_view.set_frame_params(
+                    self._gpu_adapter.update(context, events, dt_ms))
+                _q_level = self._gpu_view.quality_level
+                if _q_level != getattr(self, "_gpu_last_q_level", 0):
+                    self._gpu_last_q_level = _q_level
+                    _q_label = getattr(self, "_gpu_status_lbl", None)
+                    if _q_label is not None:
+                        _q_label.setText(
+                            "描画: GPU" if _q_level == 0
+                            else f"描画: GPU（軽量化 Lv{_q_level}）")
+                return
+            self._gpu_pending_ticks = 0
+            self._gpu_set_active(False, gpu_reason)
+        self._hmv_effects.view_scale(view_scale)
+        self._hmv_effects.update(context, events, dt_ms)
+        self._hmv_p2.update(context, events, dt_ms)
 
     def _reactive_step(self):
+        if not HAS_HMV_ANALYSIS:
+            self._legacy_reactive_step()
+            return
         player = getattr(self, "_bgm_player", None)
         if (player is None or not self._reactive_enabled() or not self._music_on
-                or self._hmv_paused or self._reactive_features is None
-                or getattr(self, "_anim_state", None) is not None
+                or not self._hmv_visuals_active()
                 or player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
             self._reactive_timer.stop()
             self._reset_reactive_frame()
+            return
+        now_ms = time.monotonic() * 1000.0
+        elapsed_ms = (0.0 if self._hmv_last_tick_ms is None
+                      else max(0.0, now_ms - self._hmv_last_tick_ms))
+        dt_ms = 16.0 if self._hmv_last_tick_ms is None else max(
+            0.0, min(100.0, elapsed_ms))
+        self._hmv_last_tick_ms = now_ms
+        snapshot = self._hmv_audio_snapshot()
+        position = snapshot.position_ms
+        expected_advance = elapsed_ms * max(0.25, min(4.0, snapshot.speed))
+        advance_deviation = position - self._hmv_last_snapshot_position
+        seek_tolerance = max(50.0, expected_advance * 1.5 + 50.0)
+        if (position < self._hmv_last_snapshot_position - 250.0
+                or advance_deviation > seek_tolerance):
+            self._hmv_event_cursor_ms = position
+            self._hmv_director.reset()
+        start = self._hmv_event_cursor_ms
+        end = position + 1
+        events = ()
+        if self._hmv_analysis_result is not None and end > start:
+            events = self._hmv_analysis_result.events_between(start, end)
+        self._hmv_event_cursor_ms = max(start, end)
+        self._hmv_last_snapshot_position = position
+        self._hmv_render_snapshot(snapshot, events, dt_ms)
+
+    def _legacy_reactive_step(self):
+        player = getattr(self, "_bgm_player", None)
+        if (player is None or not self._reactive_enabled() or not self._music_on
+                or not self._hmv_visuals_active() or self._reactive_features is None
+                or player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
+            self._reactive_timer.stop()
+            self._reset_reactive_frame()
+            return
+        if self._anim_state is not None:
             return
         pos_ms = int(player.position())
         if pos_ms < 0:
@@ -7224,15 +8921,21 @@ class FullViewer(QDialog):
         kick = self._reactive_kick
         trigger = beat_trigger or onset_trigger
         if trigger:
+            if self._reactive_edm() and (self._reactive_option("ss_reactive_outline", True)
+                                         or self._reactive_option("ss_reactive_glow", True)):
+                self._reactive_color_index = random.randrange(len(self._REACTIVE_PALETTE))
+                self._apply_reactive_outline_color()
             if self._reactive_option("ss_reactive_ripple", True):
                 self._trigger_reactive_ripple(max(0.3, kick))
             if self._reactive_option("ss_reactive_particles", True):
                 self._trigger_reactive_particles(max(0.25, kick))
 
+        target_scale = 1.0
         if self._reactive_option("ss_reactive_zoom", True):
-            self._reactive_view_scale = 1.0 + 0.11 * intensity * boost * kick
-        else:
-            self._reactive_view_scale = 1.0
+            target_scale += 0.010 * intensity * boost * kick
+        if self._reactive_option("ss_reactive_pulse", True):
+            target_scale += 0.006 * intensity * boost * kick
+        self._reactive_view_scale += (target_scale - self._reactive_view_scale) * 0.32
         self._apply_reactive_view()
 
         outline = self._reactive_outline_item
@@ -7243,8 +8946,8 @@ class FullViewer(QDialog):
                 opacity = intensity * boost * (0.2 + 0.78 * kick)
                 outline.show()
             elif self._reactive_option("ss_reactive_glow", True):
-                bounce = 1.0 + 0.005 * intensity * low
-                opacity = intensity * boost * (0.08 + 0.18 * low)
+                bounce = 1.0 + 0.008 * intensity * low
+                opacity = intensity * boost * (0.18 + 0.42 * low)
                 outline.show()
             else:
                 bounce = 1.0
@@ -7262,10 +8965,10 @@ class FullViewer(QDialog):
                                             self._pix_item.pixmap().height())
                 flash = self._reactive_flash_item
             safe = self._reactive_option("ss_reactive_flash_safe", True)
-            cap = 0.035 if safe else 0.08
-            opacity = cap * intensity * kick * (0.4 + 0.6 * rms)
+            cap = 0.16 if safe else 0.28
+            opacity = cap * intensity * boost * kick * (0.55 + 0.45 * rms)
             if safe:
-                opacity *= min(1.0, max(0.0, (kick - 0.35) / 0.45))
+                opacity *= min(1.0, max(0.0, (kick - 0.25) / 0.55))
             flash.setOpacity(max(0.0, min(cap, opacity)))
             if opacity > 0.001:
                 flash.show()
@@ -7290,14 +8993,31 @@ class FullViewer(QDialog):
             st["item"].setRect(QRectF(-radius, -radius, radius * 2, radius * 2))
             st["item"].setOpacity(
                 min(0.95, max(0.0, (1.0 - st["age"] / life) * 0.72 * intensity * boost * st["strength"])))
+        self._update_reactive_warp(intensity, boost)
         self._update_reactive_particles(dt, intensity)
+
+    def _bgm_position_ms(self) -> int:
+        player = self._bgm_player
+        if player is None:
+            return 0
+        position = max(0, int(player.position()))
+        if (self._bgm_clock_playing and self._bgm_clock_monotonic > 0.0
+                and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState):
+            elapsed = max(0.0, time.perf_counter() - self._bgm_clock_monotonic)
+            position = self._bgm_clock_position_ms + elapsed * self._bgm_clock_rate * 1000.0
+        return max(0, int(position))
 
     def _on_bgm_position_changed(self, position: int):
         last = self._reactive_media_position
         self._reactive_media_position = int(position)
+        self._bgm_clock_position_ms = max(0, int(position))
+        self._bgm_clock_monotonic = time.perf_counter()
+        if self._bgm_player is not None:
+            self._bgm_clock_rate = max(0.25, float(self._bgm_player.playbackRate()))
         if last is not None and abs(int(position) - last) > 1500:
             self._reset_reactive_frame()
             self._sync_reactive_timer()
+        self._request_hmv_analysis_priority(int(position))
 
     def _set_image_info(self, path: str, px: QPixmap | None = None, error: str = ""):
         if not self._paths or path != self._paths[self._idx]:
@@ -7319,63 +9039,101 @@ class FullViewer(QDialog):
                       Te("  ←→ナビ  Space=全画面")))
         self._info_lbl.setText("  ".join(parts))
 
-    def _show_hmv_waiting(self):
-        self._cancel_image_requests()
-        try:
-            self._finish_transition()
-        except Exception:
-            pass
-        self._reset_reactive_frame()
-        self._pix_item.setPixmap(QPixmap())
-        self._overlay_item.setPlainText(T("メタデータ読込中..."))
-        br = self._overlay_item.boundingRect()
-        sr = self._scene.sceneRect()
-        self._overlay_item.setPos(
-            sr.center().x() - br.width() / 2 if sr.width() > 0 else 100,
-            sr.center().y() - br.height() / 2 if sr.height() > 0 else 100)
-        self._overlay_item.show()
-        self._info_lbl.setText(T("メタデータ読込中..."))
+    def _show_hmv_waiting(self, message: str = "", pause: bool = True):
+        waiting_text = message or T("メタデータ読込中...")
+        if not message and self._hmv_waiting_total:
+            waiting_text += f"  {self._hmv_waiting_completed}/{self._hmv_waiting_total}"
+        self._info_lbl.setText(waiting_text)
         self._seekbar.setEnabled(False)
-        self._ss_btn.setEnabled(False)
-        if self._ss_running():
+        self._ss_btn.setEnabled(bool(self._paths))
+        if self._paths and self._pix_item.pixmap().isNull():
+            path = self._paths[self._idx]
+            key = (path, self._rot)
+            if not (key == self._load_pending_key
+                    and self._load_pending_seq == self._image_load_seq):
+                self._load_pixmap_async(path)
+                self._load_pending_key = key
+                self._load_pending_seq = self._image_load_seq
+        if pause and self._ss_running():
             self._pause_ss()
 
-    def _show_image(self):
-        if not self._paths: return
+    def _hmv_waiting_progress(self, completed: int, total: int):
+        self._hmv_waiting_completed = max(0, int(completed))
+        self._hmv_waiting_total = max(0, int(total))
         if self._hmv_filter_pending():
+            self._info_lbl.setText(
+                f"{T('メタデータ読込中...')}  {self._hmv_waiting_completed}/{self._hmv_waiting_total}")
+
+    def _show_image(self, suppress_transition: bool = False):
+        if not self._paths: return
+        manual_view = (self._manual_view_override and not self._ss_running()
+                       and self._manual_view_available())
+        if not manual_view and self._hmv_startup_filter:
+            self._show_hmv_waiting(T("HMV条件を適用中..."), pause=False)
+            return
+        if not manual_view and self._hmv_playlist_worker is not None:
+            self._show_hmv_waiting(T("HMV条件を適用中..."), pause=False)
+            return
+        if not manual_view and self._hmv_playlist_applied and self._hmv_filter_pending():
             self._show_hmv_waiting()
             return
         self._seekbar.setEnabled(True)
         self._ss_btn.setEnabled(True)
-        self._overlay_item.hide()
         path = self._paths[self._idx]
+        if self._effect_sequence_path is not None and path != self._effect_sequence_path:
+            self._effect_sequence_index += 1
+        self._effect_sequence_path = path
         self._seekbar.setValue(self._idx)
         self._seek_lbl.setText(f"{self._idx+1}/{len(self._paths)}")
         self._set_image_info(path)
+        # 同一 (path, rot) のデコードが進行中は再依頼しない（実ウィンドウの
+        # show 直後の連続 resizeEvent によるデコードの打ち消し合いを防止。
+        # 完了・失敗・取り消し済みなら再依頼を通す）
+        key = (path, self._rot)
+        if (self._pix_item.pixmap().isNull() and key == self._load_pending_key
+                and self._load_pending_seq == self._image_load_seq):
+            return
         # 非同期デコード開始（キャッシュヒット時は即時描画、ミス時はローダー起動）
-        self._load_pixmap_async(path)
+        if suppress_transition:
+            self._load_pixmap_async(path, suppress_transition=True)
+        else:
+            self._load_pixmap_async(path)
+        self._load_pending_key = key
+        self._load_pending_seq = self._image_load_seq
 
-    def _show_end_overlay(self, msg: str):
-        """画像上にオーバーレイテキスト表示"""
-        self._overlay_item.setPlainText(msg + T("\n← 前の画像  |  Esc/Enter で閉じる"))
-        br = self._overlay_item.boundingRect()
-        sr = self._scene.sceneRect()
-        self._overlay_item.setPos(
-            sr.center().x() - br.width() / 2,
-            sr.center().y() - br.height() / 2)
-        self._overlay_item.show()
+    def _show_end_status(self, msg: str):
+        """終端メッセージを画像領域外の情報欄へ表示する。"""
+        self._info_lbl.setText(msg + T("  ← 前の画像  |  Esc/Enter で閉じる"))
 
     def closeEvent(self, e):
         """ウィンドウを閉じる際にローダーをキャンセルしてリソースを解放する。
         [v2.05 FIX] T2: cancel() 後に wait() で確実にスレッド終了。"""
+        self._cancel_hmv_playlist()
+        for worker in list(self._retired_hmv_workers):
+            worker.cancel()
+            if worker.isRunning() and not worker.wait(2000):
+                _retain_detached_worker(worker)
+            else:
+                worker.deleteLater()
+        self._retired_hmv_workers.clear()
         # [v2.38.1] 閉じる前に送り/アニメ/ビートのタイマーと音声を止める。
         # 後続コールバックが消えた scene へ触れるのと、音声だけ残り続けるのを防ぐ。
+        self._voice_volume_timer.stop()
+        self._retire_voice_boost_worker()
+        self._prefetch_timer.stop()
+        self._anim_timer.stop()
+        self._reactive_timer.stop()
+        self._beat_pulse_timer.stop()
         try:
             self._stop_beat_sync()
         except Exception:
             pass
         try:
             self._retire_beat_worker()
+        except Exception:
+            pass
+        try:
+            self._retire_hmv_analysis_worker()
         except Exception:
             pass
         try:
@@ -7388,26 +9146,14 @@ class FullViewer(QDialog):
             self._stop_audio_playback()
         except Exception:
             pass
-        if hasattr(self, "_pix_loader") and self._pix_loader is not None:
-            self._pix_loader.cancel()
-            self._pix_loader.wait(2000)
-            if self._pix_loader.isRunning():
-                self._pix_loader.terminate()
-                self._pix_loader.wait(500)
-            self._pix_loader = None
-        if hasattr(self, "_fit_loader") and self._fit_loader is not None:
-            self._fit_loader.cancel()
-            self._fit_loader.wait(1000)
-            if self._fit_loader.isRunning():
-                self._fit_loader.terminate()
-                self._fit_loader.wait(300)
-            self._fit_loader = None
+        self._image_load_seq += 1
+        for attr in ("_pix_loader", "_fit_loader"):
+            loader = getattr(self, attr, None)
+            if loader is not None:
+                self._retire_view_loader(loader)
+            setattr(self, attr, None)
         for loader in self._retired_image_loaders:
-            loader.cancel()
-            loader.wait(1000)
-            if loader.isRunning():
-                loader.terminate()
-                loader.wait(300)
+            self._retire_view_loader(loader)
         self._retired_image_loaders.clear()
         self._busy_timer.stop()
         # [v2.35] 進行中のスライドアニメを確定させ、オーバーレイ残骸を残さない
@@ -7415,14 +9161,29 @@ class FullViewer(QDialog):
             self._finish_transition()
         except Exception:
             pass
-        # [v2.17] 先読みスレッドも確実に止めてから終了する
         for ldr in list(self._prefetch.values()):
-            ldr.cancel()
-            ldr.wait(1000)
-            if ldr.isRunning():
-                ldr.terminate()
-                ldr.wait(300)
+            self._retire_view_loader(ldr)
         self._prefetch.clear()
+        # WA_DeleteOnClose はこのウィンドウだけを破棄する。worker は既存の
+        # cancel/wait/deleteLater 経路へ任せ、大型画像・解析結果は先に参照を落とす。
+        for attr in ("_slideshow_overlay_cache", "_voice_boost_cache",
+                     "_hmv_analysis_cache", "_reactive_outline_cache"):
+            cache = getattr(self, attr, None)
+            if cache is not None:
+                cache.clear()
+        with _mem_lock:
+            for path in set(getattr(self, "_paths", ())):
+                prefix = f"__fv__{path}:"
+                for key in [key for key in _mem if key.startswith(prefix)]:
+                    _mem.pop(key, None)
+        for attr in ("_pix_item", "_reactive_outline_item"):
+            item = getattr(self, attr, None)
+            if item is not None:
+                item.setPixmap(QPixmap())
+        self._stripe_px = None
+        self._reactive_outline_base_px = None
+        self._hmv_effects.dispose()
+        self._hmv_p2.dispose()
         # [v2.29] 音楽プレイヤーを停止してリソース解放
         try:
             self._stop_music()
@@ -7440,35 +9201,76 @@ class FullViewer(QDialog):
                 self._show_image()
 
     # ── ナビゲーション ────────────────────────────────────────────────────
-    def _next(self):
+    def _randomize_image_cycle(self, *, current_last: bool = False):
         if self._hmv_filter_pending():
+            return
+        # 分類・タグのフィルター中は未分類sourceへ戻さず確定済み一覧を使う。
+        paths = list(self._paths if self._hmv_filter_active() else self._hmv_source_paths)
+        if len(paths) < 2:
+            return
+        current = self._paths[self._idx] if 0 <= self._idx < len(self._paths) else None
+        if current in paths:
+            paths.remove(current)
+            random.shuffle(paths)
+            self._paths = paths + [current] if current_last else [current] + paths
+            self._idx = 0
+        else:
+            random.shuffle(paths)
+            self._paths = paths
+            self._idx = 0
+        self._seekbar.setRange(0, max(0, len(self._paths) - 1))
+        self._sync_hmv_slide_plan()
+
+    def _next(self, skip_transition: bool = False):
+        suppress_transition = skip_transition and self._anim_state is not None
+        if suppress_transition:
+            self._finish_transition()
+        if not self._manual_view_available():
+            return
+        self._manual_view_override = True
+        if not self._paths:
+            self._show_hmv_waiting(T("選択した条件に一致する画像がありません。"), pause=False)
             return
         self._at_end = False
         self._slide_dir = 1   # [v2.35.3] 次へ = 正方向スライド
+        show_args = {"suppress_transition": True} if suppress_transition else {}
         if self._idx >= len(self._paths) - 1:
             if self._loop_mode == "loop":
-                self._idx = 0; self._zoom = 1.0; self._show_image()
+                if not self._hmv_filter_active():
+                    self._randomize_image_cycle(current_last=True)
+                    self._prefetch_neighbors()
+                else:
+                    self._idx = 0
+                self._zoom = 1.0; self._show_image(**show_args)
             else:
-                self._at_end = True; self._show_image()
-                self._show_end_overlay(T("▌ 最後の画像です"))
+                self._at_end = True; self._show_image(**show_args)
+                self._show_end_status(T("▌ 最後の画像です"))
                 self._finish_hmv_at_end()
         else:
-            self._idx += 1; self._zoom = 1.0; self._show_image()
+            self._idx += 1; self._zoom = 1.0; self._show_image(**show_args)
 
-    def _prev(self):
-        if self._hmv_filter_pending():
+    def _prev(self, skip_transition: bool = False):
+        suppress_transition = skip_transition and self._anim_state is not None
+        if suppress_transition:
+            self._finish_transition()
+        if not self._manual_view_available():
+            return
+        self._manual_view_override = True
+        if not self._paths:
+            self._show_hmv_waiting(T("選択した条件に一致する画像がありません。"), pause=False)
             return
         self._at_end = False
         self._slide_dir = -1  # [v2.35.3] 前へ = 逆方向スライド
+        show_args = {"suppress_transition": True} if suppress_transition else {}
         if self._idx <= 0:
             if self._loop_mode == "loop":
-                self._idx = len(self._paths) - 1; self._zoom = 1.0; self._show_image()
+                self._idx = len(self._paths) - 1; self._zoom = 1.0; self._show_image(**show_args)
             else:
-                self._at_end = True; self._show_image()
-                self._show_end_overlay(T("▌ 最初の画像です"))
+                self._at_end = True; self._show_image(**show_args)
+                self._show_end_status(T("▌ 最初の画像です"))
                 self._finish_hmv_at_end()
         else:
-            self._idx -= 1; self._zoom = 1.0; self._show_image()
+            self._idx -= 1; self._zoom = 1.0; self._show_image(**show_args)
 
     # ── シーク ────────────────────────────────────────────────────────────
     def _refresh_safety_info(self):
@@ -7482,8 +9284,6 @@ class FullViewer(QDialog):
         self._info_lbl.setText(f"[{safety}] {text or os.path.basename(path)}")
 
     def _on_seek_move(self, val: int):
-        if self._hmv_filter_pending():
-            return
         if 0 <= val < len(self._paths):
             self._seek_lbl.setText(f"{val+1}/{len(self._paths)}")
             path = self._paths[val]
@@ -7491,8 +9291,9 @@ class FullViewer(QDialog):
             self._info_lbl.setText(f"[{safety}] {os.path.basename(path)}")
 
     def _on_seek_release(self):
-        if self._hmv_filter_pending():
+        if not self._paths or not self._manual_view_available():
             return
+        self._manual_view_override = True
         idx = self._seekbar.value()
         idx = max(0, min(len(self._paths)-1, idx))
         if idx != self._idx:
@@ -7521,6 +9322,7 @@ class FullViewer(QDialog):
         # [v2.17] 回転が変わると先読み結果の key も無効になるので取り消す
         self._cancel_prefetch()
         # 回転変更でキャッシュ無効化
+        self._slideshow_overlay_cache.clear()
         with _mem_lock:
             fv_keys = [k for k in list(_mem) if k.startswith("__fv__")]
             for k in fv_keys: del _mem[k]
@@ -7559,23 +9361,72 @@ class FullViewer(QDialog):
         except Exception:
             return default
 
+    def _resolved_audio_folder(self, kind: str) -> str:
+        configured = str(self._audio_cfg(f"ss_{kind}_folder", "") or "").strip()
+        resolved = resolve_audio_folder(configured, kind)
+        if resolved != configured:
+            mw = self.parent()
+            if mw is not None and hasattr(mw, "_cfg"):
+                mw._cfg[f"ss_{kind}_folder"] = resolved
+                try:
+                    save_cfg(mw._cfg)
+                except Exception:
+                    pass
+        return resolved
+
+    def _refresh_audio_warning(self):
+        if not HAS_MULTIMEDIA:
+            self._audio_warning = T("PySide6.QtMultimedia が無効")
+            return
+        warnings = []
+        for kind, label in (("bgm", T("BGM")), ("voice", T("音声"))):
+            error = self._audio_errors.get(kind)
+            if error:
+                warnings.append(f"{label}: {error}")
+        if self._music_on and not QMediaDevices.audioOutputs():
+            warnings.append(T("音声出力デバイスが見つかりません"))
+        self._audio_warning = "\n".join(warnings)
+
+    def _on_audio_error(self, kind: str, error, player):
+        if error == QMediaPlayer.Error.NoError:
+            self._audio_errors.pop(kind, None)
+        else:
+            self._audio_errors[kind] = player.errorString() or str(error)
+            queue = getattr(self, f"_{kind}_queue", [])
+            index = getattr(self, f"_{kind}_idx", 0)
+            path = queue[index] if 0 <= index < len(queue) else ""
+            generations = getattr(self, "_audio_generations", {"bgm": 0, "voice": 0})
+            generation = generations.get(kind, 0)
+            error_key = (kind, generation, path,
+                         int(error.value) if hasattr(error, "value") else int(error))
+            handled = getattr(self, "_audio_error_advances", set())
+            if self._ss_running() and len(queue) > 1 and error_key not in handled:
+                handled.add(error_key)
+                self._audio_error_advances = handled
+                if kind == "bgm":
+                    self._play_bgm_current(advance=True)
+                elif kind == "voice":
+                    self._play_voice_current(advance=True)
+        self._refresh_audio_warning()
+        self._update_music_button()
+
     def _init_audio_state(self):
         """設定から BGM/音声フォルダをスキャンしてランダムキューを作る。
         QMediaPlayer そのものは _ensure_audio_players で遅延作成。"""
-        bgm_folder = (self._audio_cfg("ss_bgm_folder", "") or "").strip()
-        voice_folder = (self._audio_cfg("ss_voice_folder", "") or "").strip()
+        bgm_folder = self._resolved_audio_folder("bgm")
+        voice_folder = self._resolved_audio_folder("voice")
         self._bgm_folder = bgm_folder
         self._voice_folder = voice_folder
         if not HAS_MULTIMEDIA:
+            self._refresh_audio_warning()
             return
         if bgm_folder and os.path.isdir(bgm_folder):
             self._bgm_queue = self._scan_audio_folder(bgm_folder)
         if voice_folder and os.path.isdir(voice_folder):
             self._voice_queue = self._scan_audio_folder(voice_folder)
-        self._music_on = bool(
-            (self._bgm_queue and self._audio_cfg("ss_bgm_enabled", False))
-            or (self._voice_queue and self._audio_cfg("ss_voice_enabled", False))
-        )
+        self._reset_audio_cycle("bgm")
+        self._reset_audio_cycle("voice")
+        self._refresh_audio_warning()
 
     def _scan_audio_folder(self, folder: str) -> list[str]:
         """フォルダ内の音楽ファイルを列挙したパスリストを返す。再帰はしない（1階層のみ）。
@@ -7602,6 +9453,37 @@ class FullViewer(QDialog):
         else:
             paths.sort(key=lambda p: os.path.basename(p).lower())
 
+    def _reset_audio_cycle(self, kind: str):
+        queue = getattr(self, f"_{kind}_queue", [])
+        index = getattr(self, f"_{kind}_idx", 0)
+        current = queue[index] if 0 <= index < len(queue) else None
+        remaining = [path for path in queue if path != current]
+        if bool(self._audio_cfg("ss_audio_random", True)):
+            random.shuffle(remaining)
+        self._audio_cycle_remaining[kind] = remaining
+        self._audio_cycle_anchor[kind] = current
+
+    def _advance_audio_index(self, kind: str) -> int:
+        queue = getattr(self, f"_{kind}_queue", [])
+        if not queue:
+            return 0
+        if not bool(self._audio_cfg("ss_audio_random", True)):
+            return (getattr(self, f"_{kind}_idx", 0) + 1) % len(queue)
+        remaining = self._audio_cycle_remaining[kind]
+        if remaining:
+            path = remaining.pop(0)
+        else:
+            current = queue[getattr(self, f"_{kind}_idx", 0)]
+            anchor = self._audio_cycle_anchor.get(kind)
+            if anchor not in queue:
+                anchor = current
+            middle = [path for path in queue if path not in {anchor, current}]
+            random.shuffle(middle)
+            remaining = middle + [current]
+            path = anchor
+        self._audio_cycle_remaining[kind] = remaining
+        return queue.index(path)
+
     def _ensure_audio_players(self):
         """初回 ON 時に QMediaPlayer + QAudioOutput を作成。2 系統独立。"""
         if self._audio_ready or not HAS_MULTIMEDIA:
@@ -7616,6 +9498,14 @@ class FullViewer(QDialog):
         self._voice_player = QMediaPlayer(self)
         self._voice_player.setAudioOutput(self._voice_output)
         self._voice_player.mediaStatusChanged.connect(self._on_voice_status)
+        self._bgm_player.errorOccurred.connect(
+            lambda error, player=self._bgm_player: self._on_audio_error("bgm", error, player))
+        self._voice_player.errorOccurred.connect(
+            lambda error, player=self._voice_player: self._on_audio_error("voice", error, player))
+        devices = QMediaDevices.audioOutputs()
+        for output in (self._bgm_output, self._voice_output):
+            if devices and output.device().isNull():
+                output.setDevice(devices[0])
         # 音量・速度適用
         self._bgm_output.setVolume(max(0.0, min(1.0, self._audio_cfg("ss_bgm_volume", 80) / 100.0)))
         self._voice_output.setVolume(max(0.0, min(1.0, self._audio_cfg("ss_voice_volume", 100) / 100.0)))
@@ -7625,10 +9515,13 @@ class FullViewer(QDialog):
         except Exception:
             pass
         self._audio_ready = True
+        self._refresh_audio_warning()
+        self._update_music_button()
 
     def apply_audio_settings(self):
         """設定変更を実行中の BGM/音声・キューへ即時反映する。"""
         bgm_changed, voice_changed = self._sync_audio_queues()
+        self._update_music_button()
         randomize = bool(self._audio_cfg("ss_audio_random", True))
         self._reorder_queue("_bgm_queue", "_bgm_idx", randomize)
         self._reorder_queue("_voice_queue", "_voice_idx", randomize)
@@ -7695,8 +9588,11 @@ class FullViewer(QDialog):
             if voice_changed or self._voice_playing_path is None:
                 self._play_voice_current(play=False)
 
-        if (self._reactive_enabled() and self._reactive_features is None
-                and self._bgm_player is not None and self._bgm_queue):
+        needs_analysis = (
+            (self._reactive_enabled() and self._reactive_features is None)
+            or (self._wavesync_enabled() and self._hmv_analysis_result is None)
+        )
+        if (needs_analysis and self._bgm_player is not None and self._bgm_queue):
             self._kick_beat_detect()
         px = self._pix_item.pixmap()
         if self._reactive_enabled() and not px.isNull():
@@ -7715,7 +9611,7 @@ class FullViewer(QDialog):
         if not self._bgm_queue:
             return
         if advance:
-            self._bgm_idx = (self._bgm_idx + 1) % len(self._bgm_queue)
+            self._bgm_idx = self._advance_audio_index("bgm")
         path = self._bgm_queue[self._bgm_idx]
         # [v2.38.1] 同じ曲を再生/再開するとき setSource を繰り返すと QtMultimedia が
         # 不安定化し、連打で FullViewer が落ち・音声だけ残る。停止済みなら play() で再開する。
@@ -7724,6 +9620,10 @@ class FullViewer(QDialog):
                 self._bgm_player.play()
             return
         self._bgm_playing_path = path
+        self._audio_generations["bgm"] += 1
+        self._audio_error_advances = {
+            key for key in self._audio_error_advances if key[0] != "bgm"
+        }
         clear_reactive = getattr(self, "_clear_reactive_features", None)
         if clear_reactive is not None:
             clear_reactive()
@@ -7741,7 +9641,11 @@ class FullViewer(QDialog):
             if self._wavesync_enabled() and ss_running:
                 self._stop_beat_sync()
                 beat_ms = self._beat_interval_ms()
-                interval = beat_ms if beat_ms is not None else max(16, int(self._ss_spin.value() * 1000 / 60))
+                interval = (self._current_ss_interval_ms() if HAS_HMV_ANALYSIS else
+                            (beat_ms if beat_ms is not None else
+                             max(16, int(self._ss_spin.value() * 1000 / 60))))
+                if HAS_HMV_ANALYSIS:
+                    self._configure_hmv_slide_scheduler()
                 self._ss_job.start(interval)
                 self._update_hmv_buttons()
 
@@ -7749,48 +9653,97 @@ class FullViewer(QDialog):
         if not self._voice_queue:
             return
         if advance:
-            self._voice_idx = (self._voice_idx + 1) % len(self._voice_queue)
+            self._voice_idx = self._advance_audio_index("voice")
         path = self._voice_queue[self._voice_idx]
         if (not advance) and path == self._voice_playing_path:
+            if self._voice_boost_pending_path == path:
+                self._voice_play_after_boost = self._voice_play_after_boost or play
+                return
             if play and self._voice_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
                 self._voice_player.play()
             return
+        self._retire_voice_boost_worker()
         self._voice_playing_path = path
+        self._audio_generations["voice"] += 1
+        self._audio_error_advances = {
+            key for key in self._audio_error_advances if key[0] != "voice"
+        }
+        self._voice_play_after_boost = bool(play)
+        self._voice_resume_position_ms = 0
         self._voice_player.stop()
         self._voice_player.setSource(self._prepare_voice_source(path))
-        if play:
+        if play and self._voice_boost_pending_path != path:
             self._voice_player.play()
 
+    def _retire_voice_boost_worker(self):
+        worker = self._voice_boost_worker
+        self._voice_boost_worker = None
+        self._voice_boost_pending_path = None
+        if worker is None:
+            return
+        worker.blockSignals(True)
+        worker.cancel()
+        if worker.isRunning() and not worker.wait(2000):
+            _retain_detached_worker(worker)
+        else:
+            worker.deleteLater()
+
+    def _remember_voice_boost_source(self, key: str, source: str):
+        self._voice_boost_cache[key] = source
+        self._voice_boost_cache.move_to_end(key)
+        while len(self._voice_boost_cache) > self._VOICE_BOOST_CACHE_SIZE:
+            self._voice_boost_cache.popitem(last=False)
+
+    def _on_voice_boost_ready(self, path: str, output: str, success: bool):
+        worker = self.sender()
+        if worker is not self._voice_boost_worker:
+            return
+        self._voice_boost_worker = None
+        self._voice_boost_pending_path = None
+        worker.deleteLater()
+        if path != self._voice_playing_path:
+            return
+        source = output if success and output and os.path.isfile(output) else path
+        cache_key = getattr(worker, "_cache_key", None)
+        if success and cache_key:
+            self._remember_voice_boost_source(cache_key, source)
+        self._voice_player.setSource(QUrl.fromLocalFile(source))
+        if self._voice_resume_position_ms > 0:
+            self._voice_player.setPosition(self._voice_resume_position_ms)
+        if self._voice_play_after_boost:
+            self._voice_player.play()
+        self._voice_play_after_boost = False
+        self._voice_resume_position_ms = 0
+
     def _prepare_voice_source(self, path: str):
-        """[v2.38.2] voice 音量が 100% 超のとき PCM を gain 倍した temp wav を作り、
-        その URL を返す(QAudioOutput は 1.0 で頭打ちなので増幅はソース側で実施)。
-        100% 以下 / 依存(soundfile+numpy)無し / 失敗は元 path を返す。
-        temp 名は 元 path+更新時刻+サイズ 由来で、音量を変えても同じ tmp を上書きする。"""
         vol = int(self._audio_cfg("ss_voice_volume", 100))
         if vol <= 100 or not (HAS_NUMPY and HAS_SOUNDFILE):
             return QUrl.fromLocalFile(path)
-        gain = vol / 100.0
         try:
             st = os.stat(path)
             mem_key = f"{path}|{vol}|{st.st_mtime_ns}|{st.st_size}"
             cached = self._voice_boost_cache.get(mem_key)
             if cached and os.path.isfile(cached):
+                self._voice_boost_cache.move_to_end(mem_key)
                 return QUrl.fromLocalFile(cached)
             import hashlib
-            import numpy as np
-            import soundfile as sf
-            disk_key = f"{path}|{st.st_mtime_ns}|{st.st_size}"
-            h = hashlib.md5(disk_key.encode("utf-8")).hexdigest()[:16]
+            disk_key = f"{path}|{vol}|{st.st_mtime_ns}|{st.st_size}"
+            digest = hashlib.md5(disk_key.encode("utf-8")).hexdigest()[:16]
             outdir = APP_DIR / "voice_boost"
             outdir.mkdir(parents=True, exist_ok=True)
-            tmp = outdir / f"boost_{h}.wav"
-            data, sr = sf.read(path, dtype="float32", always_2d=True)
-            data = np.clip(data * np.float32(gain), -1.0, 1.0)
-            sf.write(str(tmp), data, sr, subtype="PCM_16")
-            self._voice_boost_cache[mem_key] = str(tmp)
-            return QUrl.fromLocalFile(str(tmp))
+            output = outdir / f"boost_{digest}.wav"
+            if output.is_file():
+                self._remember_voice_boost_source(mem_key, str(output))
+                return QUrl.fromLocalFile(str(output))
+            worker = VoiceBoostWorker(path, vol / 100.0, output, self)
+            worker._cache_key = mem_key
+            worker.result_ready.connect(self._on_voice_boost_ready)
+            self._voice_boost_worker = worker
+            self._voice_boost_pending_path = path
+            worker.start()
         except Exception:
-            return QUrl.fromLocalFile(path)
+            self._voice_boost_pending_path = None
+        return QUrl.fromLocalFile(path)
 
     def _ss_running(self) -> bool:
         """HMVが実行中か（一時停止中はFalse）。"""
@@ -7807,23 +9760,28 @@ class FullViewer(QDialog):
         """設定フォルダの変更・空キューを反映し、各キューの変更有無を返す。"""
         changed = {}
         for kind in ("bgm", "voice"):
-            folder = (self._audio_cfg(f"ss_{kind}_folder", "") or "").strip()
+            folder = self._resolved_audio_folder(kind)
             queue_attr = f"_{kind}_queue"
             idx_attr = f"_{kind}_idx"
             folder_attr = f"_{kind}_folder"
             playing_attr = f"_{kind}_playing_path"
             old_folder = getattr(self, folder_attr, "")
             old_queue = list(getattr(self, queue_attr, []))
-            queue_changed = folder != old_folder or not old_queue
+            queue = self._scan_audio_folder(folder) if folder and os.path.isdir(folder) else []
+            queue_changed = folder != old_folder or set(queue) != set(old_queue)
             if queue_changed:
-                queue = self._scan_audio_folder(folder) if folder and os.path.isdir(folder) else []
+                current = (old_queue[getattr(self, idx_attr, 0)]
+                           if 0 <= getattr(self, idx_attr, 0) < len(old_queue) else None)
                 setattr(self, queue_attr, queue)
-                setattr(self, idx_attr, 0)
-                setattr(self, playing_attr, None)
-                changed[kind] = folder != old_folder or queue != old_queue
-            else:
-                changed[kind] = False
+                if current in queue:
+                    setattr(self, idx_attr, queue.index(current))
+                else:
+                    setattr(self, idx_attr, 0)
+                    setattr(self, playing_attr, None)
+                self._reset_audio_cycle(kind)
+            changed[kind] = queue_changed
             setattr(self, folder_attr, folder)
+        self._refresh_audio_warning()
         return changed["bgm"], changed["voice"]
 
     def _start_audio_playback(self):
@@ -7833,10 +9791,12 @@ class FullViewer(QDialog):
         self._ensure_audio_players()
         self._sync_audio_queues()
         if bool(self._audio_cfg("ss_bgm_enabled", False)) and self._bgm_queue:
-            self._bgm_idx = 0
+            if self._bgm_playing_path == self._bgm_queue[self._bgm_idx]:
+                self._bgm_idx = self._advance_audio_index("bgm")
             self._play_bgm_current(advance=False)
         if bool(self._audio_cfg("ss_voice_enabled", False)) and self._voice_queue:
-            self._voice_idx = 0
+            if self._voice_playing_path == self._voice_queue[self._voice_idx]:
+                self._voice_idx = self._advance_audio_index("voice")
             self._play_voice_current(advance=False)
 
     def _pause_audio_playback(self):
@@ -7856,6 +9816,7 @@ class FullViewer(QDialog):
 
     def _stop_audio_playback(self):
         """再生中の BGM/音声を止める（HMV停止・🎵 OFF で呼ぶ）。"""
+        self._retire_voice_boost_worker()
         if self._bgm_player is not None:
             self._bgm_player.stop()
         if self._voice_player is not None:
@@ -7867,10 +9828,7 @@ class FullViewer(QDialog):
     def _update_music_button(self):
         on = self._music_on
         self._music_btn.setChecked(on)
-        self._music_btn.setText("🎵 " + T("スライド音楽 ON" if on else "スライド音楽 OFF"))
-        self._music_btn.setToolTip(
-            T("スライド音楽 OFF" if on else "スライド音楽 ON")
-            if HAS_MULTIMEDIA else T("PySide6.QtMultimedia が無効"))
+        self._music_btn.setText("🎵 " + T("HMV ON" if on else "HMV OFF"))
 
     def _toggle_music(self):
         """🎵 = スライドショー音楽の Arm スイッチ (v2.34.1)。
@@ -7886,11 +9844,20 @@ class FullViewer(QDialog):
             if self._ss_running():          # 位置基準を失うので間隔を再計算
                 self._resync_ss()
         else:
+            self._sync_audio_queues()
+            bgm_active = bool(self._audio_cfg("ss_bgm_enabled", False)) and bool(self._bgm_queue)
+            voice_active = bool(self._audio_cfg("ss_voice_enabled", False)) and bool(self._voice_queue)
+            if not (bgm_active or voice_active):
+                self._music_on = False
+                self._update_music_button()
+                return
             self._music_on = True
             self._ensure_audio_players()
-            self._sync_audio_queues()
+            self._refresh_audio_warning()
             self._update_music_button()
-            if self._ss_running():          # 実行中なら今すぐ再生して同期
+            if self._audio_warning:
+                QMessageBox.warning(self, T("HMV"), self._audio_warning)
+            if self._ss_running():
                 self._start_audio_playback()
                 self._resync_ss()
 
@@ -7920,7 +9887,30 @@ class FullViewer(QDialog):
                 out.setVolume(min(1.0, value / 100.0))
             except Exception:
                 pass
+        if kind == "voice" and self._voice_player is not None and self._voice_playing_path:
+            self._voice_volume_timer.start()
         return value
+
+    def _apply_live_voice_volume(self):
+        player = self._voice_player
+        path = self._voice_playing_path
+        if player is None or not path:
+            return
+        state = player.playbackState()
+        position = player.position()
+        self._retire_voice_boost_worker()
+        source = self._prepare_voice_source(path)
+        if self._voice_boost_pending_path == path:
+            self._voice_resume_position_ms = max(0, int(position))
+            self._voice_play_after_boost = state == QMediaPlayer.PlaybackState.PlayingState
+            return
+        if source == player.source():
+            return
+        player.stop()
+        player.setSource(source)
+        player.setPosition(position)
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            player.play()
 
     def _set_speed(self, kind: str, rate: float):
         """再生速度を 0.5-2.0 で設定。cfg 更新 + save_cfg + QMediaPlayer 即時反映。"""
@@ -7934,10 +9924,24 @@ class FullViewer(QDialog):
                 pass
         player = self._bgm_player if kind == "bgm" else self._voice_player
         if player is not None:
+            now = time.perf_counter()
+            try:
+                position_ms = self._bgm_position_ms() if kind == "bgm" else max(0, int(player.position()))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                position_ms = max(0, int(getattr(self, "_bgm_clock_position_ms", 0)))
             try:
                 player.setPlaybackRate(rate)
             except Exception:
                 pass
+            if kind == "bgm":
+                self._bgm_clock_position_ms = position_ms
+                self._bgm_clock_monotonic = now
+                self._bgm_clock_rate = rate
+                try:
+                    self._bgm_clock_playing = (
+                        player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+                except (AttributeError, RuntimeError):
+                    self._bgm_clock_playing = False
         # [v2.34.1] 再生速度は BPM 間隔にも効くので実行中の SS を再同期
         if kind == "bgm":
             try:
@@ -7973,13 +9977,21 @@ class FullViewer(QDialog):
         newq = ([cur] + rest) if cur is not None else rest
         setattr(self, q_attr, newq)
         setattr(self, idx_attr, 0 if cur is not None else i)
+        self._reset_audio_cycle("bgm" if q_attr == "_bgm_queue" else "voice")
 
     def _hmv_selected_tags(self) -> list[str]:
-        raw = self._audio_cfg("hmv_selected_tags", [])
-        if not isinstance(raw, (list, tuple)):
-            return []
-        return [str(x) for x in raw
-                if isinstance(x, str) and x.split(":", 1)[0] in HMV_TAG_CATEGORIES]
+        return sanitize_hmv_keys(self._audio_cfg("hmv_selected_tags", []))
+
+    def _hmv_recent_tags(self) -> list[str]:
+        return sanitize_hmv_keys(self._audio_cfg("hmv_recent_tags", []))[:30]
+
+    def _record_hmv_recent(self, keys):
+        recent = self._hmv_recent_tags()
+        for key in sanitize_hmv_keys(keys):
+            if key in recent:
+                recent.remove(key)
+            recent.insert(0, key)
+        self._save_hmv_option("hmv_recent_tags", recent[:30])
 
     def _hmv_group_by_tag(self) -> bool:
         return bool(self._audio_cfg("hmv_group_by_tag", True))
@@ -8023,21 +10035,96 @@ class FullViewer(QDialog):
         mw = self.parent()
         if getattr(mw, "_preload_complete", False):
             return True
-        if hasattr(mw, "_all_paths"):
-            return False
-        worker = getattr(mw, "_preload_worker", None) if mw is not None else None
-        if worker is None:
+        paths = self._hmv_source_paths
+        if not paths:
             return True
-        try:
-            return not worker.isRunning()
-        except RuntimeError:
-            return True
+        cached = META.snapshot()
+        return all(path in cached for path in paths)
 
     def _hmv_filter_pending(self) -> bool:
-        return self._hmv_filter_active() and not self._hmv_metadata_ready()
+        return self._hmv_startup_filter or self._hmv_playlist_worker is not None or (
+            self._hmv_filter_active() and not self._hmv_metadata_ready())
 
-    def _apply_hmv_playlist(self, show_image: bool = True, keep_current: bool = False) -> bool:
-        if self._hmv_filter_pending():
+    def _manual_view_available(self) -> bool:
+        return (not self._hmv_filter_active()
+                or self._hmv_safety_mode() == "all"
+                or (self._hmv_playlist_applied and not self._hmv_filter_pending()))
+
+    def _release_hmv_worker(self, worker):
+        if worker in self._retired_hmv_workers:
+            self._retired_hmv_workers.remove(worker)
+        worker.deleteLater()
+
+    def _cancel_hmv_playlist(self):
+        self._hmv_playlist_request += 1
+        self._hmv_playlist_options = None
+        worker = self._hmv_playlist_worker
+        self._hmv_playlist_worker = None
+        if worker is not None:
+            worker.cancel()
+            self._retired_hmv_workers.append(worker)
+            worker.finished.connect(lambda w=worker: self._release_hmv_worker(w))
+
+    def _set_hmv_playlist(self, playlist: list[str], reset_index: bool, show_image: bool):
+        # プレイリスト確定後に初めて起動時フィルターを解除する。
+        self._hmv_startup_filter = False
+        current = self._paths[self._idx] if self._paths and 0 <= self._idx < len(self._paths) else None
+        self._paths = playlist
+        self._sync_hmv_slide_plan()
+        self._hmv_playlist_applied = self._hmv_filter_active()
+        self._manual_view_override = False
+        self._seekbar.setRange(0, max(0, len(self._paths) - 1))
+        self._seekbar.setEnabled(True)
+        self._ss_btn.setEnabled(True)
+        if reset_index:
+            self._idx = 0
+        else:
+            self._idx = self._paths.index(current) if current in self._paths else 0
+        self._zoom = 1.0
+        self._at_end = False
+        if self._hmv_random_cycle_initialized and not self._hmv_filter_active():
+            self._randomize_image_cycle()
+        if show_image and self._paths:
+            self._show_image()
+        self._refresh_hmv_tag_summary()
+
+    def _on_hmv_playlist_ready(self, request: int, playlist: list[str]):
+        if request != self._hmv_playlist_request:
+            return
+        options = self._hmv_playlist_options
+        start_pending = self._hmv_start_pending
+        self._hmv_start_pending = False
+        self._hmv_playlist_worker = None
+        self._hmv_playlist_options = None
+        if self._hmv_init_progress.state("metadata").status != "completed":
+            self._hmv_complete_init_stage("metadata", "メタデータでプレイリストを作成")
+        if not playlist:
+            if bool(self._audio_cfg("hmv_tag_filter", False)):
+                self._hmv_start_pending = start_pending
+                self._fallback_hmv_filters()
+                return
+            self._set_hmv_playlist([], True, False)
+            self._show_hmv_waiting(T("選択した条件に一致する画像がありません。"), pause=False)
+            return
+        if options is not None:
+            self._set_hmv_playlist(playlist, options[0], options[1])
+            if options[2] and not options[1] and self._paths:
+                self._show_image()
+        if start_pending:
+            QTimer.singleShot(0, self._start_ss)
+
+    def _on_hmv_metadata_progress(self, request: int, completed: int, total: int):
+        if request != self._hmv_playlist_request:
+            return
+        if self._hmv_init_progress.state("metadata").status == "pending":
+            self._hmv_init_progress.begin("metadata", total, "メタデータを検査")
+        if self._hmv_init_progress.state("metadata").status != "completed":
+            self._hmv_show_init_update("metadata", completed, total, "メタデータを検査")
+
+    def _apply_hmv_playlist(self, show_image: bool = True, keep_current: bool = False,
+                            show_when_ready: bool = False) -> bool:
+        self._hmv_playlist_applied = False
+        if self._hmv_filter_active() and not self._hmv_metadata_ready():
             self._show_hmv_waiting()
             self._refresh_hmv_tag_summary()
             return True
@@ -8045,28 +10132,25 @@ class FullViewer(QDialog):
         selected = self._hmv_selected_tags() if enabled else []
         mode = self._hmv_safety_mode()
         filtering = (enabled and bool(selected)) or mode != "all"
-        current = self._paths[self._idx] if self._paths and 0 <= self._idx < len(self._paths) else None
         if filtering:
-            playlist = hmv_build_playlist(
+            self._cancel_hmv_playlist()
+            request = self._hmv_playlist_request
+            self._hmv_playlist_options = (not keep_current, show_image, show_when_ready)
+            worker = HmvPlaylistWorker(
                 self._hmv_source_paths, META.snapshot(), selected,
-                self._hmv_group_by_tag(), mode)
-            if not playlist:
-                return False
-        else:
-            playlist = list(self._hmv_source_paths)
-        self._paths = playlist
-        self._seekbar.setRange(0, max(0, len(self._paths) - 1))
-        self._seekbar.setEnabled(True)
-        self._ss_btn.setEnabled(True)
-        if filtering and not keep_current:
-            self._idx = 0
-        else:
-            self._idx = self._paths.index(current) if current in self._paths else 0
-        self._zoom = 1.0
-        self._at_end = False
-        if show_image and self._paths:
-            self._show_image()
-        self._refresh_hmv_tag_summary()
+                self._hmv_group_by_tag(), mode, self)
+            self._hmv_playlist_worker = worker
+            worker.result_ready.connect(
+                lambda result, req=request: self._on_hmv_playlist_ready(req, result))
+            worker.progress.connect(
+                lambda completed, total, req=request: self._on_hmv_metadata_progress(req, completed, total))
+            worker.finished.connect(worker.deleteLater)
+            worker.start()
+            self._show_hmv_waiting(T("HMV条件を適用中..."), pause=False)
+            self._refresh_hmv_tag_summary()
+            return True
+        self._cancel_hmv_playlist()
+        self._set_hmv_playlist(list(self._hmv_source_paths), False, show_image)
         return True
 
     def _sync_hmv_filter_ui(self):
@@ -8086,7 +10170,6 @@ class FullViewer(QDialog):
 
     def _fallback_hmv_filters(self, show_image: bool = True):
         self._save_hmv_option("hmv_tag_filter", False)
-        self._save_hmv_option("hmv_safety_mode", "all")
         applied = self._apply_hmv_playlist(show_image=show_image, keep_current=True)
         self._sync_hmv_filter_ui()
         return applied
@@ -8105,13 +10188,15 @@ class FullViewer(QDialog):
         self._sync_hmv_filter_ui()
 
     def _add_hmv_tags(self, keys):
+        incoming = sanitize_hmv_keys([keys] if isinstance(keys, str) else keys)
         selected = self._hmv_selected_tags()
-        for key in keys:
-            if isinstance(key, str) and key.split(":", 1)[0] in HMV_TAG_CATEGORIES and key not in selected:
+        for key in incoming:
+            if key not in selected:
                 selected.append(key)
         if not selected:
             return 0
         self._save_hmv_option("hmv_selected_tags", selected)
+        self._record_hmv_recent(incoming)
         self._save_hmv_option("hmv_tag_filter", True)
         checkbox = getattr(self, "_hmv_tag_filter", None)
         if checkbox is not None:
@@ -8130,6 +10215,9 @@ class FullViewer(QDialog):
     def _set_hmv_safety_mode(self, mode: str):
         mode = mode if mode in HMV_SAFETY_MODES else "all"
         self._save_hmv_option("hmv_safety_mode", mode)
+        mw = self.parent()
+        if mw is not None and hasattr(mw, "_apply_filter"):
+            mw._apply_filter()
         if not self._apply_hmv_playlist():
             QMessageBox.information(self, T("HMV"), T("選択した条件に一致する画像がありません。"))
             self._fallback_hmv_filters()
@@ -8143,12 +10231,13 @@ class FullViewer(QDialog):
             if key == "ss_anim_pool":
                 clean[key] = [x for x in value if x in ANIM_KINDS] if isinstance(value, (list, tuple)) else list(default)
             elif key == "hmv_selected_tags":
-                clean[key] = [x for x in value if isinstance(x, str)
-                              and x.split(":", 1)[0] in HMV_TAG_CATEGORIES] if isinstance(value, (list, tuple)) else []
+                clean[key] = sanitize_hmv_keys(value)
             elif key == "hmv_safety_mode":
                 clean[key] = value if value in HMV_SAFETY_MODES else default
             elif key == "ss_anim_type":
                 clean[key] = value if value in tuple(ANIM_KINDS) + ("random",) else default
+            elif key == "ss_anim_pulse_origin":
+                clean[key] = normalize_pulse_origin(value)
             elif isinstance(default, bool):
                 clean[key] = bool(value)
             elif isinstance(default, int):
@@ -8164,10 +10253,8 @@ class FullViewer(QDialog):
                     number = max(0, min(300, number))
                 elif key == "ss_bgm_beat":
                     number = number if number in (1, 2, 4, 8, 16) else 4
-                elif key == "ss_anim_pulse_beats":
-                    number = max(1, min(3, number))
-                elif key == "ss_reactive_intensity":
-                    number = max(0, min(100, number))
+                elif key == "ss_reactive_intensity" or key.endswith("_strength"):
+                    number = max(0, min(200, number))
                 elif key == "ss_reactive_offset_ms":
                     number = max(-250, min(250, number))
                 clean[key] = number
@@ -8177,7 +10264,7 @@ class FullViewer(QDialog):
                 except (TypeError, ValueError):
                     number = float(default)
                 clean[key] = max(0.5, min(2.0, number))
-        return clean
+        return normalize_effect_config(clean)
 
     def _hmv_presets(self) -> dict:
         raw = self._audio_cfg("hmv_presets", {})
@@ -8208,7 +10295,10 @@ class FullViewer(QDialog):
         mw = self.parent()
         if mw is None or not hasattr(mw, "_cfg"):
             return False
+        safety_changed = mw._cfg.get("hmv_safety_mode", "all") != data["hmv_safety_mode"]
         mw._cfg.update(data)
+        if safety_changed and hasattr(mw, "_apply_filter"):
+            mw._apply_filter()
         try:
             save_cfg(mw._cfg)
         except Exception:
@@ -8232,6 +10322,7 @@ class FullViewer(QDialog):
                     widget.setChecked(bool(self._audio_cfg(key, data[key])))
                 widget.blockSignals(False)
         self._sync_hmv_filter_ui()
+        self._sync_hmv_effect_controls()
         self._refresh_hmv_preset_combo(name)
         return True
 
@@ -8291,22 +10382,20 @@ class FullViewer(QDialog):
         popup = getattr(self, "_vol_popup", None)
         if popup is not None:
             popup.hide()
-        catalog = hmv_tag_catalog(self._hmv_source_paths, META.snapshot())
-        if not any(catalog.values()):
-            QMessageBox.information(self, T("HMV"), T("プロンプトタグが見つかりません。メタデータの読込を待ってから再試行してください。"))
-            return
-        dlg = HmvTagDialog(self, catalog, self._hmv_selected_tags())
+        dlg = HmvTagDialog(self, None, self._hmv_selected_tags(), self._hmv_recent_tags())
+        worker = HmvCatalogWorker(self._hmv_source_paths, META.snapshot())
+        dlg._catalog_worker = worker
+        worker.result_ready.connect(dlg.set_catalog)
+        worker.finished.connect(dlg._on_catalog_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
         if dlg.exec() == QDialog.DialogCode.Accepted:
             selected = dlg.selected_keys()
             self._save_hmv_option("hmv_selected_tags", selected)
             self._save_hmv_option("hmv_tag_filter", bool(selected))
-            if not self._apply_hmv_playlist():
-                QMessageBox.information(self, T("HMV"), T("選択したタグに一致する画像がありません。"))
-                self._save_hmv_option("hmv_tag_filter", False)
-                self._apply_hmv_playlist()
-            checkbox = getattr(self, "_hmv_tag_filter", None)
-            if checkbox is not None:
-                checkbox.setChecked(bool(self._audio_cfg("hmv_tag_filter", False)))
+            self._record_hmv_recent(selected)
+            self._apply_hmv_playlist()
+            self._sync_hmv_filter_ui()
         dlg.deleteLater()
 
     def _get_volume(self, kind: str) -> int:
@@ -8321,36 +10410,16 @@ class FullViewer(QDialog):
         self._flash_volume("voice", new)
 
     def _flash_volume(self, kind: str, value: int):
-        """音量変更を OSD で 2 秒間表示。没入モードでも info_lbl 非表示に左右されない。
-        info_lbl にも同時書き込み（非没入時はツールバーに出る）はせず、
-        OSD のみで統一する（二重表示を避ける）。"""
+        """音量変更を画像領域外のステータス欄へ2秒間表示する。"""
         label = T("BGM") if kind == "bgm" else T("音声")
-        osd = getattr(self, "_vol_osd", None)
-        if osd is None:
-            # 初期化前フォールバック: info_lbl 経由
-            self._info_lbl.setText(f"🔊 {label}: {value}%")
-            QTimer.singleShot(2000, self._show_image)
-            return
-        osd.setText(f"🔊 {label}: {value}%")
-        self._update_osd_pos()
-        osd.show(); osd.raise_()
-        self._vol_osd_timer.start(2000)
+        text = f"🔊 {label}: {value}%"
+        self._set_hmv_status(text)
 
-    def _update_osd_pos(self):
-        """音量 OSD をシーンウィジェット左下に寄せる（リサイズ/表示の都度呼ぶ）。"""
-        osd = getattr(self, "_vol_osd", None)
-        sw = getattr(self, "_scene_widget", None)
-        if osd is None or sw is None:
-            return
-        osd.adjustSize()
-        h = osd.sizeHint().height()
-        w = osd.sizeHint().width()
-        x = 12
-        y = max(12, sw.height() - h - 12)
-        # 極小サイズ時のみ右端に収める
-        if x + w > sw.width() - 12:
-            x = max(6, sw.width() - w - 6)
-        osd.move(x, y)
+        def hide_stale_status():
+            if self._hmv_status_lbl.text() == text:
+                self._hmv_status_lbl.hide()
+
+        QTimer.singleShot(2000, hide_stale_status)
 
     def _open_settings_from_viewer(self):
         """⚙ ボタンハンドラ。ビュアーでは音楽設定へ直行する。"""
@@ -8385,17 +10454,19 @@ class FullViewer(QDialog):
         self._hmv_safety_combo.blockSignals(False)
         self._refresh_hmv_tag_summary()
         self._refresh_hmv_preset_combo()
+        self._sync_hmv_effect_controls()
         # [v2.32.3] 位置決定前にサイズを確定させ、画面右/下へのはみ出しをクランプ。
         # 🔊 ボタンはツールバー右端にあるため、無補正だとポップアップが画面外に
         # 逃げ、スライダーのノブや速度スピンが見えなかった（v2.32 のバグ）。
         popup = self._vol_popup
+        btn = self._vol_btn
+        screen = (btn.screen() or QApplication.primaryScreen()).availableGeometry()
+        popup.setMaximumHeight(max(240, screen.height() - 80))
         popup.ensurePolished()
         popup.adjustSize()
         w = max(popup.width(), popup.sizeHint().width())
         h = max(popup.height(), popup.sizeHint().height())
-        btn = self._vol_btn
         base = btn.mapToGlobal(QPoint(0, btn.height()))
-        screen = (btn.screen() or QApplication.primaryScreen()).availableGeometry()
         x = min(max(base.x(), screen.left()), max(screen.left(), screen.right() - w + 1))
         y = base.y()
         if y + h > screen.bottom():
@@ -8409,7 +10480,7 @@ class FullViewer(QDialog):
         popup = QFrame(self)
         popup.setWindowFlags(Qt.WindowType.Popup)
         popup.setObjectName("vol_popup")
-        popup.setMinimumWidth(480)
+        popup.setMinimumWidth(520)
         popup.setStyleSheet(
             f"QFrame#vol_popup{{background:{PAL['bg1']};"
             f"border:1px solid {PAL['border']};border-radius:6px;}}"
@@ -8418,9 +10489,18 @@ class FullViewer(QDialog):
             f"QSlider::handle:horizontal{{background:{PAL['accent']};width:12px;margin:-4px 0;border-radius:6px;}}"
             f"QSpinBox,QDoubleSpinBox{{background:{PAL['bg2']};color:{PAL['fg1']};"
             f"border:1px solid {PAL['border']};border-radius:3px;padding:2px 4px;min-height:18px;}}")
-        root = QVBoxLayout(popup)
+        outer = QVBoxLayout(popup)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(popup)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget(scroll)
+        root = QVBoxLayout(content)
         root.setContentsMargins(10, 8, 10, 10)
         root.setSpacing(6)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
         title = QLabel(T("HMV (Hype Music Video)"))
         title.setStyleSheet(f"color:{PAL['accent']};font-weight:bold;font-size:11pt;")
         root.addWidget(title)
@@ -8470,7 +10550,6 @@ class FullViewer(QDialog):
         self._pop_random = QCheckBox(T("🔀 トラックをランダム再生"))
         self._pop_random.setChecked(bool(self._audio_cfg("ss_audio_random", True)))
         self._pop_random.setStyleSheet(f"QCheckBox{{color:{PAL['fg1']};}}")
-        self._pop_random.setToolTip(T("ON: シャッフル順 / OFF: ファイル名順で再生"))
         self._pop_random.stateChanged.connect(
             lambda st: self._set_audio_random(bool(st)))
         rand_row.addStretch(0)
@@ -8507,7 +10586,6 @@ class FullViewer(QDialog):
             self._hmv_safety_combo.addItem(label, mode)
         self._hmv_safety_combo.setCurrentIndex(
             max(0, self._hmv_safety_combo.findData(self._hmv_safety_mode())))
-        self._hmv_safety_combo.setToolTip(T("右クリックから手動でSFW／NSFWを変更できます。"))
         self._hmv_safety_combo.currentIndexChanged.connect(
             lambda index: self._set_hmv_safety_mode(
                 str(self._hmv_safety_combo.itemData(index))))
@@ -8533,6 +10611,56 @@ class FullViewer(QDialog):
         self._refresh_hmv_preset_combo()
         root.addWidget(preset_box)
 
+        effects_box = QGroupBox(T("音楽連動エフェクト（22）"))
+        effects_layout = QVBoxLayout(effects_box)
+        master_row = QHBoxLayout()
+        master_row.addWidget(QLabel(T("マスター強度")))
+        self._pop_master_strength = QSlider(Qt.Orientation.Horizontal)
+        self._pop_master_strength.setRange(0, 200)
+        self._pop_master_strength.setValue(int(self._audio_cfg("ss_reactive_intensity", 100)))
+        self._pop_master_strength.setAccessibleName(T("マスター強度"))
+        self._pop_master_value = QLabel(f"{self._pop_master_strength.value()}%")
+        self._pop_master_value.setMinimumWidth(44)
+        self._pop_master_strength.valueChanged.connect(self._set_reactive_master)
+        master_row.addWidget(self._pop_master_strength, 1)
+        master_row.addWidget(self._pop_master_value)
+        effects_layout.addLayout(master_row)
+        bulk_row = QHBoxLayout()
+        self._pop_all_effects_on = QPushButton(T("全てON"))
+        self._pop_all_effects_on.clicked.connect(lambda: self._set_pop_all_effects(True))
+        self._pop_all_effects_off = QPushButton(T("全てOFF"))
+        self._pop_all_effects_off.clicked.connect(lambda: self._set_pop_all_effects(False))
+        bulk_row.addWidget(self._pop_all_effects_on)
+        bulk_row.addWidget(self._pop_all_effects_off)
+        bulk_row.addStretch(1)
+        effects_layout.addLayout(bulk_row)
+        order_row = QHBoxLayout()
+        order_row.addWidget(QLabel(T("エフェクトの掛け方")))
+        self._pop_effect_order_mode = QComboBox()
+        self._pop_effect_order_mode.addItem(T("全部同時"), "all")
+        self._pop_effect_order_mode.addItem(T("順番に切り替え"), "sequence")
+        order_mode = str(self._audio_cfg("ss_effect_order_mode", "all"))
+        self._pop_effect_order_mode.setCurrentIndex(
+            1 if order_mode == "sequence" else 0)
+        self._pop_effect_order_mode.currentIndexChanged.connect(
+            lambda _index: self._save_hmv_option(
+                "ss_effect_order_mode", self._pop_effect_order_mode.currentData()))
+        order_row.addWidget(self._pop_effect_order_mode, 1)
+        effects_layout.addLayout(order_row)
+        config = self._hmv_effect_config()
+        self._hmv_effect_controls = {}
+        self._pop_effect_grid = EffectGrid(effects_box, columns=2)
+        for spec in EFFECT_SPECS:
+            setting = get_effect_setting(config, spec.key)
+            control = EffectControl(spec, enabled=setting.enabled, strength=setting.strength)
+            control.strength_slider.setToolTip("")
+            control.state_changed.connect(
+                lambda state, key=spec.key: self._on_effect_control_changed(key, state))
+            self._hmv_effect_controls[spec.key] = control
+            self._pop_effect_grid.add_control(control)
+        effects_layout.addWidget(self._pop_effect_grid)
+        root.addWidget(effects_box)
+
         hint = QLabel(T("※ ホットキー: [ ] = BGM ±5%, { } = 音声 ±5%"))
         hint.setStyleSheet(f"color:{PAL['fg3']};font-size:8pt;")
         # [v2.32.3] 英語訳が最も長く、固定幅では末尾が切れる。折り返しを許可。
@@ -8540,6 +10668,23 @@ class FullViewer(QDialog):
         root.addWidget(hint)
 
         self._vol_popup = popup
+
+    def _set_pop_all_effects(self, enabled: bool):
+        config = self._hmv_effect_config()
+        mw = self.parent()
+        for spec in EFFECT_SPECS:
+            setting = set_effect_setting(config, spec.key, enabled)
+            if mw is not None and hasattr(mw, "_cfg"):
+                mw._cfg[spec.config_key] = setting.enabled
+                mw._cfg[f"{spec.config_key}_strength"] = setting.strength
+            self._pop_effect_grid.controls[spec.key].set_enabled(setting.enabled, emit=False)
+        if mw is not None and hasattr(mw, "_cfg"):
+            try:
+                save_cfg(mw._cfg)
+            except Exception:
+                pass
+        if HAS_HMV_ANALYSIS and self._anim_state is None:
+            self._hmv_render_snapshot(self._hmv_audio_snapshot(), dt_ms=0.0)
 
     def _beat_interval_ms(self) -> int | None:
         """BGM の BPM と拍数から送り間隔 (ms) を計算。
@@ -8575,9 +10720,53 @@ class FullViewer(QDialog):
         拍同期（BGM）/ 波形同期中はフレーム数が基準でないので再適用しない。"""
         if self._wavesync_active:
             return
+        if HAS_HMV_ANALYSIS:
+            self._configure_hmv_slide_scheduler()
         if self._ss_job and self._ss_job.isActive():
-            if self._beat_interval_ms() is None:
-                self._ss_job.start(max(16, int(self._ss_spin.value() * 1000 / 60)))
+            if self._beat_interval_ms() is None or HAS_HMV_ANALYSIS:
+                self._ss_job.start(self._current_ss_interval_ms())
+
+    def _sync_hmv_slide_plan(self):
+        paths = tuple(self._paths)
+        if self._hmv_slide_engine.plan.paths == paths:
+            return
+        sources = tuple(
+            SlideSource(path, metadata=META.peek(path) or {},
+                        safety=image_safety(path, META.peek(path)))
+            for path in paths
+        )
+        generation = self._hmv_slide_engine.plan.generation + 1
+        self._hmv_slide_engine.set_plan(SlidePlan(sources, generation=generation))
+
+    def _configure_hmv_slide_scheduler(self):
+        self._sync_hmv_slide_plan()
+        beat = max(1, int(self._audio_cfg("ss_bgm_beat", 4)) or 4)
+        mode = SyncMode.TIMER
+        beat_every = 1
+        if self._music_on and self._wavesync_enabled():
+            mode = SyncMode.BAR if beat == 4 else SyncMode.BEAT
+            beat_every = 1 if mode is SyncMode.BAR else beat
+        interval = self._beat_interval_ms()
+        if interval is None:
+            interval = max(16, int(self._ss_spin.value() * 1000 / 60))
+        self._hmv_slide_engine.scheduler.configure(
+            mode=mode, interval_ms=interval, beat_every=beat_every, bar_every=1)
+
+    def _hmv_slide_step(self):
+        if self._fx_view_mode:
+            return
+        if not HAS_HMV_ANALYSIS:
+            self._next()
+            return
+        if self._hmv_paused or self._hmv_filter_pending():
+            return
+        snapshot = self._hmv_audio_snapshot() if self._music_on else None
+        event = self._hmv_slide_engine.scheduler.update(snapshot)
+        if event is not None:
+            if event.direction is SlideDirection.NEXT:
+                self._next()
+            else:
+                self._prev()
 
     # ── 波形同期（実ビート時刻追従） v2.33 ───────────────────────────────
     def _wavesync_enabled(self) -> bool:
@@ -8591,9 +10780,219 @@ class FullViewer(QDialog):
         bt = self._beat_times
         self._beat_slide_times = [bt[i] for i in range(0, len(bt), beat)] if bt else []
 
+    def _retire_hmv_analysis_worker(self):
+        worker = self._hmv_analysis_worker
+        if worker is None:
+            return
+        self._hmv_analysis_worker = None
+        worker.cancel()
+        for signal, slot in (
+                (worker.progress_ready, self._on_hmv_analysis_progress),
+                (worker.partial_ready, self._on_hmv_analysis_partial_ready),
+                (worker.finished_ok, self._on_hmv_analysis_ready),
+                (worker.failed, self._on_hmv_analysis_failed),
+                (worker.cancelled, self._on_hmv_analysis_cancelled)):
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        if worker.isRunning() and not worker.wait(2000):
+            _retain_detached_worker(worker)
+        else:
+            worker.deleteLater()
+
+    @staticmethod
+    def _hmv_analysis_identity(path: str) -> tuple[int, int] | None:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return int(stat.st_size), int(stat.st_mtime_ns)
+
+    @staticmethod
+    def _hmv_analysis_covers(result, position_ms: int, lookahead_ms: int = 30_000) -> bool:
+        if result is None:
+            return False
+        seconds = max(0.0, position_ms / 1000.0)
+        duration_ms = max(0, int(getattr(result, "duration_ms", 0) or 0))
+        required_end_ms = position_ms + lookahead_ms
+        if duration_ms:
+            required_end_ms = min(required_end_ms, duration_ms)
+        required_end = required_end_ms / 1000.0
+        frame_times = getattr(result, "frame_times", None)
+        if frame_times is not None and len(frame_times):
+            frame_dt = (float(frame_times[-1] - frame_times[-2])
+                        if len(frame_times) > 1 else 0.02)
+            if float(frame_times[-1]) + frame_dt + 1e-6 < required_end:
+                return False
+        return any(start <= seconds + 1e-6 and end + 1e-6 >= required_end
+                   for start, end in getattr(result, "analyzed_ranges", ()))
+
+    def _request_hmv_analysis_priority(self, position_ms: int):
+        if not HAS_HMV_ANALYSIS or not self._music_on or not self._ss_running():
+            return
+        if not self._bgm_queue:
+            return
+        path = self._bgm_queue[self._bgm_idx]
+        result = self._hmv_analysis_result
+        if self._hmv_analysis_path == path and result is not None:
+            if bool(getattr(result, "complete", True)):
+                return
+            if FullViewer._hmv_analysis_covers(result, position_ms):
+                return
+        worker = self._hmv_analysis_worker
+        if worker is not None and worker.isRunning() and worker._path == path:
+            priority = int(worker._priority_position_ms)
+            if priority - 15_000 <= position_ms and position_ms + 30_000 <= priority + 120_000:
+                return
+        self._start_hmv_analysis(path, position_ms)
+
+    def _start_hmv_analysis(self, path: str, priority_position_ms: int | None = None):
+        if not HAS_HMV_ANALYSIS:
+            if self._hmv_init_progress.state("analysis").status != "completed":
+                self._hmv_complete_init_stage("analysis", "音声解析機能なし。タイマー同期")
+            return
+        worker = self._hmv_analysis_worker
+        if worker is not None and worker.isRunning() and worker._path == path:
+            if priority_position_ms is None:
+                return
+            if abs(int(worker._priority_position_ms) - int(priority_position_ms)) < 15_000:
+                return
+        cached_entry = self._hmv_analysis_cache.get(path)
+        identity = self._hmv_analysis_identity(path)
+        cached = cached_entry[1] if cached_entry is not None else None
+        if cached is not None and cached_entry[0] == identity:
+            if self._hmv_init_progress.state("analysis").status == "failed":
+                self._hmv_init_progress.begin("analysis", 100, "FFT・拍・セクションを解析")
+            self._hmv_analysis_cache.move_to_end(path)
+            self._accept_hmv_analysis(path, cached)
+            return
+        if cached_entry is not None:
+            self._hmv_analysis_cache.pop(path, None)
+        previous_result = (self._hmv_analysis_result
+                           if self._hmv_analysis_path == path else None)
+        self._retire_hmv_analysis_worker()
+        self._hmv_analysis_result = previous_result
+        self._hmv_analysis_path = path
+        self._hmv_director.reset()
+        self._hmv_event_cursor_ms = 0
+        self._hmv_last_snapshot_position = 0
+        if self._hmv_init_progress.state("analysis").status in {"pending", "failed"}:
+            self._hmv_init_progress.begin("analysis", 100, "FFT・拍・セクションを解析")
+        if self._hmv_init_progress.state("analysis").status != "completed":
+            self._hmv_show_init_update("analysis", 0, 100, "音声解析を準備")
+        player = getattr(self, "_bgm_player", None)
+        if priority_position_ms is None:
+            priority_position_ms = max(0, int(player.position())) if player is not None else 0
+        priority_position_ms = max(0, int(priority_position_ms))
+        worker = _HmvAnalysisWorker(path, self, priority_position_ms)
+        worker.progress_ready.connect(self._on_hmv_analysis_progress)
+        worker.partial_ready.connect(self._on_hmv_analysis_partial_ready)
+        worker.finished_ok.connect(self._on_hmv_analysis_ready)
+        worker.failed.connect(self._on_hmv_analysis_failed)
+        worker.cancelled.connect(self._on_hmv_analysis_cancelled)
+        self._hmv_analysis_worker = worker
+        worker.start()
+
+    def _on_hmv_analysis_progress(self, payload):
+        worker = self.sender()
+        if worker is not self._hmv_analysis_worker:
+            return
+        stage, fraction, message = payload
+        if self._hmv_init_progress.state("analysis").status == "completed":
+            return
+        self._hmv_show_init_update("analysis", fraction * 100.0, 100.0,
+                                   f"{stage}: {message}" if message else stage)
+
+    def _accept_hmv_analysis(self, path: str, result, partial: bool = False):
+        current = self._bgm_queue[self._bgm_idx] if self._bgm_queue else ""
+        if path != current:
+            return
+        complete = not partial and bool(getattr(result, "complete", True))
+        self._hmv_analysis_result = result
+        self._hmv_analysis_path = path
+        if complete:
+            identity = self._hmv_analysis_identity(path)
+            if identity is not None:
+                self._hmv_analysis_cache[path] = (identity, result)
+                self._hmv_analysis_cache.move_to_end(path)
+            while len(self._hmv_analysis_cache) > 4:
+                self._hmv_analysis_cache.popitem(last=False)
+        self._beat_times = [float(value) for value in result.beat_times]
+        self._recompute_slide_times()
+        if complete and not self._wavesync_enabled() and float(result.bpm) > 0.0:
+            detected_bpm = max(30, min(300, int(round(float(result.bpm)))))
+            mw = self.parent()
+            if mw is not None and hasattr(mw, "_cfg"):
+                mw._cfg["ss_bgm_bpm"] = detected_bpm
+                try:
+                    save_cfg(mw._cfg)
+                except Exception:
+                    pass
+        self._reset_reactive_frame()
+        self._hmv_director.reset()
+        player = getattr(self, "_bgm_player", None)
+        media_position = int(player.position()) if player is not None else 0
+        position = max(0, media_position + self._reactive_offset_ms())
+        self._hmv_event_cursor_ms = position
+        self._hmv_last_snapshot_position = position
+        self._hmv_last_tick_ms = None
+        if self._hmv_init_progress.state("analysis").status != "completed":
+            if complete:
+                self._hmv_show_init_update("analysis", 100, 100, "音声解析完了")
+                self._hmv_complete_init_stage("analysis", "音声解析完了")
+            elif FullViewer._hmv_analysis_covers(result, position):
+                self._hmv_complete_init_stage(
+                    "analysis", "優先範囲の音声解析完了。再生開始可能",
+                )
+        if getattr(self, "_fx_view_mode", False):
+            self._sync_fx_view_controls()
+        self._sync_reactive_timer()
+        if self._wavesync_enabled() and self._ss_running():
+            self._start_beat_sync()
+        elif self._ss_running():
+            self._resync_ss()
+
+    def _on_hmv_analysis_partial_ready(self, path: str, result):
+        if self.sender() is not self._hmv_analysis_worker:
+            return
+        self._accept_hmv_analysis(path, result, partial=True)
+
+    def _on_hmv_analysis_ready(self, path: str, result):
+        if self.sender() is not self._hmv_analysis_worker:
+            return
+        self._hmv_analysis_worker = None
+        self._accept_hmv_analysis(path, result)
+        self.sender().deleteLater()
+
+    def _on_hmv_analysis_failed(self, path: str, message: str):
+        if self.sender() is not self._hmv_analysis_worker:
+            return
+        self._hmv_analysis_worker = None
+        if self._hmv_analysis_path == path and self._hmv_analysis_result is not None:
+            self._set_hmv_status("音声解析を継続できません。既存の解析結果で再生中")
+        else:
+            self._hmv_fail_init_stage("analysis", f"音声解析失敗: {message}")
+        self._sync_reactive_timer()
+        if self._ss_running():
+            self._resync_ss()
+        self.sender().deleteLater()
+
+    def _on_hmv_analysis_cancelled(self, _path: str):
+        if self.sender() is self._hmv_analysis_worker:
+            self._hmv_analysis_worker = None
+        self.sender().deleteLater()
+
     def _kick_beat_detect(self):
         """現 BGM 曲のビート列を裏スレッドで検出開始。"""
-        if not HAS_LIBROSA or not self._bgm_queue or self._bgm_player is None:
+        if not self._bgm_queue or self._bgm_player is None:
+            if self._hmv_init_progress.state("analysis").status != "completed":
+                self._hmv_complete_init_stage("analysis", "BGMなし。タイマー同期")
+            return
+        if HAS_HMV_ANALYSIS:
+            self._start_hmv_analysis(self._bgm_queue[self._bgm_idx])
+            return
+        if not HAS_LIBROSA:
             return
         path = self._bgm_queue[self._bgm_idx]
         w0 = self._beat_worker
@@ -8635,10 +11034,8 @@ class FullViewer(QDialog):
                 signal.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
-        if worker.isRunning():
-            worker.setParent(None)
-            _DETACHED_HMV_WORKERS.add(worker)
-            worker.finished.connect(lambda: _DETACHED_HMV_WORKERS.discard(worker))
+        if worker.isRunning() and not worker.wait(2000):
+            _retain_detached_worker(worker)
         else:
             worker.deleteLater()
 
@@ -8696,50 +11093,71 @@ class FullViewer(QDialog):
 
     def _stop_beat_sync(self):
         self._wavesync_active = False
+        self._beat_slide_due_s = None
         self._beat_sync_timer.stop()
 
-    def _schedule_next_beat_slide(self):
+    def _schedule_next_beat_slide(self, after_s: float | None = None):
         """再生位置に対し次の送り時刻まで one-shot タイマーを張る。"""
         if self._hmv_paused or not self._wavesync_active or not self._beat_slide_times:
             return
         if self._bgm_player is None:
             return
-        try:
-            pos_ms = int(self._bgm_player.position())
-        except Exception:
-            return
-        if pos_ms < 0:
-            pos_ms = 0
-        pos_s = pos_ms / 1000.0
+        pos_s = self._bgm_position_ms() / 1000.0
+        if after_s is not None:
+            pos_s = max(pos_s, after_s)
         import bisect
         i = bisect.bisect_right(self._beat_slide_times, pos_s)
         if i >= len(self._beat_slide_times):
+            self._beat_slide_due_s = None
             return  # 曲末尾 → EndOfMedia で次曲へ
         next_t = self._beat_slide_times[i]
-        try:
-            rate = float(self._audio_cfg("ss_bgm_speed", 1.0)) or 1.0
-        except (TypeError, ValueError):
-            rate = 1.0
+        rate = max(0.25, float(getattr(self, "_bgm_clock_rate", 1.0)))
         delay = int(round((next_t - pos_s) * 1000 / rate))
+        self._beat_slide_due_s = next_t
         self._beat_sync_timer.start(max(0, delay))
+        self._mark_hmv_playback_started()
 
     def _on_beat_slide(self):
+        if getattr(self, "_fx_view_mode", False):
+            return
         if self._hmv_paused or not self._wavesync_active:
             return
+        due_s = getattr(self, "_beat_slide_due_s", None)
+        pos_s = self._bgm_position_ms() / 1000.0
+        if due_s is not None and pos_s + 0.002 < due_s:
+            self._schedule_next_beat_slide()
+            return
+        self._beat_slide_due_s = None
         self._next()
-        self._schedule_next_beat_slide()
+        self._schedule_next_beat_slide(after_s=due_s)
 
     def _on_bgm_playback_state(self, state):
         """再生状態に応じてリアクティブ描画と波形同期を再開・停止する。"""
         self._sync_reactive_timer()
-        if not self._wavesync_active:
-            return
         if state == QMediaPlayer.PlaybackState.PlayingState:
-            self._schedule_next_beat_slide()
-        else:
-            self._beat_sync_timer.stop()
+            self._bgm_clock_position_ms = max(0, int(self._bgm_player.position()))
+            self._bgm_clock_monotonic = time.perf_counter()
+            self._bgm_clock_rate = max(0.25, float(self._bgm_player.playbackRate()))
+            self._bgm_clock_playing = True
+            if self._ss_running():
+                self._mark_hmv_playback_started()
+                if self._wavesync_active:
+                    self._schedule_next_beat_slide()
+                elif HAS_HMV_ANALYSIS:
+                    self._configure_hmv_slide_scheduler()
+                    if self._ss_job is not None and not self._ss_job.isActive():
+                        self._ss_job.start(self._current_ss_interval_ms())
+            return
+        self._bgm_clock_playing = False
+        self._beat_sync_timer.stop()
+        if (self._hmv_paused or not self._music_on) and self._ss_job is not None:
+            self._ss_job.stop()
 
     def _toggle_ss(self):
+        if self._fx_view_mode:
+            self._fx_view_btn.setChecked(False)
+            self._start_ss()
+            return
         import time as _t
         _now = _t.monotonic()
         if _now - getattr(self, "_last_ss_toggle", 0.0) < 0.30:
@@ -8758,10 +11176,15 @@ class FullViewer(QDialog):
         if self._ss_job is not None:
             self._ss_job.stop()
         self._pause_audio_playback()
+        self._sync_reactive_timer()
+        self._sync_hmv_source_visibility()
         self._update_hmv_buttons()
 
     def _stop_ss(self):
         self._hmv_paused = False
+        if self._hmv_start_pending:
+            self._hmv_start_pending = False
+            self._cancel_hmv_playlist()
         if self._ss_job is not None:
             self._ss_job.stop()
         self._stop_beat_sync()
@@ -8772,8 +11195,6 @@ class FullViewer(QDialog):
                     player.setPosition(0)
                 except Exception:
                     pass
-        self._bgm_idx = 0
-        self._voice_idx = 0
         self._idx = 0
         self._zoom = 1.0
         self._at_end = False
@@ -8790,17 +11211,38 @@ class FullViewer(QDialog):
         self._update_hmv_buttons()
 
     def _current_ss_interval_ms(self) -> int:
+        if HAS_HMV_ANALYSIS:
+            return self._REACTIVE_INTERVAL
         beat_ms = self._beat_interval_ms()
         if beat_ms is not None:
             return beat_ms
         return max(16, int(self._ss_spin.value() * 1000 / 60))
 
     def _start_ss(self):
+        if self._hmv_start_pending:
+            return
+        if not self._hmv_init_started:
+            self._begin_hmv_initialization()
+        if self._hmv_filter_active() and not self._hmv_playlist_applied:
+            self._hmv_start_pending = True
+            if not self._apply_hmv_playlist(
+                    show_image=False, keep_current=True, show_when_ready=True):
+                self._fallback_hmv_filters(show_image=False)
+            return
         if self._hmv_filter_pending():
+            self._hmv_start_pending = True
             self._show_hmv_waiting()
             return
+        self._manual_view_override = False
+        if not self._hmv_random_cycle_initialized:
+            self._hmv_random_cycle_initialized = True
+            if not self._hmv_filter_active():
+                self._randomize_image_cycle()
+                if self._paths:
+                    self._show_image()
         if self._hmv_paused:
             self._hmv_paused = False
+            self._manual_view_override = False
             if self._music_on:
                 self._resume_audio_playback()
             if (self._wavesync_enabled() and self._music_on and self._beat_times
@@ -8810,12 +11252,18 @@ class FullViewer(QDialog):
             if self._wavesync_active:
                 self._schedule_next_beat_slide()
             elif self._ss_job is not None:
+                # pause 中の経過時間を旧 deadline へ持ち込まない。波形同期の
+                # one-shot timer 経路は変えず、TIMER 再開時だけ現在時刻へrebase。
+                if HAS_HMV_ANALYSIS:
+                    self._configure_hmv_slide_scheduler()
                 self._ss_job.start(self._current_ss_interval_ms())
+                self._mark_hmv_playback_started()
+                self._sync_reactive_timer()
             self._update_hmv_buttons()
             return
         if self._ss_job is None:
             self._ss_job = QTimer(self)
-            self._ss_job.timeout.connect(self._next)
+            self._ss_job.timeout.connect(self._hmv_slide_step)
         if self._music_on:
             self._start_audio_playback()
         reactive_enabled = getattr(self, "_reactive_enabled", None)
@@ -8827,7 +11275,13 @@ class FullViewer(QDialog):
                 self._update_hmv_buttons()
                 return
         self._stop_beat_sync()
+        if HAS_HMV_ANALYSIS:
+            self._configure_hmv_slide_scheduler()
         self._ss_job.start(self._current_ss_interval_ms())
+        self._mark_hmv_playback_started()
+        self._sync_reactive_timer()
+        if self._reactive_enabled() and not self._pix_item.pixmap().isNull():
+            self._hmv_prepare_image(self._cur_path, self._pix_item.pixmap())
         self._update_hmv_buttons()
 
     def _resync_ss(self):
@@ -8846,7 +11300,11 @@ class FullViewer(QDialog):
         self._stop_beat_sync()
         if self._ss_job is None:
             self._ss_job = QTimer(self)
-            self._ss_job.timeout.connect(self._next)
+            self._ss_job.timeout.connect(self._hmv_slide_step)
+        if HAS_HMV_ANALYSIS:
+            self._configure_hmv_slide_scheduler()
+            self._ss_job.start(self._current_ss_interval_ms())
+            return
         beat_ms = self._beat_interval_ms()
         interval = beat_ms if beat_ms is not None else max(16, int(self._ss_spin.value() * 1000 / 60))
         self._ss_job.start(interval)
@@ -9204,8 +11662,8 @@ class LoraTableModel(QAbstractTableModel):
 
 
 class LoraStatsWindow(QDialog):
-    _results_ready = Signal(list, int, int)  # (results, total_lora, total_imgs)
-    _thumb_loaded  = Signal(str, object)      # (fpath, PIL.Image) → UIスレッドで QPixmap 変換
+    _results_ready = Signal(list, int, int, int)  # (results, total_lora, total_imgs, generation)
+    _thumb_loaded  = Signal(str, object, int)      # (fpath, PIL.Image, generation) → UIで変換
 
     def __init__(self, parent, lora_folder: str):
         super().__init__(parent)
@@ -9222,8 +11680,11 @@ class LoraStatsWindow(QDialog):
         # [v2.05 FIX] T3: スレッド参照保持
         self._analysis_thread = None
         self._analysis_cancelled = False
+        self._analysis_generation = 0
         self._thumb_thread = None
         self._thumb_cancelled = False
+        self._thumb_cancel_event = None
+        self._thumb_generation = 0
         self._results_ready.connect(self._apply_results)
         self._thumb_loaded.connect(self._on_thumb_loaded)
         self._build_ui()
@@ -9242,6 +11703,7 @@ class LoraStatsWindow(QDialog):
         self._status_lbl = QLabel(T("分析中..."))
         self._status_lbl.setStyleSheet(f"color:{PAL['fg2']};")
         reload_btn = QPushButton(T("🔄 再分析")); reload_btn.clicked.connect(self._start_analysis)
+        self._reload_btn = reload_btn
         csv_btn    = QPushButton(T("💾 CSV出力")); csv_btn.clicked.connect(self._export_csv)
         self._max_btn = QPushButton("⬜")
         self._max_btn.setFixedSize(28, 28)
@@ -9355,21 +11817,34 @@ class LoraStatsWindow(QDialog):
     #  分析ワーカー
     # ────────────────────────────────────────────────────────────────────
     def _start_analysis(self):
+        if self._analysis_thread is not None and self._analysis_thread.is_alive():
+            self._reload_btn.setEnabled(False)
+            return
+        self._analysis_generation += 1
+        generation = self._analysis_generation
+        self._thumb_generation += 1
+        self._thumb_cancelled = True
+        if self._thumb_cancel_event is not None:
+            self._thumb_cancel_event.set()
+        self._reload_btn.setEnabled(False)
         self._status_lbl.setText(T("LoRAフォルダをスキャン中..."))
         self._all_data = []
         self._model.set_data([])
-        # [v2.05 FIX] T3: スレッド参照を保持
         self._analysis_cancelled = False
-        self._analysis_thread = threading.Thread(target=self._worker, daemon=True)
+        self._analysis_thread = threading.Thread(target=self._worker, args=(generation,), daemon=True)
         self._analysis_thread.start()
 
-    def _worker(self):
-        # [v2.05 FIX] T3: キャンセルチェック
-        if getattr(self, "_analysis_cancelled", False): return
+    def _analysis_is_current(self, generation: int) -> bool:
+        return (generation == self._analysis_generation
+                and not self._analysis_cancelled)
+
+    def _worker(self, generation: int):
+        if not self._analysis_is_current(generation): return
         lora_exts = {".safetensors",".ckpt",".pt",".bin",".pth"}
         lora_files = {}
         for root_d, _, fns in os.walk(self._lora_folder):
             for fn in fns:
+                if not self._analysis_is_current(generation): return
                 if os.path.splitext(fn.lower())[1] in lora_exts:
                     stem = os.path.splitext(fn)[0]
                     sn = stem.lower().replace(" ","").replace("_","").replace("-","")
@@ -9378,12 +11853,15 @@ class LoraStatsWindow(QDialog):
         meta_snap = META.snapshot()
         usage = {}; last_date = {}
         for p, m in meta_snap.items():
+            if not self._analysis_is_current(generation): return
             for ln in m.get("loras", []):
+                if not self._analysis_is_current(generation): return
                 k = ln.lower().replace(" ","").replace("_","").replace("-","")
                 matched = None
                 if k in lora_files: matched = k
                 else:
                     for sn in lora_files:
+                        if not self._analysis_is_current(generation): return
                         if k in sn or sn in k: matched = sn; break
                 if matched:
                     usage[matched] = usage.get(matched, 0) + 1
@@ -9394,6 +11872,7 @@ class LoraStatsWindow(QDialog):
         total = max(1, len(meta_snap))
         results = []
         for sn, (display, fpath) in lora_files.items():
+            if not self._analysis_is_current(generation): return
             cnt = usage.get(sn, 0)
             rate = cnt / total * 100
             ld = last_date.get(sn, "—")
@@ -9403,10 +11882,14 @@ class LoraStatsWindow(QDialog):
                 cdate = "—"
             results.append((display, fpath, cnt, rate, ld, sn, cdate))
 
-        self._results_ready.emit(results, len(lora_files), total)
+        self._results_ready.emit(results, len(lora_files), total, generation)
 
-    @Slot(list, int, int)
-    def _apply_results(self, results: list, total_lora: int, total_imgs: int):
+    @Slot(list, int, int, int)
+    def _apply_results(self, results: list, total_lora: int, total_imgs: int,
+                       generation: int):
+        if generation != self._analysis_generation or self._analysis_cancelled:
+            return
+        self._reload_btn.setEnabled(True)
         self._all_data = results
         unused = sum(1 for r in results if r[2] == 0)
         self._status_lbl.setText(
@@ -9420,7 +11903,7 @@ class LoraStatsWindow(QDialog):
             for r in range(self._proxy.rowCount()):
                 self._table.setRowHeight(r, LoraTableModel.THUMB_H)
         QTimer.singleShot(0, _fix)
-        self._load_thumbs_async()
+        self._load_thumbs_async(generation)
 
     # ────────────────────────────────────────────────────────────────────
     #  サムネイル非同期読み込み
@@ -9437,17 +11920,25 @@ class LoraStatsWindow(QDialog):
                 return candidate
         return None
 
-    def _load_thumbs_async(self):
+    def _load_thumbs_async(self, generation: int):
         """全LoRAのサムネをバックグラウンドスレッドで読み込み、
         シグナル経由でUIスレッドに渡す。
         QImage/QPixmap をスレッド内で生成してはいけないため、
         Pillow で読み込んだバイト列をシグナルで送り UIスレッドで変換する。"""
         data_snap = list(self._all_data)
+        if self._thumb_cancel_event is not None:
+            self._thumb_cancel_event.set()
+        self._thumb_generation += 1
+        thumb_generation = self._thumb_generation
+        cancelled = threading.Event()
+        self._thumb_cancel_event = cancelled
 
         def worker():
             h = LoraTableModel.THUMB_H
             w = LoraTableModel.THUMB_H + 20
             for row in data_snap:
+                if cancelled.is_set() or self._thumb_cancelled:
+                    return
                 fpath = row[1]
                 preview = self._find_preview(fpath)
                 if not preview:
@@ -9455,19 +11946,20 @@ class LoraStatsWindow(QDialog):
                 try:
                     pil_img = Image.open(preview).convert("RGBA")
                     pil_img.thumbnail((w, h), Image.LANCZOS)
-                    # PIL.Image をそのままシグナルで送る（object型）
-                    self._thumb_loaded.emit(fpath, pil_img)
+                    self._thumb_loaded.emit(fpath, pil_img, thumb_generation)
                 except Exception:
                     pass
 
-        # [v2.05 FIX] T3: サムネスレッド参照保持
         self._thumb_cancelled = False
         self._thumb_thread = threading.Thread(target=worker, daemon=True)
         self._thumb_thread.start()
 
-    @Slot(str, object)
-    def _on_thumb_loaded(self, fpath: str, pil_img):
+    @Slot(str, object, int)
+    def _on_thumb_loaded(self, fpath: str, pil_img, generation: int):
         """UIスレッドで PIL.Image → QPixmap に変換してモデルにセットする。"""
+        if (generation != self._thumb_generation or self._thumb_cancelled
+                or generation != self._analysis_generation):
+            return
         try:
             from PIL.ImageQt import ImageQt
             qimg = ImageQt(pil_img)
@@ -9487,7 +11979,11 @@ class LoraStatsWindow(QDialog):
     def closeEvent(self, event):
         """ダイアログ終了時にバックグラウンドスレッドをキャンセル。"""
         self._analysis_cancelled = True
+        self._analysis_generation += 1
         self._thumb_cancelled = True
+        self._thumb_generation += 1
+        if self._thumb_cancel_event is not None:
+            self._thumb_cancel_event.set()
         if self._analysis_thread is not None and self._analysis_thread.is_alive():
             self._analysis_thread.join(timeout=2.0)
         if self._thumb_thread is not None and self._thumb_thread.is_alive():
@@ -9701,6 +12197,7 @@ class LoraStatsWindow(QDialog):
 #  BPM 自動検出 (v2.30) — librosa 遅延 import + JSON キャッシュ
 # ══════════════════════════════════════════════════════════════════════════════
 BPM_CACHE_FILE = APP_DIR / "bpm_cache.json"
+BPM_DETECT_VERSION = 2
 _bpm_cache: dict | None = None
 _bpm_cache_lock = threading.Lock()
 
@@ -9733,10 +12230,8 @@ def _save_bpm_cache() -> None:
         pass
 
 
-def detect_bpm(path: str, sample_sec: int = 30, use_cache: bool = True) -> int | None:
-    """librosa で BPM を推定。先頭 sample_sec 秒だけ読む（89 分メドレーでも数秒）。
-    戻り値: 推定 BPM (int)、検出失敗 or librosa 無しなら None。
-    キャッシュは mtime + size が一致すれば再利用。"""
+def detect_bpm_details(path: str, sample_sec: int = 30,
+                       use_cache: bool = True) -> tuple[float, tuple[float, ...]] | None:
     if not HAS_LIBROSA:
         return None
     try:
@@ -9744,31 +12239,40 @@ def detect_bpm(path: str, sample_sec: int = 30, use_cache: bool = True) -> int |
     except OSError:
         return None
     with _bpm_cache_lock:
-        cache = _load_bpm_cache()
-        if use_cache:
-            ent = cache.get(path)
-            if ent and ent.get("mtime") == st.st_mtime and ent.get("size") == st.st_size:
-                try:
-                    return int(ent["bpm"])
-                except (TypeError, ValueError):
-                    pass
+        ent = _load_bpm_cache().get(path)
+        if (use_cache and ent and ent.get("version") == BPM_DETECT_VERSION
+                and ent.get("mtime_ns") == st.st_mtime_ns and ent.get("size") == st.st_size):
+            try:
+                bpm = float(ent["bpm"])
+                beats = tuple(float(value) for value in ent["beats"])
+                if 0.0 < bpm <= 300.0 and len(beats) >= 2:
+                    return bpm, beats
+            except (KeyError, TypeError, ValueError):
+                pass
     try:
         import librosa
         import numpy as np
         y, sr = librosa.load(path, sr=22050, mono=True, duration=sample_sec)
         if len(y) < sr:
             return None
-        tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
-        bpm = int(round(float(np.atleast_1d(tempo)[0])))
-        if bpm <= 0 or bpm > 300:
+        tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
+        bpm = float(np.atleast_1d(tempo)[0])
+        beats = tuple(float(value) for value in librosa.frames_to_time(beat_frames, sr=sr))
+        if not 0.0 < bpm <= 300.0 or len(beats) < 2:
             return None
     except Exception:
         return None
     with _bpm_cache_lock:
         cache = _load_bpm_cache()
-        cache[path] = {"mtime": st.st_mtime, "size": st.st_size, "bpm": bpm}
+        cache[path] = {"version": BPM_DETECT_VERSION, "mtime_ns": st.st_mtime_ns,
+                       "size": st.st_size, "bpm": bpm, "beats": beats}
         _save_bpm_cache()
-    return bpm
+    return bpm, beats
+
+
+def detect_bpm(path: str, sample_sec: int = 30, use_cache: bool = True) -> int | None:
+    result = detect_bpm_details(path, sample_sec, use_cache)
+    return int(round(result[0])) if result is not None else None
 
 
 class _BpmDetectWorker(QThread):
@@ -9827,6 +12331,40 @@ BEAT_CACHE_FILE = APP_DIR / "beat_cache.json"
 _beat_cache: dict | None = None
 _beat_cache_lock = threading.Lock()
 _DETACHED_HMV_WORKERS: set = set()
+
+
+def _disconnect_worker_signals(worker, names) -> None:
+    for name in names:
+        signal = getattr(worker, name, None)
+        if signal is None:
+            continue
+        try:
+            if worker.receivers(f"{name}()"):
+                signal.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+
+
+def _release_detached_worker(worker) -> None:
+    if worker not in _DETACHED_HMV_WORKERS:
+        return
+    _DETACHED_HMV_WORKERS.discard(worker)
+    if not worker.isRunning():
+        worker.deleteLater()
+
+
+def _retain_detached_worker(worker) -> None:
+    worker.setParent(None)
+    _DETACHED_HMV_WORKERS.add(worker)
+    worker.finished.connect(lambda w=worker: _release_detached_worker(w))
+
+
+def _release_click_prefetch_worker(loader, owner_ref) -> None:
+    owner = owner_ref()
+    if owner is not None:
+        owner._release_click_prefetch(loader)
+    _release_detached_worker(loader)
+
 
 def _load_beat_cache() -> dict:
     global _beat_cache
@@ -10045,6 +12583,130 @@ def detect_beats(path: str, use_cache: bool = True, sr: int = 22050,
     return beats if len(beats) >= 2 else None
 
 
+def _calibrate_hmv_result(path: str, result):
+    import numpy as np
+
+    reference = detect_bpm_details(path)
+    if reference is None:
+        return result
+    bpm, observed_beats = reference
+    if not observed_beats:
+        return result
+    if result.bpm <= 0.0 or abs(bpm - result.bpm) / result.bpm > 0.04:
+        return result
+    if (result.duration_ms > 180_000 or len(result.tempo_regions) > 1
+            or (result.beat_bpms.size
+                and float(np.ptp(result.beat_bpms)) / float(np.median(result.beat_bpms)) > 0.015)):
+        return result
+    import dataclasses
+    from hmv.audio import BeatRegion
+    period = 60.0 / bpm
+    origin = float(observed_beats[0])
+    duration = result.duration_ms / 1000.0
+    beat_times = np.arange(origin, duration, period, dtype=np.float64)
+    first_number = math.ceil(-origin / period)
+    timeline_beat_numbers = np.arange(first_number, first_number + beat_times.size, dtype=np.int64)
+    beat_bpms = np.full(beat_times.shape, bpm, dtype=np.float64)
+    tempo_regions = ((BeatRegion(
+        float(beat_times[0]), float(beat_times[-1]), bpm, origin, int(beat_times.size)),
+    ) if beat_times.size else ())
+    coordinates = (result.frame_times - origin) / period
+    frame_beat_numbers = np.floor(coordinates).astype(np.int64)
+    beat_phases = coordinates - frame_beat_numbers
+    bar_beats = frame_beat_numbers - result.bar_offset
+    events = tuple(
+        dataclasses.replace(
+            event,
+            beat_index=int(math.floor((event.position_ms / 1000.0 - origin) / period)),
+            bar_index=int(math.floor(((event.position_ms / 1000.0 - origin) / period
+                                      - result.bar_offset) / result.beats_per_bar)),
+        )
+        for event in result.events
+    )
+    return dataclasses.replace(
+        result,
+        bpm=bpm,
+        beat_origin_seconds=origin,
+        beat_times=beat_times,
+        beat_numbers=timeline_beat_numbers,
+        beat_bpms=beat_bpms,
+        tempo_regions=tempo_regions,
+        beat_index=frame_beat_numbers,
+        bar_index=np.floor(bar_beats / result.beats_per_bar).astype(np.int64),
+        beat_phase=beat_phases.astype(np.float32),
+        bar_phase=(bar_beats / result.beats_per_bar % 1.0).astype(np.float32),
+        events=events,
+    )
+
+
+class _HmvAnalysisWorker(QThread):
+    progress_ready = Signal(object)
+    partial_ready = Signal(str, object)
+    finished_ok = Signal(str, object)
+    failed = Signal(str, str)
+    cancelled = Signal(str)
+
+    def __init__(self, path: str, parent=None, priority_position_ms: int | None = None):
+        super().__init__(parent)
+        self._path = path
+        self._priority_position_ms = priority_position_ms
+        self._cancel_event = threading.Event()
+        self._progress = None
+
+    def cancel(self):
+        self._cancel_event.set()
+        analyzer = self._progress
+        if analyzer is not None:
+            analyzer.cancel()
+
+    def run(self):
+        QThread.currentThread().setPriority(QThread.Priority.LowPriority)
+        analyzer = AudioAnalysisEngine()
+        self._progress = analyzer
+
+        def report(update):
+            fraction = update.fraction
+            if update.stage == "features":
+                fraction *= 0.45
+            elif update.stage == "smoothing":
+                fraction = 0.45 + fraction * 0.15
+            elif update.stage == "beats":
+                fraction = 0.60 + fraction * 0.10
+            elif update.stage == "local_beats":
+                fraction = 0.70 + fraction * 0.08
+            elif update.stage == "partial_ready":
+                fraction = 0.78
+            elif update.stage == "sections":
+                fraction = 0.78 + fraction * 0.12
+            elif update.stage == "events":
+                fraction = 0.90 + fraction * 0.10
+            elif update.stage == "done":
+                fraction = 1.0
+            elif update.stage == "cache":
+                fraction = 1.0
+            self.progress_ready.emit((update.stage, fraction, update.message))
+
+        def deliver_partial(result):
+            self.partial_ready.emit(
+                self._path, _calibrate_hmv_result(self._path, result),
+            )
+
+        try:
+            result = _calibrate_hmv_result(self._path, analyzer.analyze(
+                self._path, report, self._cancel_event,
+                priority_position_ms=self._priority_position_ms,
+                result_callback=deliver_partial))
+        except AudioAnalysisCancelled:
+            self.cancelled.emit(self._path)
+        except AudioAnalysisError as exc:
+            self.failed.emit(self._path, str(exc))
+        except Exception as exc:
+            self.failed.emit(self._path, str(exc))
+        else:
+            if not self._cancel_event.is_set():
+                self.finished_ok.emit(self._path, result)
+
+
 class _BeatDetectWorker(QThread):
     """1曲のビートと音声特徴量を裏スレッドで解析する。"""
     finished_ok = Signal(str, list, object)
@@ -10076,45 +12738,57 @@ class _BeatDetectWorker(QThread):
 #  設定ダイアログ
 # ══════════════════════════════════════════════════════════════════════════════
 class HmvTagDialog(QDialog):
-    def __init__(self, parent, catalog: dict, selected: list[str]):
+    MAX_RESULTS = 80
+
+    def __init__(self, parent, catalog: dict | None, selected: list[str], recent=None):
         super().__init__(parent)
         self.setWindowTitle(T("HMV スライドタグ"))
-        self.resize(760, 640)
-        self._catalog = catalog
-        self._selected = set(selected)
+        self.resize(780, 660)
+        self._catalog = catalog or {category: [] for category in HMV_TAG_CATEGORIES}
+        self._catalog_ready = catalog is not None
+        self._catalog_keys = {
+            key for category in HMV_TAG_CATEGORIES
+            for _tag, _count, key in self._catalog.get(category, [])
+        }
+        self._recent = sanitize_hmv_keys(recent)[:30]
+        self._catalog_worker = None
         root = QVBoxLayout(self)
-        note = QLabel(T("プロンプトからタグを選びます。複数選択時は、同じタグの画像を3〜6枚のランダムな塊で表示します。"))
+        note = QLabel(T("タグを1行ずつ、またはカンマ区切りで入力します。例: tag:blue hair / lora:work_a / act:paizuri。複数タグは同じタグの画像を3〜6枚の塊で表示します。"))
         note.setWordWrap(True)
         root.addWidget(note)
         self._search = QLineEdit()
-        self._search.setPlaceholderText(T("タグを検索..."))
-        self._search.textChanged.connect(self._apply_search)
+        self._search.setPlaceholderText(T("タグを検索（候補は最大80件）..."))
         root.addWidget(self._search)
-        self._tree = QTreeWidget()
-        self._tree.setHeaderLabels([T("タグ（画像数）")])
-        self._tree.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        root.addWidget(self._tree, 1)
-        labels = {
-            "act": T("ACT"),
-            "lora": T("作品LoRA"),
-            "tag": T("キャラクター・一般タグ"),
-        }
-        for category in HMV_TAG_CATEGORIES:
-            entries = catalog.get(category, [])
-            if not entries:
-                continue
-            parent_item = QTreeWidgetItem([labels[category]])
-            parent_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self._tree.addTopLevelItem(parent_item)
-            for tag, count, key in entries:
-                item = QTreeWidgetItem([f"{tag}  ({count})"])
-                item.setData(0, Qt.ItemDataRole.UserRole, key)
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                              | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(0, Qt.CheckState.Checked if key in self._selected
-                                   else Qt.CheckState.Unchecked)
-                parent_item.addChild(item)
-            parent_item.setExpanded(True)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(lambda: self._apply_search(self._search.text()))
+        self._search.textChanged.connect(lambda _text: self._search_timer.start())
+        self._results = QListWidget()
+        self._results.setMaximumHeight(190)
+        self._results.itemClicked.connect(self._append_result)
+        self._results.itemActivated.connect(self._append_result)
+        root.addWidget(self._results, 1)
+        self._search_status = QLabel("")
+        self._search_status.setStyleSheet(f"color:{PAL['fg3']};")
+        root.addWidget(self._search_status)
+        selected_label = QLabel(T("選択タグ（入力）"))
+        root.addWidget(selected_label)
+        self._selected_edit = QPlainTextEdit()
+        self._selected_edit.setPlaceholderText(T("tag:blue hair\nlora:work_a\nact:paizuri"))
+        self._selected_edit.setPlainText("\n".join(sanitize_hmv_keys(selected)))
+        self._selected_edit.textChanged.connect(self._refresh_selection_status)
+        root.addWidget(self._selected_edit, 2)
+        self._selection_status = QLabel("")
+        self._selection_status.setStyleSheet(f"color:{PAL['fg3']};")
+        root.addWidget(self._selection_status)
+        recent_label = QLabel(T("最近使ったタグ（クリックで追加）"))
+        root.addWidget(recent_label)
+        self._recent_list = QListWidget()
+        self._recent_list.setMaximumHeight(125)
+        self._recent_list.itemClicked.connect(self._append_result)
+        self._recent_list.itemActivated.connect(self._append_result)
+        root.addWidget(self._recent_list)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                    | QDialogButtonBox.StandardButton.Cancel)
         clear_btn = QPushButton(T("選択をクリア"))
@@ -10123,35 +12797,88 @@ class HmvTagDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+        self._populate_recent()
+        self._refresh_selection_status()
+        self._apply_search("")
+
+    def done(self, result):
+        worker = self._catalog_worker
+        self._catalog_worker = None
+        if worker is not None:
+            worker.cancel()
+        super().done(result)
+
+    def _on_catalog_worker_finished(self):
+        if self.sender() is self._catalog_worker:
+            self._catalog_worker = None
+
+    def _populate_recent(self):
+        self._recent_list.clear()
+        for key in self._recent:
+            item = QListWidgetItem(key)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            self._recent_list.addItem(item)
+
+    def set_catalog(self, catalog: dict):
+        self._catalog = catalog
+        self._catalog_ready = True
+        self._catalog_keys = {
+            key for category in HMV_TAG_CATEGORIES
+            for _tag, _count, key in catalog.get(category, [])
+        }
+        self._refresh_selection_status()
+        self._apply_search(self._search.text())
+
+    def _append_result(self, item: QListWidgetItem):
+        key = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not key or key in self.selected_keys():
+            return
+        current = self._selected_edit.toPlainText().rstrip()
+        self._selected_edit.setPlainText((current + "\n" if current else "") + key)
+        cursor = self._selected_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self._selected_edit.setTextCursor(cursor)
 
     def _clear_selection(self):
-        for i in range(self._tree.topLevelItemCount()):
-            parent_item = self._tree.topLevelItem(i)
-            for j in range(parent_item.childCount()):
-                parent_item.child(j).setCheckState(0, Qt.CheckState.Unchecked)
+        self._selected_edit.clear()
 
     def _apply_search(self, text: str):
+        self._results.clear()
         query = norm_tag(text)
-        for i in range(self._tree.topLevelItemCount()):
-            parent_item = self._tree.topLevelItem(i)
-            category_match = query in norm_tag(parent_item.text(0))
-            visible = 0
-            for j in range(parent_item.childCount()):
-                child = parent_item.child(j)
-                show = not query or category_match or query in norm_tag(child.text(0))
-                child.setHidden(not show)
-                visible += int(show)
-            parent_item.setHidden(visible == 0)
+        if not query:
+            self._search_status.setText(T("検索語を入力してください。入力だけですぐに選択できます。"))
+            return
+        labels = {"act": T("ACT"), "lora": T("作品LoRA"), "tag": T("一般タグ")}
+        shown = 0
+        for category in HMV_TAG_CATEGORIES:
+            for tag, count, key in self._catalog.get(category, []):
+                if query not in norm_tag(tag) and query not in key:
+                    continue
+                item = QListWidgetItem(f"{tag}  ({count})  [{labels[category]}]")
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                self._results.addItem(item)
+                shown += 1
+                if shown >= self.MAX_RESULTS:
+                    break
+            if shown >= self.MAX_RESULTS:
+                break
+        self._search_status.setText(T("{0}件を表示（最大{1}件）").format(shown, self.MAX_RESULTS))
 
     def selected_keys(self) -> list[str]:
-        selected: list[str] = []
-        for i in range(self._tree.topLevelItemCount()):
-            parent_item = self._tree.topLevelItem(i)
-            for j in range(parent_item.childCount()):
-                item = parent_item.child(j)
-                if item.checkState(0) == Qt.CheckState.Checked:
-                    selected.append(str(item.data(0, Qt.ItemDataRole.UserRole)))
-        return selected
+        return hmv_keys_from_text(self._selected_edit.toPlainText())
+
+    def unknown_keys(self) -> list[str]:
+        if not self._catalog_ready:
+            return []
+        return [key for key in self.selected_keys() if key not in self._catalog_keys]
+
+    def _refresh_selection_status(self):
+        keys = self.selected_keys()
+        if self._catalog_ready:
+            unknown = len(self.unknown_keys())
+            self._selection_status.setText(T("選択中: {0}タグ（未登録: {1}）").format(len(keys), unknown))
+        else:
+            self._selection_status.setText(T("選択中: {0}タグ（タグ候補を読込中）").format(len(keys)))
 
 
 class SettingsDialog(QDialog):
@@ -10253,19 +12980,52 @@ class SettingsDialog(QDialog):
         self._ss_anim_ms.setSpecialValueText(T("即時（アニメなし）"))
         self._ss_anim_ms.setValue(int(self._cfg.get("ss_anim_ms", 350)))
         fg.addRow(T("長さ:"), self._ss_anim_ms)
-        # [v2.35.3] パルスのドクン回数（1/2/3拍）。既定 1 拍。
-        self._ss_anim_pulse_beats = QComboBox()
-        for _n, _lab in ((1, T("1拍（ドクン1回）")), (2, T("2拍（ドクン2回）")),
-                         (3, T("3拍（ドクン3回）"))):
-            self._ss_anim_pulse_beats.addItem(_lab, _n)
-        try:
-            _pb = int(self._cfg.get("ss_anim_pulse_beats", 1))
-        except (TypeError, ValueError):
-            _pb = 1
-        _pi = self._ss_anim_pulse_beats.findData(max(1, min(3, _pb)))
-        if _pi >= 0:
-            self._ss_anim_pulse_beats.setCurrentIndex(_pi)
-        fg.addRow(T("パルス拍数（ドクン回数）:"), self._ss_anim_pulse_beats)
+        self._ss_anim_sync_mode = QComboBox()
+        for _code, _label in (
+                ("normal", T("通常の長さ")),
+                ("short", T("波形同期中は短縮（最大80ms）")),
+                ("off", T("波形同期中はアニメなし"))):
+            self._ss_anim_sync_mode.addItem(_label, _code)
+        _sync_mode = str(self._cfg.get("ss_anim_sync_mode", "short"))
+        _sync_index = self._ss_anim_sync_mode.findData(_sync_mode)
+        self._ss_anim_sync_mode.setCurrentIndex(_sync_index if _sync_index >= 0 else 1)
+        self._ss_anim_sync_mode.setToolTip(
+            T("波形同期ONの送りだけに適用されます。視覚的な切り替わり遅延を抑えます。"))
+        fg.addRow(T("波形同期時の遷移:"), self._ss_anim_sync_mode)
+        self._ss_anim_every_beat = AnimatedToggle(T("切り替え以外の拍でもパルス"))
+        self._ss_anim_every_beat.setChecked(bool(self._cfg.get("ss_anim_every_beat", True)))
+        fg.addRow(self._ss_anim_every_beat)
+        self._ss_anim_pulse_origin = QComboBox()
+        for _code, _label in (("center", T("中央")), ("top", T("上")),
+                              ("bottom", T("下")), ("left", T("左")), ("right", T("右"))):
+            self._ss_anim_pulse_origin.addItem(_label, _code)
+        _origin = normalize_pulse_origin(self._cfg.get("ss_anim_pulse_origin", "center"))
+        self._ss_anim_pulse_origin.setCurrentIndex(
+            self._ss_anim_pulse_origin.findData(_origin))
+        fg.addRow(T("パルスの拡大起点:"), self._ss_anim_pulse_origin)
+        self._fx_renderer = QComboBox()
+        for _code, _label in (
+                ("auto", T("自動（GPU優先）")),
+                ("gpu", T("GPU（シェーダー）")),
+                ("cpu", T("CPU（従来描画）"))):
+            self._fx_renderer.addItem(_label, _code)
+        _renderer_index = self._fx_renderer.findData(
+            str(self._cfg.get("fx_renderer", "auto")))
+        self._fx_renderer.setCurrentIndex(
+            _renderer_index if _renderer_index >= 0 else 0)
+        fg.addRow(T("エフェクト描画:"), self._fx_renderer)
+        self._fx_quality = QComboBox()
+        for _code, _label in (
+                ("auto", T("自動（負荷で調整）")),
+                ("high", T("高（最高画質）")),
+                ("medium", T("中（軽量化）")),
+                ("low", T("低（最軽量）"))):
+            self._fx_quality.addItem(_label, _code)
+        _quality_index = self._fx_quality.findData(
+            str(self._cfg.get("fx_quality", "auto")))
+        self._fx_quality.setCurrentIndex(
+            _quality_index if _quality_index >= 0 else 0)
+        fg.addRow(T("エフェクト品質:"), self._fx_quality)
         l1.addWidget(grp1b)
         l1.addStretch()
         tabs.addTab(t1, "FullViewer")
@@ -10359,7 +13119,9 @@ class SettingsDialog(QDialog):
             self._ss_bgm_bpm_result.setStyleSheet(f"color:{PAL['fg3']};font-size:8pt;")
             if not HAS_LIBROSA:
                 self._ss_bgm_auto_btn.setEnabled(False)
-                self._ss_bgm_auto_btn.setToolTip(T("librosa が未導入のため自動検出は無効です"))
+                self._ss_bgm_auto_btn.setToolTip(
+                    T("librosa が未導入のため自動検出は無効です")
+                    + (f"\n{LIBROSA_IMPORT_ERROR}" if LIBROSA_IMPORT_ERROR else ""))
             else:
                 self._ss_bgm_auto_btn.setToolTip(T("BGMフォルダ内の全曲を解析して中央値 BPM を設定"))
             bpm_row = QHBoxLayout()
@@ -10380,50 +13142,67 @@ class SettingsDialog(QDialog):
             self._ss_bgm_wavesync = QCheckBox(T("波形同期（実ビートに合わせる）"))
             self._ss_bgm_wavesync.setChecked(bool(self._cfg.get("ss_bgm_wavesync", False)))
             self._ss_bgm_wavesync.setToolTip(T("曲の実際のビート検出時刻に合わせてスライドします。上の送り拍数で間隔を選べ、BPM 固定値より優先されます。"))
-            if not HAS_LIBROSA:
+            if not (HAS_HMV_ANALYSIS or HAS_LIBROSA):
                 self._ss_bgm_wavesync.setEnabled(False)
-                self._ss_bgm_wavesync.setToolTip(T("librosa が未導入のため波形同期は無効です"))
+                detail = HMV_IMPORT_ERROR or LIBROSA_IMPORT_ERROR
+                self._ss_bgm_wavesync.setToolTip(
+                    T("音声解析機能が未導入のため波形同期は無効です")
+                    + (f"\n{detail}" if detail else ""))
             bgm_form.addRow(self._ss_bgm_wavesync)
             l6.addWidget(bgm_grp)
 
             reactive_grp = QGroupBox(T("音声リアクティブ効果（EDM）"))
             reactive_form = QFormLayout(reactive_grp)
-            self._ss_reactive_enabled = QCheckBox(T("音声に合わせて画像を変化"))
+            self._ss_reactive_enabled = AnimatedToggle(T("音声に合わせて画像を変化"))
             self._ss_reactive_enabled.setChecked(bool(self._cfg.get("ss_reactive_enabled", False)))
             self._ss_reactive_enabled.setToolTip(T("初回解析は曲全体を読みます。完了までは従来のスライド動作を継続します。"))
-            if not HAS_LIBROSA:
+            if not (HAS_HMV_ANALYSIS or HAS_LIBROSA):
                 self._ss_reactive_enabled.setEnabled(False)
-                self._ss_reactive_enabled.setToolTip(T("librosa が未導入のため音声リアクティブ効果は無効です"))
+                detail = HMV_IMPORT_ERROR or LIBROSA_IMPORT_ERROR
+                self._ss_reactive_enabled.setToolTip(
+                    T("音声解析機能が未導入のため音声リアクティブ効果は無効です")
+                    + (f"\n{detail}" if detail else ""))
             reactive_form.addRow(self._ss_reactive_enabled)
             self._ss_reactive_intensity = QSpinBox()
-            self._ss_reactive_intensity.setRange(0, 100)
+            self._ss_reactive_intensity.setRange(0, 200)
             self._ss_reactive_intensity.setSuffix(" %")
             self._ss_reactive_intensity.setValue(int(self._cfg.get("ss_reactive_intensity", 65)))
             reactive_form.addRow(T("効果の強さ:"), self._ss_reactive_intensity)
-            self._ss_reactive_edm = QCheckBox(T("EDM強化（拍ズーム・輪郭・波紋・粒子）"))
+            self._ss_effect_order_mode = QComboBox()
+            self._ss_effect_order_mode.addItem(T("全部同時"), "all")
+            self._ss_effect_order_mode.addItem(T("順番に切り替え"), "sequence")
+            _order_index = self._ss_effect_order_mode.findData(
+                str(self._cfg.get("ss_effect_order_mode", "all")))
+            self._ss_effect_order_mode.setCurrentIndex(_order_index if _order_index >= 0 else 0)
+            reactive_form.addRow(T("エフェクトの掛け方:"), self._ss_effect_order_mode)
+            self._ss_reactive_edm = AnimatedToggle(T("EDM強化（拍ズーム・輪郭・波紋・粒子）"))
             self._ss_reactive_edm.setChecked(bool(self._cfg.get("ss_reactive_edm", True)))
             reactive_form.addRow(self._ss_reactive_edm)
-            self._ss_reactive_boxes = {}
+            self._hmv_setting_controls = {}
             reactive_widget = QWidget()
-            reactive_grid = QGridLayout(reactive_widget)
-            reactive_grid.setContentsMargins(0, 0, 0, 0)
-            reactive_grid.setHorizontalSpacing(14)
-            reactive_grid.setVerticalSpacing(2)
-            reactive_options = (
-                ("ss_reactive_outline", "輪郭パルス", True),
-                ("ss_reactive_zoom", "拍ズーム", True),
-                ("ss_reactive_ripple", "波紋", True),
-                ("ss_reactive_glow", "発光", True),
-                ("ss_reactive_particles", "パーティクル", True),
-                ("ss_reactive_flash", "フラッシュ（点滅に注意）", False),
-            )
-            for i, (key, label, default) in enumerate(reactive_options):
-                cb = QCheckBox(T(label))
-                cb.setChecked(bool(self._cfg.get(key, default)))
-                reactive_grid.addWidget(cb, i // 2, i % 2)
-                self._ss_reactive_boxes[key] = cb
+            reactive_effects_layout = QVBoxLayout(reactive_widget)
+            reactive_effects_layout.setContentsMargins(0, 0, 0, 0)
+            reactive_effects_layout.setSpacing(3)
+            self._hmv_setting_grid = EffectGrid(reactive_widget, columns=2)
+            for spec in EFFECT_SPECS:
+                setting = get_effect_setting(self._cfg, spec.key)
+                control = EffectControl(spec, enabled=setting.enabled, strength=setting.strength)
+                self._hmv_setting_controls[spec.key] = control
+                self._hmv_setting_grid.add_control(control)
+            effects_bulk_row = QHBoxLayout()
+            self._hmv_setting_all_on = QPushButton(T("全てON"))
+            self._hmv_setting_all_on.clicked.connect(
+                lambda: self._hmv_setting_grid.set_all_enabled(True))
+            self._hmv_setting_all_off = QPushButton(T("全てOFF"))
+            self._hmv_setting_all_off.clicked.connect(
+                lambda: self._hmv_setting_grid.set_all_enabled(False))
+            effects_bulk_row.addWidget(self._hmv_setting_all_on)
+            effects_bulk_row.addWidget(self._hmv_setting_all_off)
+            effects_bulk_row.addStretch(1)
+            reactive_effects_layout.addLayout(effects_bulk_row)
+            reactive_effects_layout.addWidget(self._hmv_setting_grid)
             reactive_form.addRow(T("効果:"), reactive_widget)
-            self._ss_reactive_flash_safe = QCheckBox(T("フラッシュを抑える"))
+            self._ss_reactive_flash_safe = AnimatedToggle(T("フラッシュを抑える"))
             self._ss_reactive_flash_safe.setChecked(bool(self._cfg.get("ss_reactive_flash_safe", True)))
             reactive_form.addRow(self._ss_reactive_flash_safe)
             self._ss_reactive_offset_ms = QSpinBox()
@@ -10432,7 +13211,7 @@ class SettingsDialog(QDialog):
             self._ss_reactive_offset_ms.setSuffix(" ms")
             self._ss_reactive_offset_ms.setValue(int(self._cfg.get("ss_reactive_offset_ms", 0)))
             reactive_form.addRow(T("同期オフセット:"), self._ss_reactive_offset_ms)
-            reactive_note = QLabel(T("輪郭パルスはスライド切替のパルスとは別の効果です。"))
+            reactive_note = QLabel(T("各効果のON/OFFと0〜200%の強度を個別に設定できます。スライド切替中は効果の描画を止め、切り替え後に再開します。"))
             reactive_note.setWordWrap(True)
             reactive_note.setStyleSheet(f"color:{PAL['fg3']};font-size:8pt;")
             reactive_form.addRow(reactive_note)
@@ -10490,25 +13269,6 @@ class SettingsDialog(QDialog):
         cancel_btn = QPushButton(T("キャンセル")); cancel_btn.clicked.connect(self.reject)
         bf.addWidget(cancel_btn); bf.addWidget(ok_btn)
         root.addLayout(bf)
-        for spin in self.findChildren(QSpinBox) + self.findChildren(QDoubleSpinBox):
-            spin.installEventFilter(self)
-
-    def eventFilter(self, obj, event):
-        if (event.type() == QEvent.Type.Wheel
-                and isinstance(obj, (QSpinBox, QDoubleSpinBox))):
-            parent = obj.parentWidget()
-            scroll = None
-            while parent is not None:
-                if isinstance(parent, QScrollArea):
-                    scroll = parent
-                    break
-                parent = parent.parentWidget()
-            if scroll is not None:
-                bar = scroll.verticalScrollBar()
-                steps = int(event.angleDelta().y() / 120)
-                bar.setValue(bar.value() - steps * bar.singleStep() * 3)
-            return True
-        return super().eventFilter(obj, event)
 
     def _browse_lora(self):
         p = QFileDialog.getExistingDirectory(self, T("LoRAフォルダを選択"))
@@ -10536,7 +13296,7 @@ class SettingsDialog(QDialog):
             return  # 解析中は無視
         folder = self._ss_bgm_edit.text().strip()
         if not folder or not os.path.isdir(folder):
-            QMessageBox.warning(self, T("BPM 自動検出"), T("BGMフォルダが設定されていません"))
+            self._ss_bgm_bpm_result.setText(T("解析可能な音楽ファイルがありません"))
             return
         paths = []
         try:
@@ -10550,7 +13310,7 @@ class SettingsDialog(QDialog):
             QMessageBox.critical(self, T("BPM 自動検出"), str(e))
             return
         if not paths:
-            QMessageBox.information(self, T("BPM 自動検出"), T("解析可能な音楽ファイルがありません"))
+            self._ss_bgm_bpm_result.setText(T("解析可能な音楽ファイルがありません"))
             return
         self._ss_bgm_auto_btn.setEnabled(False)
         self._ss_bgm_bpm_result.setText(T("解析中 0/{0}...").format(len(paths)))
@@ -10561,6 +13321,8 @@ class SettingsDialog(QDialog):
         self._bpm_worker.start()
 
     def _on_bpm_progress(self, done: int, total: int, current_path: str):
+        if self.sender() is not self._bpm_worker:
+            return
         name = os.path.basename(current_path) if current_path else ""
         if name:
             self._ss_bgm_bpm_result.setText(
@@ -10569,6 +13331,8 @@ class SettingsDialog(QDialog):
             self._ss_bgm_bpm_result.setText(T("解析中 {0}/{1}...").format(done, total))
 
     def _on_bpm_done(self, bpms: list, median: int):
+        if self.sender() is not self._bpm_worker:
+            return
         self._ss_bgm_auto_btn.setEnabled(HAS_LIBROSA)
         self._ss_bgm_bpm_result.setText(
             T("中央値 {0} BPM / {1}曲検出").format(median, len(bpms)))
@@ -10576,16 +13340,34 @@ class SettingsDialog(QDialog):
         self._bpm_worker = None
 
     def _on_bpm_failed(self, msg: str):
+        if self.sender() is not self._bpm_worker:
+            return
         self._ss_bgm_auto_btn.setEnabled(HAS_LIBROSA)
         self._ss_bgm_bpm_result.setText(f"⚠ {msg}")
         self._bpm_worker = None
 
+    def _retire_bpm_worker(self):
+        worker = self._bpm_worker
+        if worker is None:
+            return
+        self._bpm_worker = None
+        worker.cancel()
+        for signal, slot in (
+                (worker.progress, self._on_bpm_progress),
+                (worker.finished_all, self._on_bpm_done),
+                (worker.failed, self._on_bpm_failed)):
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        worker.wait(3000)
+        if worker.isRunning():
+            _retain_detached_worker(worker)
+        else:
+            worker.deleteLater()
+
     def reject(self):
-        # [v2.30] キャンセル時も BPM ワーカを止める
-        if self._bpm_worker is not None and self._bpm_worker.isRunning():
-            self._bpm_worker.cancel()
-            self._bpm_worker.wait(3000)
-            self._bpm_worker = None
+        self._retire_bpm_worker()
         super().reject()
 
     def _clear_cache(self):
@@ -10593,18 +13375,14 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, T("完了"), T("サムネキャッシュを削除しました"))
 
     def _sync_anim_pool_enabled(self):
-        enabled = self._ss_anim_type.currentData() == "random"
-        self._ss_anim_pool_widget.setEnabled(enabled)
-        self._ss_anim_pool_label.setEnabled(enabled)
+        visible = self._ss_anim_type.currentData() == "random"
+        self._ss_anim_pool_widget.setVisible(visible)
+        self._ss_anim_pool_label.setVisible(visible)
         self._ss_anim_pool_widget.setToolTip(
             T("ランダム選択時のみ有効です。チェックした種類だけを使います。"))
 
     def _save(self):
-        # [v2.30] BPM 解析ワーカが動いていれば止めてから保存
-        if self._bpm_worker is not None and self._bpm_worker.isRunning():
-            self._bpm_worker.cancel()
-            self._bpm_worker.wait(3000)
-            self._bpm_worker = None
+        self._retire_bpm_worker()
         self._result_loop = "loop" if self._rb_loop.isChecked() else "stop"
         new_exts = [ext for ext, cb in self._ext_cbs.items() if cb.isChecked()]
         if not new_exts: new_exts = [".png"]
@@ -10624,8 +13402,9 @@ class SettingsDialog(QDialog):
             self._cfg["ss_reactive_enabled"] = bool(self._ss_reactive_enabled.isChecked())
             self._cfg["ss_reactive_intensity"] = int(self._ss_reactive_intensity.value())
             self._cfg["ss_reactive_edm"] = bool(self._ss_reactive_edm.isChecked())
-            for key, cb in self._ss_reactive_boxes.items():
-                self._cfg[key] = bool(cb.isChecked())
+            for key, control in self._hmv_setting_controls.items():
+                state = control.effect_state()
+                set_effect_setting(self._cfg, key, bool(state["enabled"]), int(state["strength"]))
             self._cfg["ss_reactive_flash_safe"] = bool(self._ss_reactive_flash_safe.isChecked())
             self._cfg["ss_reactive_offset_ms"] = int(self._ss_reactive_offset_ms.value())
             self._cfg["ss_voice_folder"] = self._ss_voice_edit.text().strip()
@@ -10635,6 +13414,19 @@ class SettingsDialog(QDialog):
             self._cfg["ss_anim_enabled"] = bool(self._ss_anim_enabled.isChecked())
             self._cfg["ss_anim_type"]    = str(self._ss_anim_type.currentData())
             self._cfg["ss_anim_ms"]      = int(self._ss_anim_ms.value())
+            if hasattr(self, "_ss_anim_sync_mode"):
+                self._cfg["ss_anim_sync_mode"] = str(self._ss_anim_sync_mode.currentData())
+            if hasattr(self, "_ss_anim_every_beat"):
+                self._cfg["ss_anim_every_beat"] = self._ss_anim_every_beat.isChecked()
+            if hasattr(self, "_ss_anim_pulse_origin"):
+                self._cfg["ss_anim_pulse_origin"] = normalize_pulse_origin(
+                    self._ss_anim_pulse_origin.currentData())
+            if hasattr(self, "_fx_renderer"):
+                self._cfg["fx_renderer"] = str(self._fx_renderer.currentData())
+            if hasattr(self, "_fx_quality"):
+                self._cfg["fx_quality"] = str(self._fx_quality.currentData())
+            if hasattr(self, "_ss_effect_order_mode"):
+                self._cfg["ss_effect_order_mode"] = str(self._ss_effect_order_mode.currentData())
         if hasattr(self, "_ss_anim_pool_boxes"):
             selected_pool = [
                 k for k in ANIM_KINDS if self._ss_anim_pool_boxes[k].isChecked()]
@@ -10644,8 +13436,6 @@ class SettingsDialog(QDialog):
                 self._ss_anim_pool_widget.setFocus()
                 return
             self._cfg["ss_anim_pool"] = selected_pool
-        if hasattr(self, "_ss_anim_pulse_beats"):
-            self._cfg["ss_anim_pulse_beats"] = int(self._ss_anim_pulse_beats.currentData())
         self.accept()
 
     def focus_lora_tab(self):
@@ -11407,6 +14197,10 @@ class MainWindow(QMainWindow):
         """Allow the main window to shrink all the way down when the user wants it."""
         return QSize(0, 0)
 
+    @property
+    def _favorites(self) -> list:
+        return self._cfg.setdefault("favorites", [])
+
     def __init__(self, initial_path: str = ""):
         super().__init__()
         self.setWindowTitle(APP_NAME)
@@ -11433,11 +14227,12 @@ class MainWindow(QMainWindow):
         self._cfg["logo_folder"] = str(get_logo_dir())
         self._all_paths: list = []
         self._filtered: list = []
+        # 安全分類除外前の検索結果。FullViewerで分類を切り替えるため保持する。
+        self._grid_source_paths: list = []
         self._sel_path: str | None = None
         self._cur_meta: dict = {}
         self._ratings = load_ratings()
         self._quality_cache = {}
-        self._favorites: list = self._cfg.get("favorites", [])
         self._fixed_folder = get_default_image_folder()
         self._cur_folder: str = self._fixed_folder
         self._full_viewer: FullViewer | None = None
@@ -11487,6 +14282,10 @@ class MainWindow(QMainWindow):
         self._worker_cleanup_timer = QTimer(self)
         self._worker_cleanup_timer.setInterval(100)
         self._worker_cleanup_timer.timeout.connect(self._cleanup_retired_workers)
+        self._preload_resume_timer = QTimer(self)
+        self._preload_resume_timer.setSingleShot(True)
+        self._preload_resume_timer.setInterval(500)
+        self._preload_resume_timer.timeout.connect(self._resume_preload_after_interaction)
 
         # フィルタデバウンスタイマー
         self._filter_timer = QTimer(self)
@@ -13270,7 +16069,7 @@ class MainWindow(QMainWindow):
         p = lbl.property("_preview_path")
         if not p:
             return
-        k = f"__prev__{p}"
+        k = _preview_mem_key(p)
         cached = _mem_get(k)
         if not cached:
             return
@@ -13508,7 +16307,9 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, e):
-        # 全ワーカーを引退（GCセーフ・wait()なし）
+        viewer = getattr(self, "_full_viewer", None)
+        if viewer is not None:
+            viewer.close()
         for w in [self._scan_worker, self._preload_worker,
                   self._filter_worker, self._tag_worker, self._model_worker,
                   self._dup_worker, self._quality_ai_worker, self._similar_worker]:
@@ -13516,6 +16317,24 @@ class MainWindow(QMainWindow):
         self._scan_worker = self._preload_worker = None
         self._filter_worker = self._tag_worker = self._model_worker = self._dup_worker = None
         self._quality_ai_worker = self._similar_worker = None
+        click_prefetch = getattr(self, "_click_prefetch", None)
+        if click_prefetch is not None:
+            self._retire_click_prefetch(click_prefetch)
+            self._click_prefetch = None
+
+        deadline = time.monotonic() + 3.0
+        for worker in self._old_workers[:]:
+            remaining = max(0, int((deadline - time.monotonic()) * 1000))
+            if worker.isRunning():
+                worker.wait(remaining)
+            if worker.isRunning():
+                _disconnect_worker_signals(worker, ("progress", "done", "failed", "finished"))
+                worker.blockSignals(False)
+                _retain_detached_worker(worker)
+            else:
+                worker.deleteLater()
+        self._old_workers.clear()
+        self._worker_cleanup_timer.stop()
 
         # メタキャッシュをディスクに永続化（v2.02）
         META.save_to_disk()
@@ -13611,6 +16430,20 @@ class MainWindow(QMainWindow):
         if not self._old_workers:
             self._worker_cleanup_timer.stop()
 
+    def _pause_preload_for_selection(self):
+        worker = getattr(self, "_preload_worker", None)
+        if worker is not None:
+            self._retire_worker(worker)
+            self._preload_worker = None
+        self._preload_resume_timer.start()
+
+    def _resume_preload_after_interaction(self):
+        if getattr(self, "_preload_worker", None) is None and self._all_paths and not self._preload_complete:
+            self._preload_worker = PreloadWorker(self._all_paths, stats=self._scan_stats)
+            self._preload_worker.progress.connect(self._on_preload_progress)
+            self._preload_worker.done.connect(self._on_preload_done)
+            self._preload_worker.start()
+
     def _on_address_bar_enter(self):
         """アドレスバーで Enter → パスを検証してフォルダ移動（v1.93）"""
         path = self._path_edit.text().strip()
@@ -13644,6 +16477,7 @@ class MainWindow(QMainWindow):
         except Exception: pass
 
         # 旧ワーカーを全て引退させる（wait()不使用・GCセーフ）
+        self._preload_resume_timer.stop()
         self._retire_worker(self._scan_worker);    self._scan_worker    = None
         self._retire_worker(self._filter_worker);  self._filter_worker  = None
         self._retire_worker(self._preload_worker); self._preload_worker = None
@@ -13676,6 +16510,7 @@ class MainWindow(QMainWindow):
     @Slot(list)
     def _on_scan_done(self, files: list):
         self._all_paths = files
+        self._grid_source_paths = []
         self._ratings = load_ratings()
         self._dup_cached_folder = self._cur_folder or ""
         self._dup_cached_count = 0
@@ -13736,24 +16571,26 @@ class MainWindow(QMainWindow):
                 or getattr(self, "_quality_filter_state", "all") != "all"
                 or self._sort_cb.currentData() == "imgsize"):
             return True
-        return adv_has_condition(self._collect_adv())
+        return (self._cfg.get("hmv_safety_mode", "all") != "all"
+                or adv_has_condition(self._collect_adv()))
 
     @Slot(int, int)
     def _on_preload_progress(self, cur: int, total: int):
-        if self._quality_ai_worker is not None:
-            return
-        pct = int(cur / total * 100)
-        self._set_status(f"{Te('メタ読込 ')}{cur}/{total}", pct)
+        viewer = getattr(self, "_full_viewer", None)
+        if viewer is not None and viewer.isVisible():
+            viewer._hmv_waiting_progress(cur, total)
+        if self._quality_ai_worker is None:
+            pct = int(cur / max(1, total) * 100)
+            self._set_status(f"{Te('メタ読込 ')}{cur}/{total}", pct)
         if (cur % 500 == 0 and self._has_active_filter()
                 and (self._filter_worker is None or not self._filter_worker.isRunning())):
             self._apply_filter()
 
     @Slot()
     def _on_preload_done(self):
-        if self._quality_ai_worker is not None:
-            return
         self._preload_complete = True
-        self._set_status(T("メタ読込完了"), 100)
+        if self._quality_ai_worker is None:
+            self._set_status(T("メタ読込完了"), 100)
         self._log(T("メタデータ先読み完了"), _ConsolePanel.LEVEL_OK)
         self._update_model_list()
         # サムネイルの系統バッジを再描画（META キャッシュが揃ったので初めて正確になる）
@@ -13761,9 +16598,12 @@ class MainWindow(QMainWindow):
             self._grid._refresh_cell_badges()
         viewer = getattr(self, "_full_viewer", None)
         if viewer is not None and viewer.isVisible():
-            if viewer._hmv_filter_active():
-                if not viewer._apply_hmv_playlist(keep_current=True):
-                    viewer._fallback_hmv_filters()
+            if (viewer._hmv_startup_filter or viewer._hmv_playlist_applied
+                    or viewer._hmv_start_pending or viewer._ss_running()
+                    or viewer._hmv_paused):
+                if not viewer._apply_hmv_playlist(
+                        keep_current=True, show_image=False, show_when_ready=True):
+                    viewer._fallback_hmv_filters(show_image=False)
             viewer._refresh_safety_info()
         # メタデータが全件揃った状態でフィルターを再適用する。
         # サブフォルダ読み込み等でファイル数が多い場合、_apply_filter() は
@@ -13837,14 +16677,25 @@ class MainWindow(QMainWindow):
             lambda result, ref=worker_ref: self._on_filter_done_guarded(result, ref))
         self._filter_worker.start()
 
+    def _apply_grid_safety(self, paths: list) -> list:
+        mode = self._cfg.get("hmv_safety_mode", "all")
+        if mode not in HMV_SAFETY_MODES:
+            mode = "all"
+        if mode == "all":
+            return list(paths)
+        meta_snap = META.snapshot()
+        allowed = {"sfw", "nsfw"} if mode == "both" else {mode}
+        return [path for path in paths if image_safety(path, meta_snap.get(path)) in allowed]
+
     def _on_filter_done_guarded(self, filtered: list, worker_ref):
         if worker_ref is not self._filter_worker:
             return
-        self._filtered = filtered
+        self._grid_source_paths = list(filtered)
+        self._filtered = self._apply_grid_safety(filtered)
         total = len(self._all_paths)
-        self._count_lbl.setText(f"{len(filtered)}/{total}{Te('枚')}" if total else f"{len(filtered)}{Te('枚')}")
+        self._count_lbl.setText(f"{len(self._filtered)}/{total}{Te('枚')}" if total else f"{len(self._filtered)}{Te('枚')}")
         self._update_quality_footer()
-        self._grid.set_images(filtered)
+        self._grid.set_images(self._filtered)
 
     def _reload_quality_cache(self):
         self._quality_cache = load_quality_cache()
@@ -14270,6 +17121,7 @@ class MainWindow(QMainWindow):
     def _sel_image_deferred(self, path: str, seq: int):
         if getattr(self, "_sel_defer_seq", 0) != seq or self._sel_path != path:
             return
+        self._pause_preload_for_selection()
         _t0 = time.perf_counter()  # [v2.38.7] 一時的計装
 
         # メタ取得: キャッシュにあれば即更新、なければ非同期で後から更新（UIブロックなし）
@@ -14299,7 +17151,14 @@ class MainWindow(QMainWindow):
                     except Exception as e:
                         try: print(f"[MetaLoad] error: {e}")
                         except Exception: pass
-            task = _MetaLoadTask(path, lambda p, m: self._meta_loaded.emit(p, m))
+            owner_ref = weakref.ref(self)
+
+            def emit_meta(p, m, ref=owner_ref):
+                owner = ref()
+                if owner is not None:
+                    owner._meta_loaded.emit(p, m)
+
+            task = _MetaLoadTask(path, emit_meta)
             task.setAutoDelete(True)
             QThreadPool.globalInstance().start(task, 10)  # v2.06 P1: サムネ群より高優先
 
@@ -14316,32 +17175,50 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(16, _apply_preview)
         self._perf("クリック→メタ/プレビュー反映", (time.perf_counter() - _t0) * 1000)
 
+    def _retire_click_prefetch(self, loader) -> None:
+        loader.cancel()
+        _disconnect_worker_signals(loader, ("loaded", "failed", "finished"))
+        if loader.isRunning():
+            retired = getattr(self, "_retired_click_prefetches", None)
+            if retired is None:
+                retired = self._retired_click_prefetches = []
+            retired.append(loader)
+            _retain_detached_worker(loader)
+            owner_ref = weakref.ref(self)
+            loader.finished.connect(
+                lambda l=loader, ref=owner_ref: _release_click_prefetch_worker(l, ref))
+        else:
+            loader.deleteLater()
+
+    def _release_click_prefetch(self, loader) -> None:
+        retired = getattr(self, "_retired_click_prefetches", [])
+        if loader in retired:
+            retired.remove(loader)
+
     def _prefetch_full_for_open(self, path: str):
-        """[v2.38.8] 選択時にフル解像度を裏デコードし、ビュアー初回表示(実測~169ms)を
-        キャッシュヒット化して短縮する。未完の直前プレフェッチはキャンセルし1件のみ維持。"""
+        """選択時にフル解像度を裏デコードし、プレビューとビュアーで共有する。"""
         if not path:
             return
         try:
-            if _mem_get(f"__fv__{path}:0") is not None:
-                return  # 既にキャッシュ済み
+            if _mem_get(_fv_cache_key(path, 0)) is not None:
+                return
         except Exception:
             pass
         prev = getattr(self, "_click_prefetch", None)
         if prev is not None:
             if getattr(prev, "_path", None) == path and prev.isRunning():
-                return  # 同じ画像のデコードが進行中 → 完了を待つ
-            prev.cancel()
-            try:
-                prev.finished.disconnect()
-            except Exception:
-                pass
-            try:
-                prev.deleteLater()
-            except Exception:
-                pass
+                return
+            self._retire_click_prefetch(prev)
             self._click_prefetch = None
         try:
             loader = _PixmapLoader(path, 0, self)
+            seq = getattr(self, "_click_prefetch_seq", 0) + 1
+            self._click_prefetch_seq = seq
+            loader.loaded.connect(
+                lambda _path, _image, _seq=seq: self._on_click_preview_loaded(_path, _image, _seq))
+            loader.failed.connect(
+                lambda _path, _error, _seq=seq, _loader=loader:
+                self._on_click_preview_failed(_path, _seq, _loader))
             loader.finished.connect(lambda l=loader: self._clear_click_prefetch(l))
             self._click_prefetch = loader
             loader.start()
@@ -14351,6 +17228,25 @@ class MainWindow(QMainWindow):
     def _clear_click_prefetch(self, ldr) -> None:
         if getattr(self, "_click_prefetch", None) is ldr:
             self._click_prefetch = None
+
+    def _on_click_preview_loaded(self, path: str, image, seq: int) -> None:
+        if seq != getattr(self, "_click_prefetch_seq", 0) or self._sel_path != path:
+            return
+        if _mem_get(_preview_mem_key(path)) is None:
+            _preview_from_full_image(path, image)
+        if getattr(self, "_full_viewer", None) is None or not self._full_viewer.isVisible():
+            self._update_preview(path)
+            if getattr(self, "_layout_preview", None):
+                self._layout_update_preview(path)
+
+    def _on_click_preview_failed(self, path: str, seq: int, loader) -> None:
+        if seq != getattr(self, "_click_prefetch_seq", 0) or self._sel_path != path:
+            return
+        if getattr(self, "_click_prefetch", None) is loader:
+            self._click_prefetch = None
+        self._update_preview(path)
+        if getattr(self, "_layout_preview", None):
+            self._layout_update_preview(path)
 
     @Slot(str, dict)
     def _on_meta_loaded(self, path: str, meta: dict):
@@ -14372,12 +17268,41 @@ class MainWindow(QMainWindow):
             self._overlay_refresh_preview([path])
 
     def _open_full(self, path: str):
-        if self._full_viewer and self._full_viewer.isVisible(): return
-        paths = self._filtered if self._filtered else self._all_paths
+        viewer = self._full_viewer
+        if viewer is not None:
+            try:
+                visible = viewer.isVisible()
+            except RuntimeError:
+                visible = False
+            if visible:
+                if viewer.isMinimized():
+                    viewer.showNormal()
+                viewer.raise_()
+                viewer.activateWindow()
+                if path in viewer._paths:
+                    viewer._idx = viewer._paths.index(path)
+                    viewer._zoom = 1.0
+                    viewer._at_end = False
+                    viewer._show_image()
+                return
+            self._full_viewer = None
+            viewer.deleteLater()
+        # 表示側の安全分類にかかわらず、検索結果から分類を切り替えられるようにする。
+        # 初回フィルター完了前は検索結果未確定のため、全走査パスを仮sourceにする。
+        filter_pending = (self._filter_worker is not None
+                          and self._filter_worker.isRunning())
+        paths = self._grid_source_paths
+        if filter_pending or not paths or path not in paths:
+            # フィルター未確定・グリッド未投入・対象が未収載の間は全走査パスを
+            # 仮sourceにする。空リストで FullViewer を作ると _init_window が
+            # 早期 return して表示されないビューアが残る（起動直後の初回で発生）。
+            paths = self._all_paths
+        if not paths:
+            return
         start_max = self._cfg.get("fullviewer_maximized", False)
         fit_mode = "actual" if self._cfg.get("fullviewer_fit_mode") == "actual" else "fit"
         _t0 = time.perf_counter()  # [v2.38.7] 一時的計装
-        self._full_viewer = FullViewer(
+        viewer = self._full_viewer = FullViewer(
             self, path, paths, self._loop_mode,
             start_maximized=start_max, fit_mode=fit_mode)
         self._full_viewer._open_t0 = _t0
@@ -14398,19 +17323,25 @@ class MainWindow(QMainWindow):
 
         def _on_fv_closed():
             # 閉じた時点の表示状態を保存
-            if self._full_viewer:
-                self._cfg["fullviewer_maximized"] = self._full_viewer.isMaximized()
-                self._cfg["fullviewer_fit_mode"] = self._full_viewer._fit_mode_pref
+            if self._full_viewer is viewer:
+                self._cfg["fullviewer_maximized"] = viewer.isMaximized()
+                self._cfg["fullviewer_fit_mode"] = viewer._fit_mode_pref
                 save_cfg(self._cfg)
-            self._full_viewer = None
+                self._full_viewer = None
 
-        self._full_viewer.finished.connect(_on_fv_closed)
+        def _on_fv_destroyed():
+            if self._full_viewer is viewer:
+                self._full_viewer = None
+
+        viewer.finished.connect(_on_fv_closed)
+        viewer.destroyed.connect(_on_fv_destroyed)
 
     def _remove_path(self, path: str):
         """FullViewer削除後の親リスト更新"""
         remove_safety_overrides([path])
         if path in self._all_paths: self._all_paths.remove(path)
         if path in self._filtered:  self._filtered.remove(path)
+        if path in self._grid_source_paths: self._grid_source_paths.remove(path)
         if self._sel_path == path: self._sel_path = None
         if hasattr(self, "_grid"):
             self._grid._multi_sel.discard(path)
@@ -14456,18 +17387,22 @@ class MainWindow(QMainWindow):
         self._size_timer.start(300)
 
     def _add_hmv_tags(self, raw):
-        keys = raw.split(",") if isinstance(raw, str) else list(raw or [])
+        keys = sanitize_hmv_keys(raw.split(",") if isinstance(raw, str) else raw)
         viewer = getattr(self, "_full_viewer", None)
         if viewer is not None and viewer.isVisible():
             count = viewer._add_hmv_tags(keys)
         else:
-            selected = self._cfg.get("hmv_selected_tags", [])
-            if not isinstance(selected, list):
-                selected = []
+            selected = sanitize_hmv_keys(self._cfg.get("hmv_selected_tags", []))
             for key in keys:
-                if key.split(":", 1)[0] in HMV_TAG_CATEGORIES and key not in selected:
+                if key not in selected:
                     selected.append(key)
+            recent = sanitize_hmv_keys(self._cfg.get("hmv_recent_tags", []))[:30]
+            for key in keys:
+                if key in recent:
+                    recent.remove(key)
+                recent.insert(0, key)
             self._cfg["hmv_selected_tags"] = selected
+            self._cfg["hmv_recent_tags"] = recent[:30]
             self._cfg["hmv_tag_filter"] = bool(selected)
             save_cfg(self._cfg)
             count = len(selected)
@@ -14699,6 +17634,7 @@ class MainWindow(QMainWindow):
         remove_safety_overrides([path])
         if path in self._all_paths: self._all_paths.remove(path)
         if path in self._filtered:  self._filtered.remove(path)
+        if path in self._grid_source_paths: self._grid_source_paths.remove(path)
         if self._sel_path == path:  self._sel_path = None
         if hasattr(self, "_grid"):
             self._grid._multi_sel.discard(path)
@@ -15388,26 +18324,35 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
         entries.sort()
-        app = QApplication.instance()
-        freed = removed = 0
-        for _mtime, size, p in entries:
-            if total <= target:
-                break
-            try:
-                os.remove(p)
-            except OSError:
-                continue
-            total -= size
-            freed += size
-            removed += 1
-            if removed % 2000 == 0:
+        freed = removed = index = 0
+        timer = QTimer(self)
+        timer.setInterval(0)
+
+        def _delete_chunk():
+            nonlocal freed, removed, index, total
+            processed = 0
+            while index < len(entries) and total > target and processed < 200:
+                _mtime, size, p = entries[index]
+                index += 1
+                processed += 1
+                try:
+                    os.remove(p)
+                except OSError:
+                    continue
+                total -= size
+                freed += size
+                removed += 1
+            if index >= len(entries) or total <= target:
+                timer.stop()
+                QMessageBox.information(
+                    self, T("完了"),
+                    f"{removed:,}{Te('件 / ')}{freed/1048576:,.0f}{Te('MB を削除しました。␜n')}"f"{Te('残り ')}{total/1048576:,.0f}MB")
+                self._log(f"{Te('サムネキャッシュ整理: 削除')}{removed:,}{Te('件 / 残り')}{total/1048576:,.0f}MB")
+            else:
                 self._set_status(f"{Te('キャッシュ整理中… ')}{removed:,}{Te('件削除')}")
-                if app is not None:
-                    app.processEvents()
-        QMessageBox.information(
-            self, T("完了"),
-            f"{removed:,}{Te('件 / ')}{freed/1048576:,.0f}{Te('MB を削除しました。␜n')}"f"{Te('残り ')}{total/1048576:,.0f}MB")
-        self._log(f"{Te('サムネキャッシュ整理: 削除')}{removed:,}{Te('件 / 残り')}{total/1048576:,.0f}MB")
+
+        timer.timeout.connect(_delete_chunk)
+        timer.start()
 
     def _prebuild_all_thumbs(self):
         """現在のリストにある全画像のサムネイルをバックグラウンドで一括生成（v2.02）"""
@@ -15423,23 +18368,31 @@ class MainWindow(QMainWindow):
             return
 
         self._set_status(f"{Te('サムネイル一括生成を開始しました...')}")
-
-        queued = 0
+        old = getattr(self, "_thumb_batch", None)
+        if old is not None:
+            old.cancel()
         thumb_size = self._size_slider.value()
-        for path in self._all_paths:
-            # キャッシュが既に存在するかチェック
-            pixel_ratio = self._grid.devicePixelRatioF()
-            raw_path = _cache_key(path, _thumb_pixel_size(thumb_size, pixel_ratio))
-            if raw_path.exists():
-                continue
-            # 存在しない場合のみキューに入れる
-            loader = ThumbLoader(path, thumb_size, self._grid._generation,
-                                 pixel_ratio)
-            # 完了通知は不要（バックグラウンドで回すだけ）
-            QThreadPool.globalInstance().start(loader)
-            queued += 1
+        pixel_ratio = self._grid.devicePixelRatioF()
+        generation = self._grid._generation
+        loader = ThumbBatchLoader(
+            self._all_paths, thumb_size, generation, pixel_ratio,
+            lambda: self._grid._generation)
+        self._thumb_batch = loader
+        loader.signals.progress.connect(
+            lambda current, total, _loader=loader: self._on_thumb_batch_progress(_loader, current, total))
+        loader.signals.done.connect(
+            lambda processed, _loader=loader: self._on_thumb_batch_done(_loader, processed))
+        QThreadPool.globalInstance().start(loader, 0)
+        self._set_status(f"{Te('サムネイル一括生成: ')}{len(self._all_paths)}{Te('件を処理します')}")
 
-        self._set_status(f"{Te('サムネイル一括生成: ')}{queued}{Te('件をキューに投入しました')}")
+    def _on_thumb_batch_progress(self, loader, current: int, total: int) -> None:
+        if getattr(self, "_thumb_batch", None) is loader:
+            self._set_status(f"{Te('サムネイル一括生成: ')}{current:,}/{total:,}")
+
+    def _on_thumb_batch_done(self, loader, processed: int) -> None:
+        if getattr(self, "_thumb_batch", None) is loader:
+            self._thumb_batch = None
+            self._set_status(f"{Te('サムネイル一括生成: ')}{processed:,}{Te('件完了')}")
 
     # ══ ロード統計 (v2.06 計測) ═════════════════════════════════════════════
     def _show_load_stats(self):
@@ -15519,8 +18472,10 @@ class MainWindow(QMainWindow):
             return
         with _mem_lock:
             for p in path_set:
-                _mem.pop(f"__prev__{p}", None)
-                for key in [k for k in list(_mem) if p in k and k.startswith("__fv__")]:
+                preview_prefix = f"__prev__{p}:"
+                full_prefix = f"__fv__{p}:"
+                for key in [k for k in list(_mem)
+                            if k.startswith(preview_prefix) or k.startswith(full_prefix)]:
                     _mem.pop(key, None)
         if hasattr(self, "_grid"):
             for p in path_set:
@@ -15682,6 +18637,9 @@ class MainWindow(QMainWindow):
             "drag_active": False,
             "drag_offset": QPoint(),
             "preview_metrics": None,
+            "base_px": None,
+            "loader": None,
+            "load_seq": 0,
         }
 
         def _sync_slider_to_spin(slider: QSlider, spin: QDoubleSpinBox):
@@ -15697,8 +18655,8 @@ class MainWindow(QMainWindow):
         def _calc_logo_rect(base_px: QPixmap, logo_path: str, scale_value: float, margin_value: float):
             if base_px.isNull() or not logo_path or not os.path.isfile(logo_path):
                 return None
-            logo_px = QPixmap(logo_path)
-            if logo_px.isNull():
+            logo_px = _get_logo_pixmap(logo_path)
+            if logo_px is None or logo_px.isNull():
                 return None
             sw = base_px.width()
             sh = base_px.height()
@@ -15740,12 +18698,12 @@ class MainWindow(QMainWindow):
                 y = margin_y
             return x, y
 
-        def _preview_metrics():
+        def _preview_metrics(base_px=None):
             logo_path = logo_edit.text().strip()
             if not os.path.isfile(path):
                 return None
-            base_px = QPixmap(path)
-            if base_px.isNull():
+            base_px = base_px or state.get("base_px")
+            if base_px is None or base_px.isNull():
                 return None
             scaled = base_px.scaled(
                 max(preview_lbl.width(), 520),
@@ -15772,7 +18730,9 @@ class MainWindow(QMainWindow):
 
         def _corner_manual_pos(corner: str):
             logo_path = logo_edit.text().strip()
-            base_px = QPixmap(path)
+            base_px = state.get("base_px")
+            if base_px is None:
+                return x_spin.value(), y_spin.value()
             rect = _calc_logo_rect(base_px, logo_path, size_slider.value() / 100.0, margin_spin.value())
             if rect is None:
                 return x_spin.value(), y_spin.value()
@@ -15830,7 +18790,11 @@ class MainWindow(QMainWindow):
                 preview_lbl.setText(T("画像が見つかりません"))
                 preview_lbl.setPixmap(QPixmap())
                 return
-            base_px = QPixmap(path)
+            base_px = state.get("base_px")
+            if base_px is None:
+                preview_lbl.setText(T("画像を読み込み中..."))
+                preview_lbl.setPixmap(QPixmap())
+                return
             if base_px.isNull():
                 preview_lbl.setText(T("画像を読み込めません"))
                 preview_lbl.setPixmap(QPixmap())
@@ -15845,7 +18809,7 @@ class MainWindow(QMainWindow):
                 preview_lbl.setPixmap(shown)
                 preview_lbl.setText("")
                 size_val_lbl.setText(f"{size_slider.value()}%")
-                state["preview_metrics"] = _preview_metrics()
+                state["preview_metrics"] = _preview_metrics(base_px)
                 preview_lbl.setCursor(Qt.CursorShape.ArrowCursor)
                 return
             temp_info = {
@@ -15873,7 +18837,7 @@ class MainWindow(QMainWindow):
             preview_lbl.setPixmap(composed)
             preview_lbl.setText("")
             size_val_lbl.setText(f"{size_slider.value()}%")
-            state["preview_metrics"] = _preview_metrics()
+            state["preview_metrics"] = _preview_metrics(base_px)
             has_logo = bool(state["preview_metrics"] and not state["preview_metrics"]["logo_rect"].isNull())
             preview_lbl.setCursor(Qt.CursorShape.OpenHandCursor if has_logo else Qt.CursorShape.ArrowCursor)
 
@@ -15961,6 +18925,42 @@ class MainWindow(QMainWindow):
         _sync_slider_to_spin(y_slider, y_spin)
         _refresh_preview()
 
+        def _cancel_base_loader():
+            state["load_seq"] += 1
+            loader = state.get("loader")
+            state["loader"] = None
+            if loader is not None:
+                loader.cancel()
+
+        def _base_loaded(_path, image, seq, loader):
+            if seq != state["load_seq"] or state.get("loader") is not loader or not dlg.isVisible():
+                return
+            state["loader"] = None
+            state["base_px"] = QPixmap.fromImage(image)
+            _refresh_preview()
+
+        def _base_failed(_path, _error, seq, loader):
+            if seq != state["load_seq"] or state.get("loader") is not loader or not dlg.isVisible():
+                return
+            state["loader"] = None
+            preview_lbl.setText(T("画像を読み込めません"))
+
+        dlg.finished.connect(_cancel_base_loader)
+        cached = _mem_get(_preview_mem_key(path))
+        if cached is not None:
+            state["base_px"] = as_pixmap(cached)
+            _refresh_preview()
+        else:
+            loader = PreviewLoader(path)
+            state["loader"] = loader
+            seq = state["load_seq"] + 1
+            state["load_seq"] = seq
+            loader.signals.loaded.connect(
+                lambda p, image, _seq=seq, _loader=loader: _base_loaded(p, image, _seq, _loader))
+            loader.signals.failed.connect(
+                lambda p, error, _seq=seq, _loader=loader: _base_failed(p, error, _seq, _loader))
+            QThreadPool.globalInstance().start(loader, 10)
+
         if dlg.exec() == QDialog.DialogCode.Accepted and logo_edit.text().strip():
             try:
                 logo_path = import_logo_as_webp(logo_edit.text().strip(), Path(logo_edit.text().strip()).stem)
@@ -15989,27 +18989,28 @@ class MainWindow(QMainWindow):
 
     def _overlay_export(self, paths: list):
         """オーバーレイを実際に合成してファイルに書き出す（元ファイルは変更しない）。"""
+        single_output = None
+        out_dir = None
         if len(paths) == 1:
             default_name = os.path.splitext(os.path.basename(paths[0]))[0] + "_logo.png"
-            out, _ = QFileDialog.getSaveFileName(
+            single_output, _ = QFileDialog.getSaveFileName(
                 self, T("合成画像を保存"), default_name, "PNG (*.png);;JPEG (*.jpg *.jpeg)")
-            if not out:
+            if not single_output:
                 return
-            targets = [(paths[0], out)]
         else:
             out_dir = QFileDialog.getExistingDirectory(self, T("出力フォルダを選択"))
             if not out_dir:
                 return
-            targets = [
-                (p, os.path.join(out_dir,
-                    os.path.splitext(os.path.basename(p))[0] + "_logo.png"))
-                for p in paths
-            ]
 
         errors = []
         done = 0
-        for src_path, dst_path in targets:
+        for src_path in paths:
             try:
+                if single_output is not None:
+                    dst_path = single_output
+                else:
+                    name = os.path.splitext(os.path.basename(src_path))[0] + "_logo.png"
+                    dst_path = str(_unique_dest_path(Path(out_dir), name))
                 base_px = QPixmap(src_path)
                 if base_px.isNull():
                     raise ValueError(T("画像を読み込めません"))
@@ -16624,11 +19625,25 @@ class MainWindow(QMainWindow):
     def _load_preview_async(self, path: str, lbl, pw: int, ph: int):
         """プレビュー画像を非同期ロードするコントローラー（v1.80）.
         キャッシュヒット時は即描画、ミス時はPreviewLoaderをQThreadPoolに投入."""
+        loader_attr = f"_active_preview_loader_{id(lbl)}"
+        old_loader = getattr(self, loader_attr, None)
+        if old_loader:
+            old_loader.cancel()
+            setattr(self, loader_attr, None)
+        seq = getattr(self, "_preview_load_seq", 0) + 1
+        self._preview_load_seq = seq
         lbl.setProperty("_preview_path", path)
-        k = f"__prev__{path}"
+        lbl.setProperty("_preview_seq", seq)
+        lbl.setProperty("_preview_placeholder", False)
+        k = _preview_mem_key(path)
         cached = _mem_get(k)
-        if cached:
-            # キャッシュヒット: 即描画（I/O ゼロ）
+        if cached is None:
+            full = _mem_get(_fv_cache_key(path, 0))
+            if isinstance(full, QImage):
+                cached = _preview_from_full_image(path, full)
+            elif isinstance(full, QPixmap):
+                cached = _preview_from_full_image(path, full.toImage())
+        if cached is not None:
             cached_px = as_pixmap(cached)
             if cached_px is None:
                 lbl.clear()
@@ -16641,11 +19656,13 @@ class MainWindow(QMainWindow):
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation))
             return
-        # キャッシュミス: サムネがメモリにあれば仮表示してから非同期ロード開始 (v2.06 P1)
         placeholder = None
         try:
-            tsize = getattr(getattr(self, "_grid", None), "_thumb_size", 0)
-            if tsize:
+            grid = getattr(self, "_grid", None)
+            if grid is not None:
+                placeholder = grid._pixmap_cache.get(path)
+            tsize = getattr(grid, "_thumb_size", 0)
+            if (placeholder is None or placeholder.isNull()) and tsize:
                 pixel_ratio = self.devicePixelRatioF()
                 cached_thumb = _mem_get(_thumb_mem_key(path, tsize, pixel_ratio))
                 if cached_thumb is not None:
@@ -16660,19 +19677,19 @@ class MainWindow(QMainWindow):
         except Exception:
             placeholder = None
         if placeholder is not None and not placeholder.isNull():
+            lbl.setProperty("_preview_placeholder", True)
             lbl.setPixmap(placeholder)
         else:
             lbl.clear()
-        # 同じラベル宛の既存ローダーをキャンセル
-        loader_attr = f"_active_preview_loader_{id(lbl)}"
-        old_loader = getattr(self, loader_attr, None)
-        if old_loader:
-            old_loader.cancel()
+        prefetch = getattr(self, "_click_prefetch", None)
+        if prefetch is not None and getattr(prefetch, "_path", None) == path and prefetch.isRunning():
+            return
         loader = PreviewLoader(path)
         setattr(self, loader_attr, loader)
         loader.signals.loaded.connect(
-            lambda p, px, l=lbl, w=pw, h=ph: self._on_preview_loaded(p, px, l, w, h))
-        QThreadPool.globalInstance().start(loader, 10)  # v2.06 P1: サムネ群より高優先
+            lambda p, px, l=lbl, w=pw, h=ph, _seq=seq, _loader=loader:
+            self._on_preview_loaded(p, px, l, w, h, _seq, _loader))
+        QThreadPool.globalInstance().start(loader, 10)
 
     def _compose_overlay(self, base_px: "QPixmap", path: str,
                          max_w: int, max_h: int,
@@ -16780,12 +19797,19 @@ class MainWindow(QMainWindow):
         return result
 
     @Slot(str, QPixmap, object, int, int)
-    def _on_preview_loaded(self, path: str, px, lbl, pw: int, ph: int):
+    def _on_preview_loaded(self, path: str, px, lbl, pw: int, ph: int,
+                           seq: int | None = None, source=None):
         """非同期ロード完了コールバック（v1.80）.
         選択が変わっていなければ最新のラベルサイズで描画。
         v2.03: オーバーレイロゴを合成して表示。"""
         if lbl.property("_preview_path") != path:
-            return  # 選択が変わっていたら描画しない
+            return
+        if seq is not None and lbl.property("_preview_seq") != seq:
+            return
+        loader_attr = f"_active_preview_loader_{id(lbl)}"
+        if source is not None and getattr(self, loader_attr, None) is not source:
+            return
+        lbl.setProperty("_preview_placeholder", False)
         actual_w = max(lbl.width(), 10)
         actual_h = max(lbl.height(), 10)
         # オーバーレイ合成（設定がなければ base_px をそのまま使用）
@@ -16799,6 +19823,8 @@ class MainWindow(QMainWindow):
             lbl.setPixmap(px.scaled(actual_w, actual_h,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation))
+        if source is not None and getattr(self, loader_attr, None) is source:
+            setattr(self, loader_attr, None)
 
     def _layout_cleanup(self):
         """レイアウト切り替え前の後片付け。
@@ -17107,23 +20133,48 @@ class MainWindow(QMainWindow):
             return  # QLineEdit 側の returnPressed に任せる
         if self._sel_path: self._open_full(self._sel_path)
 
+    def _migrate_path_data(self, old_path: str, new_path: str):
+        if old_path in self._ratings:
+            self._ratings[new_path] = self._ratings.pop(old_path)
+            save_ratings(self._ratings)
+        quality_cache = load_quality_cache()
+        quality_cache.update(self._quality_cache)
+        if old_path in quality_cache:
+            quality_cache[new_path] = quality_cache.pop(old_path)
+            self._quality_cache = quality_cache
+            _atomic_write_json(QUALITY_CACHE_FILE, quality_cache)
+        else:
+            self._quality_cache = quality_cache
+        OVERLAY.rename_path(old_path, new_path)
+
     def _rename_selected(self):
         """F2: 選択ファイルの名前変更"""
         path = self._sel_path
         if not path: return
         old_name = os.path.basename(path)
         new_name, ok = QInputDialog.getText(self, T("名前の変更"), T("新しいファイル名:"), text=old_name)
-        if not ok or not new_name or new_name == old_name: return
+        if not ok: return
+        new_name = os.path.basename(new_name.strip())
+        if not new_name or new_name in (".", "..") or new_name == old_name: return
         new_path = os.path.join(os.path.dirname(path), new_name)
+        if (os.path.exists(new_path)
+                and os.path.normcase(os.path.abspath(new_path))
+                != os.path.normcase(os.path.abspath(path))):
+            QMessageBox.warning(self, T("エラー"), T("同名のファイルが既に存在します"))
+            return
         try:
             os.rename(path, new_path)
             rename_safety_override(path, new_path)
+            self._migrate_path_data(path, new_path)
             if path in self._all_paths:
                 i = self._all_paths.index(path)
                 self._all_paths[i] = new_path
             if path in self._filtered:
                 i = self._filtered.index(path)
                 self._filtered[i] = new_path
+            if path in self._grid_source_paths:
+                i = self._grid_source_paths.index(path)
+                self._grid_source_paths[i] = new_path
             META.invalidate(path)
             self._grid.set_images_keep_scroll(self._filtered or self._all_paths)
             self._sel_image(new_path)
@@ -17210,17 +20261,20 @@ class MainWindow(QMainWindow):
                  if os.path.isfile(u.toLocalFile())]
         if not paths: return
         errors = []
+        done = 0
         for src in paths:
             dst = os.path.join(self._cur_folder, os.path.basename(src))
-            if os.path.exists(dst):
-                base, ext = os.path.splitext(os.path.basename(src))
-                dst = os.path.join(self._cur_folder, f"{base}_copy{ext}")
+            if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+                continue
             try:
+                dst = str(_unique_dest_path(Path(self._cur_folder), os.path.basename(src)))
                 if getattr(self, '_clipboard_cut', False):
                     shutil.move(src, dst)
                     rename_safety_override(src, dst)
+                    self._migrate_path_data(src, dst)
                 else:
                     shutil.copy2(src, dst)
+                done += 1
             except Exception as ex:
                 errors.append(str(ex))
         self._clipboard_cut = False
@@ -17228,7 +20282,7 @@ class MainWindow(QMainWindow):
         if errors:
             QMessageBox.critical(self, T("エラー"), "\n".join(errors))
         else:
-            self._set_status(f"{len(paths)}{Te('件を貼り付けました')}")
+            self._set_status(f"{done}{Te('件を貼り付けました')}")
 
     def _new_folder(self):
         """Ctrl+Shift+N: 新しいフォルダを作成"""
@@ -17361,6 +20415,9 @@ def main():
 
     _set_windows_app_id()
     app = QApplication(sys.argv)
+    global _parameter_wheel_filter
+    _parameter_wheel_filter = _ParameterWheelFilter(app)
+    app.installEventFilter(_parameter_wheel_filter)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     # AA_UseHighDpiPixmaps は Qt6 では不要・非推奨なので削除
@@ -17369,6 +20426,17 @@ def main():
     app.setWindowIcon(_app_icon)
 
     win = MainWindow(initial_path=initial_path)
+    # [v2.43.25] QOpenGLWidget (ShaderEffectView) の初回生成は、プロセス内の
+    # 全トップレベルウィンドウの再構成 (Hide→Show) を一度だけ引き起こす。
+    # ビューア初回表示時にこれが起きると「一度すべて閉じて開き直す」ように
+    # 見えるため、メインウィンドウがまだ表示されていない起動時点で、
+    # 隠した子ウィジェットとして1つ生成してコストを先に払っておく。
+    try:
+        _gl_warmup = ShaderEffectView(win)
+        _gl_warmup.hide()
+        win._gl_warmup_view = _gl_warmup
+    except Exception:
+        pass
     win.show()
     def _bring_to_front():
         try:
@@ -17393,7 +20461,14 @@ def main():
             pass
     QTimer.singleShot(0, _bring_to_front)
     QTimer.singleShot(200, _bring_to_front)
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    deadline = time.monotonic() + 5.0
+    for worker in list(_DETACHED_HMV_WORKERS):
+        worker.cancel()
+        while worker.isRunning() and time.monotonic() < deadline:
+            worker.wait(max(1, int((deadline - time.monotonic()) * 1000)))
+    shutdown_neon_assets()
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
