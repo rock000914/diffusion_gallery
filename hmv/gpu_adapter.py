@@ -468,8 +468,13 @@ class GpuFxAdapter:
             # photos from blowing out (v2.43.22).
             # [v2.43.41] V26 #2：呼吸(4〜8秒,0.8〜1.1倍) + 拍併用、上限を守る
             _breath = 0.9 + 0.1 * math.sin(math.tau * self._elapsed / 6.0)
+            # [v2.43.46] FIX_PROMPT_V31 #1: the old 0.16 base was below the
+            # bloom extract threshold on mid-tone photos, so glow barely
+            # moved the frame. Raise the base and cap; the renderer keeps
+            # the screen-blend (no blow-out) and the 0.12 safety flash is
+            # untouched.
             p.bloom_str = min(
-                0.60, (0.16 + 0.30 * snapshot.bass + 0.12 * snapshot.mid)
+                0.95, (0.34 + 0.42 * snapshot.bass + 0.20 * snapshot.mid)
                 * min(2.0, context.scaled_strength("glow")) * guard * _breath)
             # [v2.43.41] glow 色相ドリフトは outline と同じ palette 位相。
             # p.tint_color(color_rotation) は破壊しない。
@@ -531,8 +536,8 @@ class GpuFxAdapter:
             outline_palette = int(self._elapsed / 24.0 * 4.0) % 4
             p.outline_color = _neon_color(outline_palette / 4.0)
             p.outline_opacity = min(
-                0.88, (0.42 + 0.36 * snapshot.energy + 0.12 * self._beat_env)
-                * (0.65 + 0.35 * self._response("outline")) * guard
+                0.88, (0.36 * snapshot.energy + 0.12 * self._beat_env)
+                * self._response("outline") * guard
                 * (0.85 + 0.15 * math.sin(math.tau * self._elapsed / 6.0)))   # V26 #1 濃さの揺らぎ
             # [v2.43.42] GPU 輪郭エコー（CPU _update_outline_echoes と同じ拡大/フェード/上限）
             if not hasattr(self, "_outline_echoes"):
@@ -612,6 +617,9 @@ class GpuFxAdapter:
             p.scan_opacity = min(
                 0.85, (0.26 + snapshot.high * 0.45)
                 * context.scaled_strength("scanline"))
+            # [v2.43.46] V31 #3: kick-driven zapping; decays with _kick_env.
+            p.scan_kick = _clamp(self._kick_env * 1.25)
+            p.scan_seed = self._elapsed
 
         if active["energy_aura"]:
             aura_strength = context.scaled_strength("energy_aura")

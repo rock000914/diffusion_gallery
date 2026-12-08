@@ -1061,9 +1061,9 @@ class HmvEffectLayer:
                     if self._neon_outline_enabled else ())
         glows = ()
         if self._neon_glow_enabled:
-            radius = max(2, min(8, round(min(width, height) * 0.012)))
+            radius = max(4, min(14, round(min(width, height) * 0.030)))
             glow = _blur_alpha(mask, radius)
-            glows = _tint_mask_series(glow, 0.72)
+            glows = _tint_mask_series(glow, 0.86)
         return outlines, glows
 
     def _layout_items(self) -> None:
@@ -1167,18 +1167,20 @@ class HmvEffectLayer:
             if self._glow_item.pixmap().cacheKey() != self._glow_pixmaps[palette].cacheKey():
                 self._glow_item.setPixmap(self._glow_pixmaps[palette])
         if active["outline"] and self._outline_pixmaps:
-            opacity = min(0.88, (0.42 + 0.36 * snapshot.energy
+            # [v2.43.46] V31 #2: no floor. Silent frames fade to 0; the
+            # peak (<=0.88), beat rise and echo are unchanged.
+            opacity = min(0.88, (0.36 * snapshot.energy
                                  + 0.12 * self._beat_env)
-                          * (0.65 + 0.35 * self._response("outline"))
+                          * self._response("outline")
                           * self._readability_guard)
             self._outline_item.setOpacity(opacity)
-            self._outline_item.show()
+            self._outline_item.setVisible(opacity > 0.002)
         else:
             self._outline_item.hide()
         if active["glow"] and self._glow_pixmaps:
             # [v2.43.41] V26 #2：4〜8秒呼吸 + 色相ドリフト + 拍併用
             _breath = 0.9 + 0.1 * math.sin(math.tau * self._elapsed / 6.0)
-            opacity = min(0.90, (0.30 + 0.55 * snapshot.bass + 0.22 * snapshot.mid)
+            opacity = min(0.95, (0.40 + 0.58 * snapshot.bass + 0.28 * snapshot.mid)
                           * self._response("glow") * self._readability_guard * _breath)
             self._glow_item.setOpacity(opacity)
             self._glow_item.setScale(self._image_scale * _breath)

@@ -219,7 +219,10 @@ uniform float u_bloom_str;
 void main() {
     vec3 c = texture(u_tex, v_uv).rgb;
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    float w = smoothstep(0.55, 1.0, l) * u_bloom_str;
+    // [v2.43.46] FIX_PROMPT_V31 #1: lower the extraction threshold so
+    // mid-tone photos contribute to the bloom (the old 0.55 floor made
+    // glow nearly invisible in the real-GL measurement).
+    float w = smoothstep(0.30, 0.85, l) * u_bloom_str;
     frag_color = vec4(c * w, 1.0);
 }
 """
@@ -272,6 +275,8 @@ uniform float u_ring_inner;
 uniform float u_ring_opacity;
 uniform float u_scan_opacity;
 uniform float u_scan_scroll;
+uniform float u_scan_kick;
+uniform float u_scan_seed;
 uniform float u_aura_opacity;
 uniform vec3 u_aura_color;
 uniform float u_aura_scale;
@@ -310,7 +315,9 @@ float band_at(float dist, float radius, float half_width, float aa) {
 
 void main() {
     vec3 c = texture(u_scene, v_uv).rgb;
-    vec3 bloom_add = texture(u_bloom, v_uv).rgb * u_bloom_gain;
+    // [v2.43.46] V31 #1: stronger soft halo so mid-tone photos visibly glow;
+    // still a screen-blend, so highlights are not clipped.
+    vec3 bloom_add = texture(u_bloom, v_uv).rgb * u_bloom_gain * 1.6;
     c = 1.0 - (1.0 - c) * (1.0 - clamp(bloom_add, 0.0, 1.0));
     vec2 iuv = letterbox(v_uv);
     bool inside = iuv.x >= 0.0 && iuv.x <= 1.0
@@ -417,11 +424,25 @@ void main() {
         }
         // scanline: pitch max(3px, short*0.006), line is the lower 46%
         // of the tile, color (38,220,255) at alpha 80/255 (CPU pattern).
+        // [v2.43.46] V31 #3: on a kick, add per-row horizontal jitter,
+        // random line dropout and noise grains that decay with u_scan_kick.
         if (u_scan_opacity > 0.001) {
             float pitch = max(3.0, min_res * 0.006);
             float row = (1.0 - v_uv.y) * u_resolution.y;
-            float m = mod(row + u_scan_scroll * u_resolution.y, pitch);
-            if (m >= pitch * 0.54) {
+            float row_id = floor(row / pitch);
+            float jitter = 0.0;
+            float dropout = 0.0;
+            if (u_scan_kick > 0.001) {
+                float r = fract(sin(row_id * 12.9898 + u_scan_seed * 7.0) * 43758.5453);
+                jitter = (r - 0.5) * pitch * 1.1 * u_scan_kick;
+                float r2 = fract(sin(row_id * 78.233 + u_scan_seed * 3.1) * 24634.6345);
+                dropout = step(0.80, r2) * u_scan_kick;
+                float noise = fract(sin(dot(v_uv * u_resolution, vec2(12.9898, 78.233))
+                                        + u_scan_seed * 5.0) * 43758.5453);
+                c += vec3(0.10, 0.34, 0.42) * step(0.975, noise) * u_scan_kick;
+            }
+            float m = mod(row + u_scan_scroll * u_resolution.y + jitter, pitch);
+            if (m >= pitch * 0.54 && dropout < 0.5) {
                 c = mix(c, vec3(0.14902, 0.86275, 1.0),
                         (80.0 / 255.0) * u_scan_opacity);
             }
@@ -552,6 +573,8 @@ class GpuFxParams:
     ring_opacity: float = 0.0
     scan_opacity: float = 0.0
     scan_scroll: float = 0.0  # in image heights (CPU offset / height)
+    scan_kick: float = 0.0       # [v2.43.46] V31 #3 kick noise/zapping
+    scan_seed: float = 0.0
     aura_opacity: float = 0.0
     aura_color: tuple = (0.0, 0.0, 0.0)
     aura_scale: float = 1.0
@@ -1066,6 +1089,8 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_ring_opacity", float(p.ring_opacity))
         prog.setUniformValue1f("u_scan_opacity", float(p.scan_opacity))
         prog.setUniformValue1f("u_scan_scroll", float(p.scan_scroll))
+        prog.setUniformValue1f("u_scan_kick", float(p.scan_kick))
+        prog.setUniformValue1f("u_scan_seed", float(p.scan_seed))
         prog.setUniformValue1f("u_aura_opacity", float(p.aura_opacity))
         prog.setUniformValue(
             "u_aura_color",

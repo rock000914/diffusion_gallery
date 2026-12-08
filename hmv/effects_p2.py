@@ -69,6 +69,8 @@ class P2EffectRenderer:
         self._vortex = QGraphicsPathItem()
         self._scanline_item = QGraphicsRectItem()
         self._scanline_pitch = 0.0
+        self._scanline_kick = 0.0
+        self._scan_kick_energy = 0.0
         self._aura = QGraphicsPixmapItem()
         self._flash = QGraphicsRectItem()
         self._spotlight_item = QGraphicsPathItem()   # [v2.43.38] spotlight_laser
@@ -150,20 +152,60 @@ class P2EffectRenderer:
         self._arc_glow.setPen(QPen(QColor(90, 235, 255, 60), max(4.8, short * 0.0222)))
         self._vortex.setPen(QPen(QColor(177, 74, 255), max(1.3, short * 0.0056)))
 
-    def _ensure_scanline_pattern(self, pitch: float) -> None:
-        if abs(pitch - self._scanline_pitch) < 0.01:
+    def _ensure_scanline_pattern(self, pitch: float, kick: float = 0.0, seed: float = 0.0) -> None:
+        # [v2.43.46] V31 #3: while a kick is decaying, rebuild a jittered
+        # tile (per-row horizontal offset, random dropout, noise grains);
+        # otherwise use the static tile.
+        if (abs(pitch - self._scanline_pitch) < 0.01
+                and abs(kick - self._scanline_kick) < 0.02):
             return
         self._scanline_pitch = pitch
+        self._scanline_kick = kick
         tile_h = max(2, int(round(pitch)))
         line_h = max(1, int(round(pitch * 0.46)))
-        tile = QPixmap(64, tile_h)
+        rows = 64 if kick <= 0.02 else 6
+        tile = QPixmap(64, tile_h * rows)
         tile.fill(Qt.GlobalColor.transparent)
         painter = QPainter(tile)
-        painter.fillRect(0, tile_h - line_h, 64, line_h, QColor(38, 220, 255, 80))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        import random as _random
+        rng = _random.Random(int(seed * 1000.0) ^ 0x53CA)
+        for index in range(rows):
+            y = index * tile_h
+            if kick > 0.02 and rng.random() < 0.30 * kick:
+                continue                     # random missing scanline
+            offset = 0
+            width = 64
+            if kick > 0.02:
+                offset = int((rng.random() - 0.5) * 14.0 * kick)
+                width = max(8, int(64 * (1.0 - 0.45 * kick * rng.random())))
+            painter.fillRect(offset, y + tile_h - line_h, width, line_h,
+                             QColor(38, 220, 255, 80))
+        if kick > 0.02:
+            for _ in range(int(36 * kick)):
+                painter.fillRect(rng.randrange(64), rng.randrange(tile_h * rows),
+                                 rng.choice((1, 1, 2)), 1,
+                                 QColor(120, 240, 255, int(90 * kick)))
         painter.end()
         self._scanline_item.setBrush(QBrush(tile))
 
-    def _ensure_channels(self) -> None:
+    def _update_scanlines(self, context: EffectContext, strength: float) -> None:
+        active = context.effect_enabled("scanline") and strength > 0.0 and not self._rect.isEmpty()
+        if not active:
+            self._scanline_item.hide()
+            return
+        short = max(1.0, min(self._rect.width(), self._rect.height()))
+        pitch = max(3.0, short * 0.006)
+        kick = min(1.0, self._scan_kick_energy)
+        self._ensure_scanline_pattern(pitch, kick, self._elapsed)
+        speed = self._rect.height() * (0.08 + context.snapshot.high * 0.20)
+        offset = (self._elapsed * speed) % pitch
+        brush = self._scanline_item.brush()
+        brush.setTransform(QTransform().translate(0.0, offset))
+        self._scanline_item.setBrush(brush)
+        self._scanline_item.setRect(self._rect)
+        self._scanline_item.setOpacity(min(0.85, (0.26 + context.snapshot.high * 0.45) * strength))
+        self._scanline_item.show()
         if self._channels_ready or self._display.isNull():
             return
         colors = (QColor(255, 45, 105), QColor(35, 245, 255), QColor(185, 85, 255))
@@ -201,9 +243,14 @@ class P2EffectRenderer:
         self._elapsed += dt
         beat_event = any(event.kind in {MusicEventKind.BEAT, MusicEventKind.DOWNBEAT,
                                         MusicEventKind.KICK} for event in events)
+        kick_event = any(event.kind == MusicEventKind.KICK for event in events)
         onset_event = any(event.kind in {MusicEventKind.ONSET, MusicEventKind.DROP} for event in events)
         if beat_event:
             self._flash_energy = 1.0
+        # [v2.43.46] V31 #3: scanline zapping envelope (kick driven).
+        if kick_event:
+            self._scan_kick_energy = 1.0
+        self._scan_kick_energy *= math.exp(-dt * 8.0)
         if onset_event:
             self._arc_energy = 1.0
         self._arc_energy *= math.exp(-dt * 7.0)
