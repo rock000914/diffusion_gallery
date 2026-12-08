@@ -361,7 +361,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.47"
+APP_VERSION  = "v2.43.48"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -13028,8 +13028,8 @@ def detect_bpm_details(path: str, sample_sec: int = 30,
         return None
     with _bpm_cache_lock:
         cache = _load_bpm_cache()
-        cache[path] = {"version": BPM_DETECT_VERSION, "mtime_ns": st.st_mtime_ns,
-                       "digest": digest, "size": st.st_size, "bpm": bpm, "beats": beats}
+        cache[path] = {"version": BPM_DETECT_VERSION, "digest": digest,
+                       "size": st.st_size, "bpm": bpm, "beats": beats}
         _save_bpm_cache()
     return bpm, beats
 
@@ -13154,11 +13154,17 @@ def detect_bpm_reference(path: str, sample_sec: int = 30):
         # Let the in-process helper handle missing/odd paths; it returns None
         # quickly for real files that cannot be opened.
         return detect_bpm_details(path, sample_sec, use_cache=False)
+    # [v2.43.48] V37 #1: compute the digest once and use it for both the
+    # validation and the saved entry. Previously this path saved
+    # {version, mtime_ns, size, bpm, beats} without a digest while the check
+    # required one, so the reference always rejected its own cache entry and
+    # re-ran the BPM probe subprocess on every launch.
+    digest = _file_content_digest(path)
     with _bpm_cache_lock:
         entry = _load_bpm_cache().get(path)
     if (entry and entry.get("version") == BPM_DETECT_VERSION
-            and entry.get("digest") is not None
-            and entry.get("digest") == _file_content_digest(path)
+            and digest is not None
+            and entry.get("digest") == digest
             and entry.get("size") == st.st_size):
         try:
             bpm = float(entry["bpm"])
@@ -13173,9 +13179,8 @@ def detect_bpm_reference(path: str, sample_sec: int = 30):
     bpm, beats = reference
     with _bpm_cache_lock:
         cache = _load_bpm_cache()
-        cache[path] = {"version": BPM_DETECT_VERSION,
-                       "mtime_ns": st.st_mtime_ns, "size": st.st_size,
-                       "bpm": bpm, "beats": beats}
+        cache[path] = {"version": BPM_DETECT_VERSION, "digest": digest,
+                       "size": st.st_size, "bpm": bpm, "beats": beats}
         _save_bpm_cache()
     return bpm, beats
 
@@ -13299,10 +13304,14 @@ def _save_beat_cache() -> None:
 AUDIO_FEATURE_VERSION = 2
 
 
-def _audio_entry_valid(ent, st, sr: int, hop: int, require_features: bool = False) -> bool:
+def _audio_entry_valid(ent, st, sr: int, hop: int, require_features: bool = False,
+                       digest: str | None = None) -> bool:
     if not isinstance(ent, dict):
         return False
-    if (ent.get("mtime") != st.st_mtime or ent.get("size") != st.st_size
+    # [v2.43.48] V37 #2: content digest instead of mtime (Drive sync touches
+    # mtime and used to drop the beat cache on every launch).
+    if (digest is None or ent.get("digest") != digest
+            or ent.get("size") != st.st_size
             or ent.get("sr") != sr or ent.get("hop") != hop):
         return False
     if not isinstance(ent.get("beats"), list):
@@ -13440,9 +13449,11 @@ def detect_audio_features(path: str, use_cache: bool = True, sr: int = 22050,
         st = os.stat(path)
     except OSError:
         return None
+    digest = _file_content_digest(path)
     with _beat_cache_lock:
         ent = _load_beat_cache().get(path)
-        if use_cache and _audio_entry_valid(ent, st, sr, hop, require_features=True):
+        if use_cache and _audio_entry_valid(ent, st, sr, hop, require_features=True,
+                                            digest=digest):
             features = _decode_audio_features(ent)
             beats = _decode_cached_beats(ent)
             if features is not None and beats is not None:
@@ -13458,7 +13469,7 @@ def detect_audio_features(path: str, use_cache: bool = True, sr: int = 22050,
     with _beat_cache_lock:
         cache = _load_beat_cache()
         cache[path] = {
-            "mtime": st.st_mtime, "size": st.st_size, "sr": sr, "hop": hop,
+            "digest": digest, "size": st.st_size, "sr": sr, "hop": hop,
             "beats": beats, "feature_version": AUDIO_FEATURE_VERSION,
             "feature_frames": int(len(features)),
             "features": _encode_audio_features(features),
@@ -13478,7 +13489,8 @@ def detect_beats(path: str, use_cache: bool = True, sr: int = 22050,
         return None
     with _beat_cache_lock:
         ent = _load_beat_cache().get(path)
-        if use_cache and _audio_entry_valid(ent, st, sr, hop):
+        if use_cache and _audio_entry_valid(ent, st, sr, hop,
+                                            digest=_file_content_digest(path)):
             beats = _decode_cached_beats(ent)
             return beats if beats is not None and len(beats) >= 2 else None
     result = detect_audio_features(path, use_cache=False, sr=sr, hop=hop, win_sec=win_sec)

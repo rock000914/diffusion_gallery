@@ -606,9 +606,12 @@ class GpuFxAdapter:
         # same phase/energy formulas as the CPU _LineRippleItem.
         _line_energy = _clamp(0.25 + snapshot.mid * 0.42 + snapshot.high * 0.33)
         _line_audio = _clamp(snapshot.mid * 0.6 + snapshot.high * 0.4)
+        # [v2.43.48] V37 #3: 0.30 s release so the lines vanish in silence
+        # (mirrors the CPU _LineRippleItem envelope).
+        self._line_env = max(_line_audio, getattr(self, "_line_env", 0.0)
+                             * math.exp(-dt / 0.30))
         p.line_flow = (self._elapsed * 0.85,
-                       self._response("line_ripple") * guard
-                       * (0.06 + 0.94 * _line_audio),
+                       self._response("line_ripple") * guard * self._line_env,
                        _line_energy)
         p.shock_color = _neon_color(0.12)
         if not active["bass_shockwave"]:

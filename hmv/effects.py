@@ -1243,7 +1243,7 @@ class HmvEffectLayer:
         self._update_spectrum(context, active, dt)
         self._update_particles(context, active, dt)
         self._update_laser(context, active, dt)
-        self._update_line_ripple(context, active)
+        self._update_line_ripple(context, active, dt)
         self._update_tunnel(context, active, dt)
         self._update_flash(active)
         self._update_v32(context, active, dt)
@@ -1910,22 +1910,27 @@ class HmvEffectLayer:
                                     and (snapshot.playing or snapshot.energy > 0.02))
 
     def _update_line_ripple(self, context: EffectContext,
-                            active: dict[str, bool]) -> None:
+                            active: dict[str, bool], dt: float) -> None:
         # [v2.43.46] V32 #1: flowing neon lines (SAMPLE_line_ripple).
         item = self._line_ripple_item
         visible = active["line_ripple"] and not self._fitted.isEmpty()
         item.setVisible(visible)
         if not visible:
             item.strength = 0.0
+            self._line_env = 0.0
             return
         snapshot = context.snapshot
         item.phase = self._elapsed * 0.85
         item.energy = min(1.0, 0.25 + snapshot.mid * 0.42 + snapshot.high * 0.33)
-        # The flow is audio-driven so it settles in silence (readability).
+        # [v2.43.48] V37 #3: audio envelope with a 0.30 s release. In silence
+        # the lines fade out completely instead of leaving a ghost at the
+        # 0.06 floor (the residual measured 23% of the loud frame).
         audio = min(1.0, snapshot.mid * 0.6 + snapshot.high * 0.4)
+        self._line_env = max(audio, getattr(self, "_line_env", 0.0)
+                             * math.exp(-max(0.0, float(dt)) / 0.30))
         item.strength = min(
             1.0, self._response("line_ripple") * self._readability_guard
-            * (0.06 + 0.94 * audio))
+            * self._line_env)
         item.update()
 
     def _update_v32(self, context: EffectContext, active: dict[str, bool],

@@ -121,16 +121,18 @@ class LineRippleTests(_App):
         phase2 = item.phase
         second = _render(scene)
         quiet = _context(("line_ripple",), AudioSnapshot(playing=True))
-        layer.update(quiet, (), 16)
+        for _ in range(120):
+            layer.update(quiet, (), 16)
         quiet_strength = item.strength
         layer.update(_context(("line_ripple",), _loud()), (), 16)
         loud_strength = item.strength
         print(f"\n[V32 #1 line_ripple] lines={item.LINE_COUNT} "
-              f"phase {phase1:.3f}->{phase2:.3f} strength quiet={quiet_strength:.3f} "
+              f"phase {phase1:.3f}->{phase2:.3f} strength quiet120={quiet_strength:.5f} "
               f"loud={loud_strength:.3f} changed px={_changed(base, first)}")
         self.assertEqual(item.LINE_COUNT, 20)
         self.assertGreater(phase2, phase1)
-        self.assertGreater(loud_strength, quiet_strength * 2.0)
+        self.assertLess(quiet_strength, 0.01)      # [v2.43.48] V37 #3: fades out
+        self.assertGreater(loud_strength, 0.5)
         self.assertGreater(_changed(base, first), 5000)
         self.assertGreater(_changed(first, second), 500)
 

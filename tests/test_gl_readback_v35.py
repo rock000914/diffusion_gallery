@@ -57,13 +57,25 @@ def _loud(beat: int) -> AudioSnapshot:
         section=HmvSection.DROP, drop_intensity=0.9)
 
 
-def _context(keys, beat: int) -> EffectContext:
+def _context(keys, beat: int, snapshot: AudioSnapshot | None = None) -> EffectContext:
     return EffectContext(
-        snapshot=_loud(beat),
+        snapshot=snapshot if snapshot is not None else _loud(beat),
         intensity=1.2,
         enabled={spec.key: spec.key in keys for spec in EFFECT_SPECS},
         strengths={key: 150.0 for key in keys},
     )
+
+
+def _mean_abs_diff(first: QImage, second: QImage) -> float:
+    a = first.convertToFormat(QImage.Format.Format_RGBA8888)
+    b = second.convertToFormat(QImage.Format.Format_RGBA8888)
+    pa, pb = bytes(a.bits()), bytes(b.bits())
+    total = 0
+    for offset in range(0, len(pa), 4):
+        total += (abs(pa[offset] - pb[offset])
+                  + abs(pa[offset + 1] - pb[offset + 1])
+                  + abs(pa[offset + 2] - pb[offset + 2]))
+    return total / max(1, (len(pa) // 4) * 3)
 
 
 def _changed(before: QImage, after: QImage, threshold: int = 6) -> int:
@@ -143,6 +155,39 @@ class RealGlReadbackTests(unittest.TestCase):
         self.assertEqual(len(results), 40)
         for key, count in results.items():
             self.assertGreater(count, 20, f"{key}: {count}")
+
+
+    def test_line_ripple_fades_in_silence(self):
+        # [v2.43.48] V37 #3: after 120 silent frames the average |diff| must
+        # be under 5% of the loud average.
+        adapter = GpuFxAdapter()
+        adapter.reset()
+        for _ in range(2):
+            params = adapter.update(_context((), 6), (), 16)
+            self.view.set_frame_params(params)
+            baseline = self.view.grabFramebuffer()
+        loud_diffs = []
+        for frame in range(120):
+            params = adapter.update(_context(("line_ripple",), 6), (), 16)
+            self.view.set_frame_params(params)
+            image = self.view.grabFramebuffer()
+            if frame >= 60:
+                loud_diffs.append(_mean_abs_diff(baseline, image))
+        silent = AudioSnapshot(playing=True, beat_index=6, beat_phase=0.5)
+        silent_diffs = []
+        for frame in range(120):
+            params = adapter.update(
+                _context(("line_ripple",), 6, snapshot=silent), (), 16)
+            self.view.set_frame_params(params)
+            image = self.view.grabFramebuffer()
+            if frame >= 90:
+                silent_diffs.append(_mean_abs_diff(baseline, image))
+        loud_mean = sum(loud_diffs) / max(1, len(loud_diffs))
+        silent_mean = sum(silent_diffs) / max(1, len(silent_diffs))
+        ratio = silent_mean / max(1e-9, loud_mean)
+        print(f"\n[V37 #3 line_ripple] mean|diff| loud={loud_mean:.2f} "
+              f"silent120={silent_mean:.3f} ratio={ratio:.4f}")
+        self.assertLess(ratio, 0.05)
 
 
 if __name__ == "__main__":

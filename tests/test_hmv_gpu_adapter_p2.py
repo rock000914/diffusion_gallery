@@ -65,8 +65,13 @@ class GpuFxAdapterPhase2Tests(unittest.TestCase):
         loud = AudioSnapshot(playing=True, mid=0.9, high=0.9)
         quiet = AudioSnapshot(playing=True)
         self.adapter.update(_context(keys=("line_ripple",), snapshot=loud), (), 16)
-        params = self.adapter.update(_context(keys=("line_ripple",), snapshot=quiet), (), 16)
-        self.assertLess(params.line_flow[1], 0.1)
+        # [v2.43.48] V37 #3: a 0.30 s release - after 120 silent frames the
+        # lines must be gone.
+        params = None
+        for _ in range(120):
+            params = self.adapter.update(
+                _context(keys=("line_ripple",), snapshot=quiet), (), 16)
+        self.assertLess(params.line_flow[1], 0.01)
 
     def test_shockwave_spawns_on_kick_and_caps(self):
         context = _context(keys=("bass_shockwave",),

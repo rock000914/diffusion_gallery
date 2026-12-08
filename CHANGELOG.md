@@ -4,6 +4,17 @@ PNG/画像メタデータビューア (PySide6版) — 更新履歴
 
 ---
 
+## [v2.43.48] 2026-12-09  （FIX_PROMPT_V37）
+
+**解析キャッシュの残存欠陥（reference 経路・beat cache）／ライン波紋の無音時残像**
+
+- **#1 `detect_bpm_reference` のキャッシュが自分で書いたエントリを再利用できない**: 保存側が `{version, mtime_ns, size, bpm, beats}` のみで digest を含まず、検証側は digest を要求していたため、reference が書いたエントリは次回必ず弾かれ BPM プローブのサブプロセスが毎回再実行されていた。保存形式を `detect_bpm_details` と統一（`version, digest, size, bpm, beats`、mtime_ns は保存しない）。
+- **#2 beat cache の `_audio_entry_valid`**: `mtime` 照合を size＋内容ダイジェスト（`_file_content_digest`）照合へ置換し、`detect_audio_features` の保存エントリにも digest を追加。
+- **#3 ライン波紋の無音時残像**: strength に 0.30 秒リリースの音声エンベロープを適用し、無音で完全にフェードアウト（CPU・GPU 両経路）。有音時は本数20・青→シアン→マゼンタ・位相の流れを変更なし。
+- **#4 記録**: テスト数値は実行環境（OS／QT_QPA_PLATFORM／GLの有無）を併記する。
+
+- **テスト**: 新規 `tests/test_png_viewer_cache_v37.py` 4件（reference 経路・beat cache 経路の mtime 耐性）、実GL計測 `tests/test_gl_readback_v35.py::test_line_ripple_fades_in_silence`。実GL: 無音120フレーム後の平均|diff| 0.026（有音 14.26 の 0.18%、完了条件 5% 未満）。全件（実行環境: Windows 11 Pro 10.0.26300 / Python 3.13.5 / PySide6 6.11.0 / QT_QPA_PLATFORM=offscreen・GLなし）: `TOTAL run=392 fail=0 err=0 skip=4`、終了コード 0。
+
 ## [v2.43.47] 2026-12-08  （FIX_PROMPT_V32 全項目）
 
 **ライン波紋のサンプル再現／新規15種／DJモード（最終形 全40種）**
@@ -14,7 +25,7 @@ PNG/画像メタデータビューア (PySide6版) — 更新履歴
   - GPU は変位／合成／パーティクル各パスの手続き描画（追加パスは motion_echo の履歴1パスのみ、合計6パスで予算12以内）。CPU は `_VjOverlayItem` / `_VjTransformItem` / `_EchoItem` と粒子プールで同等表現。pixel_sort は近似実装（輝度しきい値＋行単位の横スミア）。
 - **#3 DJモード**: 設定「エフェクトの出し方」で従来のランダムローテーションと切替（既定は従来）。`DjRotation` が解析セクションに応じてプールを変更（Break=スモーク/エコー/発光/オーラ、Buildup=レーザー系/走査線/ズーム、Drop=プラズマ/万華鏡/ビートショック/コンフェッティ、Peak=複数同時）。セクション遷移ログをテストで確認。
 
-- **テスト**: 新規 `tests/test_v32_v35.py` 4件、`tests/test_gl_readback_v35.py`（実GL）2件、`tests/test_kick_sync_v35.py` 2件（VOL27）。全件: `TOTAL run=387 fail=0 err=0 skip=3`（skip は offscreen のため実GLが使えない 実GLテスト3件、理由表示あり）、終了コード 0。
+- **テスト**: 新規 `tests/test_v32_v35.py` 4件、`tests/test_gl_readback_v35.py`（実GL）2件、`tests/test_kick_sync_v35.py` 2件（VOL27）。全件（実行環境: **Windows 11 Pro 10.0.26300 / Python 3.13.5 / PySide6 6.11.0 / QT_QPA_PLATFORM=offscreen・GLなし**）: `TOTAL run=387 fail=0 err=0 skip=3`（skip は offscreen で実GLが使えない3件、理由表示あり）、終了コード 0。実GL側は同機の実デスクトップ（NVIDIA RTX 5070 Ti / OpenGL 3.3）で別途実行し `Ran 2 tests / OK`。※環境が異なれば件数・結果は変わる（Linux 等での差はドライブ文字テスト・llvmpipe・タイミング依存テストによる）。
 
 ## [v2.43.46] 2026-12-08  （FIX_PROMPT_V31 全7項）
 
