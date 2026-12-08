@@ -4,10 +4,12 @@ import math
 
 from PIL import Image, ImageFilter
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
-from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene
+from PySide6.QtGui import (QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath,
+                           QPen, QPixmap, QRadialGradient, QTransform)
+from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem,
+                               QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene)
 
-from .contracts import EffectContext, MusicEvent, MusicEventKind
+from .contracts import EffectContext, MusicEvent, MusicEventKind, spotlight_cones
 
 
 _MAX_RENDER_EDGE = 896
@@ -45,6 +47,85 @@ def _aura_pixmap(source: QPixmap, color: QColor) -> QPixmap:
     return QPixmap.fromImage(aura)
 
 
+def _smoke_sprite(size: int = 64) -> QPixmap:
+    """[v2.43.46] V31 #6: soft round smoke puff for the CPU path."""
+    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    gradient = QRadialGradient(size / 2.0, size / 2.0, size / 2.0)
+    gradient.setColorAt(0.0, QColor(236, 243, 255, 200))
+    gradient.setColorAt(0.45, QColor(200, 214, 235, 90))
+    gradient.setColorAt(1.0, QColor(180, 200, 230, 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(gradient))
+    painter.drawEllipse(QRectF(0, 0, size, size))
+    painter.end()
+    return QPixmap.fromImage(image)
+
+
+class _SplitItem(QGraphicsItem):
+    """[v2.43.46] V31 #5 screen_split (CPU): the fitted frame re-tiled as
+    mirrored halves/quadrants with a beat-scaled offset - the painter
+    counterpart of the DISPLACE_FRAG split remap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pixmap = QPixmap()
+        self.mode = 0
+        self.offset = 0.0
+        self.strength = 0.0
+
+    def set_frame(self, pixmap: QPixmap) -> None:
+        if pixmap.cacheKey() != self._pixmap.cacheKey():
+            self.prepareGeometryChange()
+            self._pixmap = QPixmap(pixmap)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(0.0, 0.0, max(1, self._pixmap.width()),
+                      max(1, self._pixmap.height()))
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        if self._pixmap.isNull() or self.strength <= 0.001:
+            return
+        w = float(self._pixmap.width())
+        h = float(self._pixmap.height())
+        target = QRectF(0.0, 0.0, w, h)
+        source = QRectF(self._pixmap.rect())
+        off = self.offset * min(w, h)
+        painter.save()
+        painter.setClipRect(self.boundingRect())
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if self.mode == 0:
+            pieces = ((QRectF(0, 0, w / 2, h), False, False),
+                      (QRectF(w / 2, 0, w / 2, h), True, False))
+        elif self.mode == 1:
+            pieces = ((QRectF(0, 0, w, h / 2), False, False),
+                      (QRectF(0, h / 2, w, h / 2), False, True))
+        elif self.mode == 2:
+            pieces = ((QRectF(0, 0, w / 2, h / 2), False, False),
+                      (QRectF(w / 2, 0, w / 2, h / 2), True, False),
+                      (QRectF(0, h / 2, w / 2, h / 2), False, True),
+                      (QRectF(w / 2, h / 2, w / 2, h / 2), True, True))
+        else:
+            pieces = ((QRectF(0, 0, w / 2, h / 2), False, False),
+                      (QRectF(w / 2, 0, w / 2, h / 2), True, True),
+                      (QRectF(0, h / 2, w / 2, h / 2), True, True),
+                      (QRectF(w / 2, h / 2, w / 2, h / 2), False, False))
+        for index, (piece, flip_x, flip_y) in enumerate(pieces):
+            painter.save()
+            painter.setClipRect(piece, Qt.ClipOperation.IntersectClip)
+            dx = off if index % 2 == 0 else -off
+            dy = off if index < 2 else -off
+            center = piece.center()
+            painter.translate(center.x() + dx, center.y() + dy)
+            painter.scale(-1.0 if flip_x else 1.0, -1.0 if flip_y else 1.0)
+            painter.translate(-center.x(), -center.y())
+            painter.drawPixmap(target, self._pixmap, source)
+            painter.restore()
+        painter.restore()
+
+
 class P2EffectRenderer:
     def __init__(self, scene: QGraphicsScene) -> None:
         self._scene = scene
@@ -73,16 +154,28 @@ class P2EffectRenderer:
         self._scan_kick_energy = 0.0
         self._aura = QGraphicsPixmapItem()
         self._flash = QGraphicsRectItem()
-        self._spotlight_item = QGraphicsPathItem()   # [v2.43.38] spotlight_laser
+        # [v2.43.46] V31 #4: up to 3 spotlight cones, each with its own path.
+        self._spotlight_items = tuple(QGraphicsPathItem() for _ in range(3))
+        # [v2.43.46] V31 #5/#6: screen split + smoke sprites.
+        self._split_item = _SplitItem()
+        self._smoke_sprite = _smoke_sprite()
+        self._smoke_items = tuple(QGraphicsPixmapItem() for _ in range(16))
+        for item in self._smoke_items:
+            item.setPixmap(self._smoke_sprite)
+            item.hide()
+        self._smoke_particles: list[dict] = []
         self._items = (
-            self._ring, self._ring_inner, self._arc, *self._prism_items,
-            self._vortex, self._scanline_item, self._aura, self._flash, self._spotlight_item,
+            self._split_item, self._ring, self._ring_inner, self._arc,
+            *self._prism_items, self._vortex, self._scanline_item,
+            *self._smoke_items, self._aura, self._flash,
+            *self._spotlight_items,
             self._arc_glow,
         )
         for index, item in enumerate(self._items):
             item.setZValue(40.0 + index * 0.1)
             item.hide()
             scene.addItem(item)
+        self._split_item.setZValue(39.2)   # above the photo, below the overlays
         self._ring.setPen(QPen(QColor(38, 220, 255), 2.0))
         self._ring_inner.setPen(QPen(QColor(241, 45, 135), 1.2))
         self._arc.setPen(QPen(QColor(90, 235, 255), 1.6))
@@ -206,6 +299,8 @@ class P2EffectRenderer:
         self._scanline_item.setRect(self._rect)
         self._scanline_item.setOpacity(min(0.85, (0.26 + context.snapshot.high * 0.45) * strength))
         self._scanline_item.show()
+
+    def _ensure_channels(self) -> None:
         if self._channels_ready or self._display.isNull():
             return
         colors = (QColor(255, 45, 105), QColor(35, 245, 255), QColor(185, 85, 255))
@@ -263,7 +358,7 @@ class P2EffectRenderer:
         snapshot = context.snapshot
         strength = {key: context.scaled_strength(key) for key in (
             "energy_ring", "electric_arc", "prism_distortion", "vortex",
-            "scanline", "energy_aura", "beat_flash")}
+            "scanline", "energy_aura", "beat_flash", "screen_split", "smoke")}
         self._update_ring(context, strength["energy_ring"], beat_event)
         self._update_arc(context, strength["electric_arc"])
         self._update_prism(context, strength["prism_distortion"], onset_event)
@@ -272,6 +367,8 @@ class P2EffectRenderer:
         self._update_aura(context, strength["energy_aura"])
         self._update_flash(context, strength["beat_flash"])
         self._update_spotlight(context, context.scaled_strength("spotlight_laser"), dt)   # [v2.43.38]
+        self._update_split(context, strength["screen_split"])
+        self._update_smoke(context, strength["smoke"], kick_event, dt)
         if not snapshot.playing and context.intensity > 0.0:
             for item in (self._arc, self._arc_glow, *self._prism_items, self._vortex):
                 item.setOpacity(item.opacity() * 0.85)
@@ -361,23 +458,6 @@ class P2EffectRenderer:
         self._vortex.setPath(path)
         self._vortex.setOpacity(min(0.80, (0.22 + context.snapshot.mid * 0.45) * strength))
 
-    def _update_scanlines(self, context: EffectContext, strength: float) -> None:
-        active = context.effect_enabled("scanline") and strength > 0.0 and not self._rect.isEmpty()
-        if not active:
-            self._scanline_item.hide()
-            return
-        short = max(1.0, min(self._rect.width(), self._rect.height()))
-        pitch = max(3.0, short * 0.006)
-        self._ensure_scanline_pattern(pitch)
-        speed = self._rect.height() * (0.08 + context.snapshot.high * 0.20)
-        offset = (self._elapsed * speed) % pitch
-        brush = self._scanline_item.brush()
-        brush.setTransform(QTransform().translate(0.0, offset))
-        self._scanline_item.setBrush(brush)
-        self._scanline_item.setRect(self._rect)
-        self._scanline_item.setOpacity(min(0.85, (0.26 + context.snapshot.high * 0.45) * strength))
-        self._scanline_item.show()
-
     def _update_aura(self, context: EffectContext, strength: float) -> None:
         # [v2.43.40] energy_aura: 色ゆっくり変化 + 常時表示（V25 #6）。
         on = context.effect_enabled("energy_aura")
@@ -393,32 +473,137 @@ class P2EffectRenderer:
         self._apply_aura_color(context)
 
     def _update_spotlight(self, context: EffectContext, strength: float, dt: float) -> None:
-        # [v2.43.38] spotlight_laser: 画面上部のランダム x から下へ広がる扇形（コーン）
-        # の光。ゆっくり首を振る／拍で位置が変わる。CPU/GPU 同じ見え方に近似。
-        visible = context.effect_enabled("spotlight_laser") and strength > 0.0 and not self._rect.isEmpty()
-        self._spotlight_item.setVisible(visible)
+        # [v2.43.46] V31 #4: 2-3 cones aiming from an edge source at a drifting
+        # focus point on the image (direction: top/bottom/both). The geometry
+        # comes from contracts.spotlight_cones so CPU and GPU match exactly.
+        visible = (context.effect_enabled("spotlight_laser") and strength > 0.0
+                   and not self._rect.isEmpty())
+        for item in self._spotlight_items:
+            item.setVisible(visible)
         if not visible:
             return
         w = max(1.0, self._rect.width()); h = max(1.0, self._rect.height())
-        left = self._rect.left(); top = self._rect.top(); bottom = self._rect.bottom()
+        left = self._rect.left(); top = self._rect.top()
         snap = context.snapshot
         beat = snap.beat_index if snap.playing else 0
-        x0 = left + w * (0.5 + 0.40 * math.sin((beat * 0.61803398875) % math.tau))
-        swing = 0.16 * math.sin(self._elapsed * 1.3 + beat * 0.9)
-        half = 0.28 * w
-        path = QPainterPath()
-        path.moveTo(QPointF(x0, top))
-        path.lineTo(QPointF(x0 - half * (1.0 + swing) , bottom))
-        path.lineTo(QPointF(x0 + half * (1.0 - swing) , bottom))
-        path.closeSubpath()
-        # [v2.43.38] ネオン色（effects._neon_color は循環 import を避けて HSV 近似）
+        cones = spotlight_cones(self._elapsed, beat, context.spotlight_direction)
         color = QColor.fromHsv(int(((self._elapsed * 0.15 + beat * 0.1) % 1.0) * 360.0), 200, 255)
-        rgb = QColor(color.red(), color.green(), color.blue(), 0)
-        self._spotlight_item.setPen(Qt.PenStyle.NoPen)
-        brush = QBrush(QColor(color.red(), color.green(), color.blue(), min(150, int(150 * min(0.85, 0.55 * strength)))))
-        self._spotlight_item.setBrush(brush)
-        self._spotlight_item.setPath(path)
-        self._spotlight_item.setOpacity(min(0.85, 0.55 * strength))
+        opacity = min(0.85, 0.55 * strength)
+        for item, (sx, sy, fx, fy) in zip(self._spotlight_items, cones):
+            src = QPointF(left + sx * w, top + sy * h)
+            foc = QPointF(left + fx * w, top + fy * h)
+            axis = foc - src
+            length = max(1.0, math.hypot(axis.x(), axis.y()))
+            ux, uy = axis.x() / length, axis.y() / length
+            base = src + QPointF(ux * length * 1.10, uy * length * 1.10)
+            half = max(6.0, length * 0.16)
+            px, py = -uy, ux
+            path = QPainterPath()
+            path.moveTo(src)
+            path.lineTo(base + QPointF(px * half, py * half))
+            path.lineTo(base - QPointF(px * half, py * half))
+            path.closeSubpath()
+            gradient = QLinearGradient(src, base)
+            head = QColor(color.red(), color.green(), color.blue(), 165)
+            tail = QColor(color.red(), color.green(), color.blue(), 0)
+            gradient.setColorAt(0.0, head)
+            gradient.setColorAt(0.35, QColor(color.red(), color.green(), color.blue(), 110))
+            gradient.setColorAt(1.0, tail)
+            item.setPen(Qt.PenStyle.NoPen)
+            item.setBrush(QBrush(gradient))
+            item.setPath(path)
+            item.setOpacity(opacity)
+
+    def _update_split(self, context: EffectContext, strength: float) -> None:
+        # [v2.43.46] V31 #5: per-beat split pattern + beat-phase offset.
+        visible = (context.effect_enabled("screen_split") and strength > 0.0
+                   and not self._rect.isEmpty() and not self._display.isNull())
+        self._split_item.setVisible(visible)
+        if not visible:
+            self._split_item.strength = 0.0
+            return
+        snapshot = context.snapshot
+        beat = int(snapshot.beat_index) if snapshot.playing else int(self._elapsed)
+        amount = min(1.0, 0.35 + 0.65 * min(1.0, strength))
+        self._split_item.set_frame(self._display)
+        self._split_item.setPos(self._display_pos)
+        self._split_item.setScale(self._display_scale)
+        self._split_item.mode = beat % 4
+        self._split_item.offset = (0.030 * math.sin(math.pi * snapshot.beat_phase)
+                                   * amount)
+        self._split_item.strength = amount
+        self._split_item.setOpacity(1.0)   # reset() zeroes item opacity
+        self._split_item.update()
+
+    def _update_smoke(self, context: EffectContext, strength: float,
+                      kick_event: bool, dt: float) -> None:
+        # [v2.43.46] V31 #6: burst puffs rise from the bottom edge on kicks;
+        # drift puffs float around and persist in silence. Opacity is capped
+        # per puff so the photo stays readable.
+        visible = (context.effect_enabled("smoke") and strength > 0.0
+                   and not self._rect.isEmpty())
+        if not visible:
+            for item in self._smoke_items:
+                item.hide()
+            self._smoke_particles.clear()
+            return
+        mode = context.smoke_mode
+        amount = min(1.5, strength)
+        w = max(1.0, self._rect.width()); h = max(1.0, self._rect.height())
+        import random as _random
+        if kick_event and mode in ("burst", "both"):
+            count = int(3 + 5 * min(1.0, amount))
+            for _ in range(count):
+                if len(self._smoke_particles) >= len(self._smoke_items):
+                    break
+                self._smoke_particles.append({
+                    "x": _random.random() * w,
+                    "y": h * (0.92 + 0.06 * _random.random()),
+                    "vx": (_random.random() - 0.5) * 0.10 * w,
+                    "vy": (0.16 + 0.22 * _random.random()) * h,
+                    "age": 0.0,
+                    "life": 1.1 + 0.9 * _random.random(),
+                    "size": 0.10 + 0.08 * _random.random(),
+                    "grow": 0.20 + 0.16 * _random.random(),
+                    "peak": 0.10 * min(1.0, amount),
+                    "drift": False,
+                })
+        for particle in self._smoke_particles:
+            particle["age"] += dt
+            if not particle["drift"]:
+                particle["x"] += particle["vx"] * dt
+                particle["y"] -= particle["vy"] * dt
+        self._smoke_particles = [p for p in self._smoke_particles
+                                 if p["age"] < p["life"]]
+        drift = [p for p in self._smoke_particles if p["drift"]]
+        while mode in ("drift", "both") and len(drift) < 5:
+            index = len(drift)
+            drift.append({
+                "x": w * (0.15 + 0.7 * ((index * 0.37 + self._elapsed * 0.03) % 1.0)),
+                "y": h * (0.15 + 0.7 * ((index * 0.53 + self._elapsed * 0.02) % 1.0)),
+                "vx": 0.0, "vy": 0.0, "age": 0.0, "life": 1e9,
+                "size": 0.28 + 0.10 * index, "grow": 0.0,
+                "peak": 0.05 * min(1.0, amount), "drift": True,
+            })
+        self._smoke_particles = [p for p in self._smoke_particles if not p["drift"]]
+        if mode in ("drift", "both"):
+            self._smoke_particles += drift
+        for item, particle in zip(self._smoke_items, self._smoke_particles):
+            progress = min(1.0, particle["age"] / max(0.001, particle["life"]))
+            fade = 1.0 - progress if not particle["drift"] else 1.0
+            size = (particle["size"] + particle["grow"] * progress) * min(w, h)
+            if particle["drift"]:
+                x = particle["x"] + math.sin(self._elapsed * 0.10 + particle["size"]) * w * 0.06
+                y = particle["y"] + math.cos(self._elapsed * 0.08 + particle["size"]) * h * 0.05
+            else:
+                x, y = particle["x"], particle["y"]
+            item.setPos(self._rect.left() + x - size / 2.0,
+                        self._rect.top() + y - size / 2.0)
+            item.setScale(size / max(1.0, float(self._smoke_sprite.width())))
+            item.setOpacity(max(0.0, particle["peak"] * fade))
+            item.show()
+        for item in self._smoke_items[len(self._smoke_particles):]:
+            item.hide()
 
     def _update_flash(self, context: EffectContext, strength: float) -> None:
         visible = context.effect_enabled("beat_flash") and strength > 0.0 and self._flash_energy > 0.005
@@ -437,6 +622,8 @@ class P2EffectRenderer:
         self._elapsed = 0.0
         self._arc_energy = 0.0
         self._flash_energy = 0.0
+        if hasattr(self, "_smoke_particles"):
+            self._smoke_particles.clear()
         for item in self._items:
             item.hide()
             item.setOpacity(0.0)

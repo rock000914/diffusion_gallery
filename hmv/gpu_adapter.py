@@ -29,6 +29,7 @@ from hmv.contracts import (
     MusicEvent,
     MusicEventKind,
     normalize_pulse_origin,
+    spotlight_cones,
 )
 from hmv.gpu_effects import GpuFxParams
 
@@ -39,6 +40,7 @@ GPU_EFFECT_KEYS = (
     "outline", "line_ripple", "bass_shockwave", "spectrum",
     "laser_sweep", "energy_ring", "scanline", "energy_aura",
     "particles", "particle_burst", "electric_arc", "spotlight_laser",
+    "screen_split", "smoke",
 )
 
 # The Phase 2A graphic effects, kept as a named subset (the Phase 2
@@ -452,6 +454,16 @@ class GpuFxAdapter:
                 p.prism_amt = _clamp(
                     amount * min(3.6, context.scaled_strength("prism_distortion")), 0.0, 2.0)
 
+        # [v2.43.46] V31 #5: screen_split - pattern switches every beat,
+        # offset follows the beat phase and the strength.
+        if active["screen_split"]:
+            beat_index = int(snapshot.beat_index) if snapshot.playing else int(self._elapsed)
+            p.split_mode = beat_index % 4
+            p.split_amt = _clamp(0.35 + 0.65 * min(
+                1.0, context.scaled_strength("screen_split")))
+            p.split_off = (0.030 * math.sin(math.pi * _clamp(snapshot.beat_phase))
+                           * p.split_amt)
+
         palette = _neon_color(self._palette_index / 4.0)
         if active["color_rotation"]:
             p.tint_color = palette
@@ -474,7 +486,7 @@ class GpuFxAdapter:
             # the screen-blend (no blow-out) and the 0.12 safety flash is
             # untouched.
             p.bloom_str = min(
-                0.95, (0.34 + 0.42 * snapshot.bass + 0.20 * snapshot.mid)
+                0.95, (0.16 + 0.52 * snapshot.bass + 0.30 * snapshot.mid)
                 * min(2.0, context.scaled_strength("glow")) * guard * _breath)
             # [v2.43.41] glow 色相ドリフトは outline と同じ palette 位相。
             # p.tint_color(color_rotation) は破壊しない。
@@ -520,13 +532,17 @@ class GpuFxAdapter:
             p.arc_angle = getattr(self, "_arc_angle", 0.0)
         p.particles = tuple(self._update_particles(active, guard, dt))
 
-        # [v2.43.38] spotlight_laser: 画面上部ランダム x から下へ広がる扇形コーン、
-        # ゆっくり首を振る / 拍で位置が変わる。
+        # [v2.43.46] V31 #4: 2-3 cones from an edge source aiming at a
+        # drifting focus point. contracts.spotlight_cones keeps the CPU and
+        # GPU geometry identical (display fractions, y down); the shader
+        # receives iuv space (y up).
         if active["spotlight_laser"]:
             _strength = context.scaled_strength("spotlight_laser")
             _beat = snapshot.beat_index if snapshot.playing else 0
-            p.spotlight_x = 0.5 + 0.40 * math.sin((_beat * 0.61803398875) % math.tau)
-            p.spotlight_swing = 0.16 * math.sin(self._elapsed * 1.3 + _beat * 0.9)
+            cones = spotlight_cones(self._elapsed, _beat,
+                                    context.spotlight_direction)
+            p.spotlight_cones = tuple(
+                (sx, 1.0 - sy, fx, 1.0 - fy) for (sx, sy, fx, fy) in cones)
             p.spotlight_color = _neon_color((self._elapsed * 0.15 + _beat * 0.1) % 1.0)
             p.spotlight_opacity = min(0.85, 0.55 * _strength * guard)
 
@@ -629,6 +645,15 @@ class GpuFxAdapter:
                 2.0, aura_strength)
             # [v2.43.40] 色ゆっくり変化（_AURA_COLOR固定をやめる）
             p.aura_color = _neon_color((self._elapsed * 0.08 + snapshot.bar_index * 0.03) % 1.0)
+
+        # [v2.43.46] V31 #6: smoke - burst follows the kick envelope,
+        # drift is the ambient layer; ss_smoke_mode selects either/both.
+        if active["smoke"]:
+            mode = context.smoke_mode
+            p.smoke_amt = _clamp(min(1.5, context.scaled_strength("smoke")) / 1.5)
+            p.smoke_burst = self._kick_env if mode in ("burst", "both") else 0.0
+            p.smoke_drift = 1.0 if mode in ("drift", "both") else 0.0
+            p.smoke_time = self._elapsed
         return p
 
     def _update_particles(self, active, guard, dt) -> list:

@@ -128,6 +128,22 @@ def _blur_alpha(mask: QImage, radius: int) -> QImage:
                   QImage.Format.Format_Alpha8).copy()
 
 
+def _amplify_alpha(mask: QImage, gain: float) -> QImage:
+    """[v2.43.46] V31 #1: a wide blur spreads a thin edge mask very thin;
+    multiply the alpha back up so the halo is actually visible."""
+    width, height = mask.width(), mask.height()
+    if width <= 0 or height <= 0:
+        return mask.copy()
+    stride = mask.bytesPerLine()
+    source = np.frombuffer(mask.bits(), dtype=np.uint8).reshape(
+        height, stride)[:, :width].astype(np.float32)
+    values = np.clip(source * max(1.0, float(gain)), 0.0, 255.0).astype(np.uint8)
+    output = np.zeros((height, stride), dtype=np.uint8)
+    output[:, :width] = values
+    return QImage(output.data, width, height, stride,
+                  QImage.Format.Format_Alpha8).copy()
+
+
 def _tint_mask(mask: QImage, phase: float, opacity: float) -> QPixmap:
     width, height = mask.width(), mask.height()
     if width <= 0 or height <= 0:
@@ -1062,8 +1078,8 @@ class HmvEffectLayer:
         glows = ()
         if self._neon_glow_enabled:
             radius = max(4, min(14, round(min(width, height) * 0.030)))
-            glow = _blur_alpha(mask, radius)
-            glows = _tint_mask_series(glow, 0.86)
+            glow = _amplify_alpha(_blur_alpha(mask, radius), 12.0)
+            glows = _tint_mask_series(glow, 0.90)
         return outlines, glows
 
     def _layout_items(self) -> None:
@@ -1179,8 +1195,11 @@ class HmvEffectLayer:
             self._outline_item.hide()
         if active["glow"] and self._glow_pixmaps:
             # [v2.43.41] V26 #2：4〜8秒呼吸 + 色相ドリフト + 拍併用
+            # [v2.43.46] V31 #1: the base was too low to be visible on
+            # mid-tone photos; weight the music terms much higher while
+            # keeping a small always-on base (the glow settles in silence).
             _breath = 0.9 + 0.1 * math.sin(math.tau * self._elapsed / 6.0)
-            opacity = min(0.95, (0.40 + 0.58 * snapshot.bass + 0.28 * snapshot.mid)
+            opacity = min(0.95, (0.03 + 0.62 * snapshot.bass + 0.33 * snapshot.mid)
                           * self._response("glow") * self._readability_guard * _breath)
             self._glow_item.setOpacity(opacity)
             self._glow_item.setScale(self._image_scale * _breath)

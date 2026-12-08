@@ -480,8 +480,13 @@ class HmvAudioTests(unittest.TestCase):
                          second.snapshot(1234, timestamp_monotonic=1.0))
         stat = path.stat()
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        # [v2.43.46] V31 #7: an mtime touch alone (Google Drive sync) must
+        # NOT invalidate the cache; only content changes do.
         third = self.analyzer().analyze(path)
-        self.assertFalse(third.from_cache)
+        self.assertTrue(third.from_cache)
+        self.write_audio("cached.wav", beat_track(duration=5.0))
+        fourth = self.analyzer().analyze(path)
+        self.assertFalse(fourth.from_cache)
 
     def test_corrupt_cache_is_reanalyzed(self):
         path = self.write_audio("corrupt-cache.wav", beat_track(duration=2.0))

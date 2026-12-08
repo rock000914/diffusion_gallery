@@ -115,6 +115,9 @@ uniform vec3 u_outline_color;
 uniform float u_outline_opacity;
 uniform float u_outline_echo_scale;
 uniform float u_outline_echo_opacity;   // [v2.43.42] GPU輪郭エコー
+uniform float u_split_amt;             // [v2.43.46] V31 #5 screen_split
+uniform int u_split_mode;
+uniform float u_split_off;
 
 vec2 letterbox(vec2 uv) {
     float va = u_resolution.x / u_resolution.y;
@@ -140,6 +143,26 @@ void main() {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         frag_color = u_bg;
         return;
+    }
+    // [v2.43.46] V31 #5 screen_split: per-beat split/mirror patterns with a
+    // strength-scaled beat offset. Seams stay continuous (edges clamp).
+    if (u_split_amt > 0.001) {
+        vec2 suv = uv;
+        float off = u_split_off;
+        int mode = u_split_mode;
+        if (mode == 0 || mode == 2) {
+            suv.x = suv.x <= 0.5 ? suv.x - off : 1.0 - suv.x + off;
+        }
+        if (mode == 1 || mode == 2) {
+            suv.y = suv.y <= 0.5 ? suv.y - off : 1.0 - suv.y + off;
+        }
+        if (mode == 3) {
+            vec2 cell = step(vec2(0.5), suv);
+            vec2 local = abs(suv - 0.5);
+            vec2 flip = mix(vec2(1.0), vec2(-1.0), cell);
+            suv = 0.5 + local * flip + off * (cell * 2.0 - 1.0) * 3.0;
+        }
+        uv = clamp(suv, 0.0, 1.0);
     }
     float aspect = u_tex_size.x / u_tex_size.y;
     uv = (uv - u_origin) / max(u_scale, 0.05) + u_origin;
@@ -266,10 +289,10 @@ uniform float u_spectrum_opacity;
 uniform float u_laser_phase;
 uniform float u_laser_opacity;
 uniform vec3 u_laser_color;
-uniform float u_spotlight_x;
-uniform float u_spotlight_swing;
 uniform float u_spotlight_opacity;
 uniform vec3 u_spotlight_color;
+uniform vec4 u_spot_cones[3];
+uniform int u_spot_count;
 uniform float u_ring_radius;
 uniform float u_ring_inner;
 uniform float u_ring_opacity;
@@ -285,6 +308,10 @@ uniform float u_arc_energy;
 uniform float u_arc_time;
 uniform float u_arc_y;
 uniform float u_arc_angle;
+uniform float u_smoke_amt;
+uniform float u_smoke_burst;
+uniform float u_smoke_drift;
+uniform float u_smoke_time;
 
 vec2 letterbox(vec2 uv) {
     float va = u_resolution.x / u_resolution.y;
@@ -311,6 +338,19 @@ vec3 neon_color(float t) {
 float band_at(float dist, float radius, float half_width, float aa) {
     return 1.0 - smoothstep(half_width - aa, half_width + aa,
                             abs(dist - radius));
+}
+
+float smoke_hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float smoke_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(smoke_hash(i), smoke_hash(i + vec2(1.0, 0.0)), u.x),
+               mix(smoke_hash(i + vec2(0.0, 1.0)), smoke_hash(i + vec2(1.0, 1.0)), u.x),
+               u.y);
 }
 
 void main() {
@@ -387,14 +427,29 @@ void main() {
             c += (u_laser_color * glow
                   + vec3(0.80392, 0.98824, 1.0) * core) * u_laser_opacity * fade_down;
         }
-        // spotlight_laser: downward cone from a random top point, slow swing.
+        // spotlight_laser: [v2.43.46] V31 #4: 2-3 cones aiming from an edge
+        // source at a drifting focus point (direction: top/bottom/both).
+        // Geometry comes from contracts.spotlight_cones via the adapter;
+        // here we draw a soft wedge per cone in aspect-corrected space.
         if (u_spotlight_opacity > 0.001) {
-            vec2 sp = iuv - vec2(u_spotlight_x + u_spotlight_swing * 0.0, 0.0);
-            float ang = atan(sp.x, max(sp.y, 0.0001));                 // from downward vertical
-            float cone = 1.0 - smoothstep(0.22, 0.30, abs(ang - u_spotlight_swing));
-            float down = smoothstep(0.0, 0.06, sp.y);
-            float fall = 1.0 - smoothstep(0.35, 1.05, sp.y);
-            c += u_spotlight_color * cone * down * fall * u_spotlight_opacity;
+            for (int i = 0; i < 3; i++) {
+                if (i >= u_spot_count) break;
+                vec4 cone = u_spot_cones[i];
+                vec2 src = vec2(cone.x * aspect, cone.y);
+                vec2 foc = vec2(cone.z * aspect, cone.w);
+                vec2 here = vec2(iuv.x * aspect, iuv.y);
+                vec2 axis = foc - src;
+                float len = max(0.001, length(axis));
+                vec2 dir = axis / len;
+                vec2 d = here - src;
+                float t = dot(d, dir);
+                float perp = abs(d.x * dir.y - d.y * dir.x);
+                float hw = max(0.012, t * 0.16);
+                float along = smoothstep(0.0, 0.06, t)
+                            * (1.0 - smoothstep(len * 0.85, len * 1.25, t));
+                float beam = (1.0 - smoothstep(hw * 0.25, hw, perp)) * along;
+                c += u_spotlight_color * beam * u_spotlight_opacity;
+            }
         }
         // electric_arc: lightning across the fitted width. The CPU
         // path is an 18-point polyline with monotonic x, so the curve
@@ -468,6 +523,24 @@ void main() {
                 }
             }
         }
+    }
+
+    // [v2.43.46] V31 #6 smoke: procedural fbm in the composite pass (no
+    // extra pass). Drift is a slow ambient layer; burst rises from the
+    // bottom edge and fades with the kick envelope. Opacity is capped so
+    // the photo stays readable.
+    if (inside && u_smoke_amt > 0.001) {
+        vec2 suv = vec2(iuv.x * aspect * 2.0, iuv.y * 3.0 - u_smoke_time * 0.10);
+        float n = smoke_noise(suv) * 0.55
+                + smoke_noise(suv * 2.13 + 5.7) * 0.30
+                + smoke_noise(suv * 4.31 + 11.3) * 0.15;
+        float from_bottom = 1.0 - iuv.y;                    // iuv.y=1 is top
+        float drift = smoothstep(0.42, 0.88, n) * 0.22 * u_smoke_drift;
+        float burst = smoothstep(0.30, 0.85, n + 0.45 * from_bottom)
+                    * (0.20 + 0.80 * from_bottom) * u_smoke_burst;
+        float amt = clamp((drift + burst) * u_smoke_amt, 0.0, 0.38);
+        vec3 smoke_col = mix(vec3(0.42, 0.48, 0.58), vec3(0.92, 0.96, 1.0), n);
+        c = mix(c, smoke_col, amt);
     }
 
     vec3 bf_add = u_beat_color * clamp(u_beat_flash, 0.0, 0.12);   // [v2.43.39] 安全上限0.12
@@ -546,6 +619,13 @@ class GpuFxParams:
     prism_amt: float = 0.0
     tint_color: tuple = (0.0, 0.0, 0.0)
     tint_mix: float = 0.0
+    split_amt: float = 0.0        # [v2.43.46] V31 #5 screen_split
+    split_mode: int = 0
+    split_off: float = 0.0
+    smoke_amt: float = 0.0        # [v2.43.46] V31 #6 smoke
+    smoke_burst: float = 0.0
+    smoke_drift: float = 0.0
+    smoke_time: float = 0.0
     bloom_str: float = 0.0
     flash: float = 0.0
     beat_flash: float = 0.0
@@ -568,6 +648,7 @@ class GpuFxParams:
     spotlight_swing: float = 0.0
     spotlight_opacity: float = 0.0
     spotlight_color: tuple = (0.0, 0.0, 0.0)
+    spotlight_cones: tuple = ()   # [v2.43.46] up to 3 x (sx, sy, fx, fy) in iuv space
     ring_radius: float = 0.0
     ring_inner: float = 0.0
     ring_opacity: float = 0.0
@@ -1024,6 +1105,9 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_outline_opacity", float(p.outline_opacity))
         prog.setUniformValue1f("u_outline_echo_scale", float(getattr(p, "outline_echo_scale", 1.0)))
         prog.setUniformValue1f("u_outline_echo_opacity", float(getattr(p, "outline_echo_opacity", 0.0)))
+        prog.setUniformValue1f("u_split_amt", float(p.split_amt))
+        prog.setUniformValue1i("u_split_mode", int(p.split_mode))
+        prog.setUniformValue1f("u_split_off", float(p.split_off))
         self._texture.bind(0)
         prog.setUniformValue("u_tex", 0)
         self._vao.bind()
@@ -1079,11 +1163,15 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue(
             "u_laser_color",
             QVector3D(p.laser_color[0], p.laser_color[1], p.laser_color[2]))
-        prog.setUniformValue1f("u_spotlight_x", float(p.spotlight_x))
-        prog.setUniformValue1f("u_spotlight_swing", float(p.spotlight_swing))
         prog.setUniformValue1f("u_spotlight_opacity", float(p.spotlight_opacity))
         prog.setUniformValue("u_spotlight_color",
                              QVector3D(p.spotlight_color[0], p.spotlight_color[1], p.spotlight_color[2]))
+        cones = tuple(p.spotlight_cones)[:3]
+        for i in range(3):
+            cone = cones[i] if i < len(cones) else (0.0, 0.0, 0.5, 0.5)
+            prog.setUniformValue(f"u_spot_cones[{i}]",
+                                 QVector4D(cone[0], cone[1], cone[2], cone[3]))
+        prog.setUniformValue1i("u_spot_count", len(cones))
         prog.setUniformValue1f("u_ring_radius", float(p.ring_radius))
         prog.setUniformValue1f("u_ring_inner", float(p.ring_inner))
         prog.setUniformValue1f("u_ring_opacity", float(p.ring_opacity))
@@ -1101,6 +1189,10 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_arc_time", float(p.arc_time))
         prog.setUniformValue1f("u_arc_y", float(p.arc_y))
         prog.setUniformValue1f("u_arc_angle", float(p.arc_angle))
+        prog.setUniformValue1f("u_smoke_amt", float(p.smoke_amt))
+        prog.setUniformValue1f("u_smoke_burst", float(p.smoke_burst))
+        prog.setUniformValue1f("u_smoke_drift", float(p.smoke_drift))
+        prog.setUniformValue1f("u_smoke_time", float(p.smoke_time))
         gl.glActiveTexture(_GL_TEXTURE0)
         gl.glBindTexture(_GL_TEXTURE_2D, self._fbo_scene.texture())
         prog.setUniformValue("u_scene", 0)

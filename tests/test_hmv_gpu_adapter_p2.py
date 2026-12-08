@@ -44,7 +44,7 @@ class GpuFxAdapterPhase2Tests(unittest.TestCase):
     def test_phase2_keys_are_in_app_facing_set(self):
         # Phase 2B integration: the Phase 2A graphic effects are now
         # accepted by the app path decision.
-        self.assertEqual(len(GPU_EFFECT_KEYS), 23)   # [v2.43.38] + spotlight_laser
+        self.assertEqual(len(GPU_EFFECT_KEYS), 25)   # [v2.43.46] + screen_split + smoke
         self.assertEqual(len(PHASE2_EFFECT_KEYS), 8)
         for key in PHASE2_EFFECT_KEYS:
             self.assertIn(key, GPU_EFFECT_KEYS)
@@ -154,7 +154,7 @@ class GpuFxAdapterPhase2Tests(unittest.TestCase):
         context = _context(keys=("outline",), snapshot=snapshot)
         params = self.adapter.update(context, (), 16)
         response = 1.0 - math.exp(-3.0)
-        expected = (0.42 + 0.36 * snapshot.energy) * (0.65 + 0.35 * response)
+        expected = (0.36 * snapshot.energy + 0.12 * 0.0) * response   # [v2.43.46] V31 #2: no floor
         self.assertAlmostEqual(params.outline_opacity, expected * 0.85, delta=0.02)   # V26 #1 揺らぎ sin(0)=0 -> 0.85
         self.assertEqual(params.outline_color,
                          (72 / 255.0, 225 / 255.0, 1.0))

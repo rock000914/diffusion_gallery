@@ -376,9 +376,11 @@ class HmvEffectTests(unittest.TestCase):
                     self.assertEqual(frame.pixelColor(x, y).alpha(), expected_alpha)
 
     def test_neon_outline_is_thin_and_multicolor_without_glow(self):
-        self.layer.update(self._context(), (), 0)
+        loud = AudioSnapshot(playing=True, rms=0.8, sub_bass=0.8, bass=0.8,
+                             mid=0.8, high=0.8, onset=0.8, beat=0.8)
+        self.layer.update(self._context(snapshot=loud), (), 0)
         before = self._render()
-        self.layer.update(self._context(("outline",)), (), 0)
+        self.layer.update(self._context(("outline",), snapshot=loud), (), 0)
         after = self._render()
         self.assertTrue(self._item("hmv.outline").isVisible())
         self.assertFalse(self._item("hmv.glow").isVisible())

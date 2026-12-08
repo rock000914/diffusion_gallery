@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from types import MappingProxyType
@@ -30,6 +31,46 @@ class MusicEventKind(str, Enum):
 
 SPECTRUM_BIN_COUNT = 24
 PULSE_ORIGINS = ("center", "top", "bottom", "left", "right")
+SPOTLIGHT_DIRECTIONS = ("top", "bottom", "both")
+SMOKE_MODES = ("burst", "drift", "both")
+
+
+def normalize_smoke_mode(value: object) -> str:
+    mode = str(value or "both").strip().lower()
+    return mode if mode in SMOKE_MODES else "both"
+
+
+def normalize_spotlight_direction(value: object) -> str:
+    direction = str(value or "top").strip().lower()
+    return direction if direction in SPOTLIGHT_DIRECTIONS else "top"
+
+
+def spotlight_cones(elapsed: float, beat: int, direction: object,
+                    count: int = 3) -> tuple[tuple[float, float, float, float], ...]:
+    """[v2.43.46] V31 #4: deterministic cone geometry shared by CPU/GPU.
+
+    Returns (source_x, source_y, focus_x, focus_y) in display fractions
+    (x: 0..1 left→right, y: 0..1 top→bottom). The source sits on the edge
+    selected by ``direction``; the focus drifts slowly and jumps with the
+    beat, so each cone aims at a point of the image instead of radiating
+    straight down.
+    """
+    mode = normalize_spotlight_direction(direction)
+    t = max(0.0, float(elapsed))
+    b = float(max(0, int(beat)))
+    cones = []
+    for index in range(max(1, min(4, int(count)))):
+        focus_x = 0.5 + 0.30 * math.sin(t * 0.50 + index * 2.10 + b * 0.35)
+        focus_y = 0.5 + 0.22 * math.sin(t * 0.72 + 1.10 + index * 1.70 + b * 0.22)
+        source_x = 0.5 + 0.40 * math.sin(t * 0.45 + index * 1.30 + b * 0.60)
+        if mode == "bottom":
+            source_y = 1.0
+        elif mode == "both":
+            source_y = 0.0 if index % 2 == 0 else 1.0
+        else:
+            source_y = 0.0
+        cones.append((source_x, source_y, focus_x, focus_y))
+    return tuple(cones)
 
 
 def normalize_pulse_origin(value: object) -> str:
@@ -175,6 +216,8 @@ EFFECT_SPECS: tuple[EffectSpec, ...] = (
     EffectSpec("energy_aura", "ss_reactive_energy_aura", "エネルギーオーラ", "p2"),
     EffectSpec("beat_flash", "ss_reactive_beat_flash", "拍フラッシュ", "p2", False),
     EffectSpec("spotlight_laser", "ss_reactive_spotlight_laser", "スポットライトレーザー", "p2", False),
+    EffectSpec("screen_split", "ss_reactive_screen_split", "画面分割", "p1", False),
+    EffectSpec("smoke", "ss_reactive_smoke", "スモーク", "p1", False),
 )
 EFFECT_SPEC_BY_KEY: Mapping[str, EffectSpec] = MappingProxyType(
     {spec.key: spec for spec in EFFECT_SPECS})
@@ -193,6 +236,8 @@ class EffectContext:
     sequence_mode: bool = False
     sequence_index: int = 0
     pulse_origin: str = "center"
+    spotlight_direction: str = "top"
+    smoke_mode: str = "both"
     suppress_beat_events: bool = False
     suppress_beat_zoom: bool = False
     beat_pulse_active: bool = False
@@ -207,6 +252,9 @@ class EffectContext:
         object.__setattr__(self, "strengths", MappingProxyType(dict(self.strengths)))
         object.__setattr__(self, "sequence_index", max(0, int(self.sequence_index)))
         object.__setattr__(self, "pulse_origin", normalize_pulse_origin(self.pulse_origin))
+        object.__setattr__(self, "spotlight_direction",
+                           normalize_spotlight_direction(self.spotlight_direction))
+        object.__setattr__(self, "smoke_mode", normalize_smoke_mode(self.smoke_mode))
 
     def effect_enabled(self, key: str) -> bool:
         spec = EFFECT_SPEC_BY_KEY.get(key)

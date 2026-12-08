@@ -52,7 +52,7 @@ from .contracts import (
 
 
 ANALYZER_VERSION = "hmv-audio-15"
-_CACHE_FORMAT = 5
+_CACHE_FORMAT = 6
 _LOCAL_TEMPO_WINDOW_SECONDS = 12.0
 _LOCAL_TEMPO_STEP_SECONDS = 6.0
 _LOCAL_PRIORITY_CONTEXT_SECONDS = 15.0
@@ -538,11 +538,14 @@ class AudioFeatureAnalyzer:
             raise AudioAnalysisError(f"invalid audio stream information: {path}")
         return info
 
-    def _cache_key(self, path: Path, stat: os.stat_result) -> str:
+    def _cache_key(self, path: Path, stat: os.stat_result, digest: str) -> str:
+        # [v2.43.46] V31 #7: content digest instead of mtime. Google Drive
+        # sync folders touch mtime on every sync, which invalidated the
+        # cache on every launch even when the audio was unchanged.
         identity = {
             "path": os.path.normcase(str(path)),
             "size": int(stat.st_size),
-            "mtime_ns": int(stat.st_mtime_ns),
+            "content_digest": digest,
             "analyzer_version": ANALYZER_VERSION,
             "cache_format": _CACHE_FORMAT,
             "hop_seconds": self.hop_seconds,
@@ -552,10 +555,36 @@ class AudioFeatureAnalyzer:
         encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
+    @staticmethod
+    def content_digest(path: str | os.PathLike[str]) -> str:
+        """Size + sampled SHA-256 of the file content (sync-safe identity).
+
+        Full files up to 4 MiB are hashed; larger files hash the first,
+        middle and last 1 MiB plus the size, which is enough to notice a
+        replaced or edited track without reading a whole medley from Drive.
+        """
+        file_path = Path(path)
+        size = file_path.stat().st_size
+        chunk = 1 << 20
+        digest = hashlib.sha256()
+        digest.update(str(size).encode("ascii"))
+        with file_path.open("rb") as handle:
+            if size <= chunk * 4:
+                for block in iter(lambda: handle.read(chunk), b""):
+                    digest.update(block)
+            else:
+                digest.update(handle.read(chunk))
+                handle.seek(size // 2)
+                digest.update(handle.read(chunk))
+                handle.seek(max(0, size - chunk))
+                digest.update(handle.read(chunk))
+        return digest.hexdigest()
+
     def _cache_path(self, key: str) -> Path:
         return self.cache_dir / f"hmv-audio-{key}.npz"
 
-    def _load_cache(self, key: str, path: Path, stat: os.stat_result) -> AudioAnalysisResult | None:
+    def _load_cache(self, key: str, path: Path, stat: os.stat_result,
+                    digest: str) -> AudioAnalysisResult | None:
         if not self.use_cache:
             return None
         cache_path = self._cache_path(key)
@@ -567,7 +596,7 @@ class AudioFeatureAnalyzer:
                 if (metadata.get("key") != key or metadata.get("version") != ANALYZER_VERSION
                         or metadata.get("cache_format") != _CACHE_FORMAT):
                     return None
-                if metadata.get("size") != stat.st_size or metadata.get("mtime_ns") != stat.st_mtime_ns:
+                if metadata.get("size") != stat.st_size or metadata.get("content_digest") != digest:
                     return None
                 arrays = {
                     name: np.asarray(payload[name])
@@ -671,6 +700,7 @@ class AudioFeatureAnalyzer:
         key: str,
         path: Path,
         stat: os.stat_result,
+        digest: str,
         result: AudioAnalysisResult,
     ) -> None:
         if not self.use_cache:
@@ -685,6 +715,7 @@ class AudioFeatureAnalyzer:
                 "path": os.path.normcase(str(path)),
                 "size": int(stat.st_size),
                 "mtime_ns": int(stat.st_mtime_ns),
+                "content_digest": digest,
                 "duration_ms": result.duration_ms,
                 "sample_rate": result.sample_rate,
                 "bpm": result.bpm,
@@ -759,8 +790,9 @@ class AudioFeatureAnalyzer:
         resolved, stat = self._resolve_and_stat(path)
         info = self._audio_info(resolved)
         check_cancel()
-        key = self._cache_key(resolved, stat)
-        cached = self._load_cache(key, resolved, stat)
+        digest = self.content_digest(resolved)
+        key = self._cache_key(resolved, stat, digest)
+        cached = self._load_cache(key, resolved, stat, digest)
         initial_anchors = None
         if cached is not None:
             check_cancel()
@@ -996,7 +1028,7 @@ class AudioFeatureAnalyzer:
                             prefix_count, self._merge_ranges(usable_ranges), False,
                             initial_anchors, priority_only=True, decoded_end=decoded_end,
                         )
-                        self._save_cache(key, resolved, stat, partial)
+                        self._save_cache(key, resolved, stat, digest, partial)
                         with self._lock:
                             self._current = partial
                         self._emit(
@@ -1017,15 +1049,17 @@ class AudioFeatureAnalyzer:
         check_cancel()
         try:
             final_stat = resolved.stat()
+            final_digest = self.content_digest(resolved)
         except OSError as exc:
             raise AudioAnalysisError(f"audio file disappeared during analysis: {resolved}") from exc
-        if (final_stat.st_size, final_stat.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
+        # [v2.43.46] V31 #7: content identity, not mtime (Drive sync touches it).
+        if final_stat.st_size != stat.st_size or final_digest != digest:
             raise AudioAnalysisError(f"audio file changed during analysis: {resolved}")
 
         result = analyse_features(
             total_frames, ((0.0, duration_seconds),), True, initial_anchors,
         )
-        self._save_cache(key, resolved, stat, result)
+        self._save_cache(key, resolved, stat, digest, result)
         self._emit(progress_callback, "done", total_frames, total_frames, "analysis complete", check_cancel)
         with self._lock:
             self._current = result

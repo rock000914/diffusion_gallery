@@ -153,7 +153,10 @@ import math
 # この判定は重い import (scipy / librosa 等) より前に行い、再起動先で同じ
 # import を二重に払わないようにする。main() 側にも同じ判定が残っているが、
 # 到達時点では exe 名が pythonw になっているため無害に素通りする。
-if os.name == "nt" and not getattr(sys, "frozen", False):
+# [v2.43.46] テストは png_viewer を import するため、スクリプト実行時
+# (__name__ == "__main__") 以外は再起動しない（import で sys.exit しない）。
+if (os.name == "nt" and not getattr(sys, "frozen", False)
+        and __name__ == "__main__"):
     if os.path.basename(sys.executable).lower() == "python.exe":
         _pythonw_path = os.path.join(
             os.path.dirname(sys.executable), "pythonw.exe")
@@ -248,6 +251,8 @@ from hmv.contracts import (
     SlidePlan,
     SlideSource,
     normalize_pulse_origin,
+    normalize_smoke_mode,
+    normalize_spotlight_direction,
     pulse_origin_xy,
 )
 from hmv.director import PerformanceDirector
@@ -356,7 +361,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.45"
+APP_VERSION  = "v2.43.46"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -2795,6 +2800,8 @@ HMV_PRESET_DEFAULTS = {
     # [v2.43.40] energy_aura 常時表示（独立、既定OFF）
     "ss_reactive_energy_aura_always": False,
     "ss_anim_pulse_origin": "center",
+    "ss_spotlight_direction": "top",
+    "ss_smoke_mode": "both",
     # [v2.43.38] ss_effect_order_mode は撤去（旧値が残っていても無視してランダムローテーション）。
     "ss_anim_pool": ["fade", "slide_lr", "slide_ud", "zoom", "pulse"],
     "ss_bgm_speed": 1.0,
@@ -9213,6 +9220,9 @@ class FullViewer(QDialog):
             sequence_mode=False,
             sequence_index=0,
             pulse_origin=self._pulse_origin(),
+            spotlight_direction=normalize_spotlight_direction(
+                self._audio_cfg("ss_spotlight_direction", "top")),
+            smoke_mode=normalize_smoke_mode(self._audio_cfg("ss_smoke_mode", "both")),
             suppress_beat_events=silent,
             suppress_beat_zoom=kick_owns_beat,
             beat_pulse_active=(beat_pulse_enabled and not kick_owns_beat
@@ -12914,9 +12924,37 @@ class LoraStatsWindow(QDialog):
 #  BPM 自動検出 (v2.30) — librosa 遅延 import + JSON キャッシュ
 # ══════════════════════════════════════════════════════════════════════════════
 BPM_CACHE_FILE = APP_DIR / "bpm_cache.json"
-BPM_DETECT_VERSION = 2
+BPM_DETECT_VERSION = 3
 _bpm_cache: dict | None = None
 _bpm_cache_lock = threading.Lock()
+
+
+def _file_content_digest(path: str) -> str | None:
+    """[v2.43.46] V31 #7: sync-safe file identity (size + sampled SHA-256).
+
+    Google Drive touches mtime on every sync; the BPM cache used to key on
+    it and therefore missed on every launch. Up to 4 MiB is hashed fully;
+    larger files hash the first/middle/last 1 MiB plus the size.
+    """
+    import hashlib
+    try:
+        size = os.stat(path).st_size
+        chunk = 1 << 20
+        digest = hashlib.sha256()
+        digest.update(str(size).encode("ascii"))
+        with open(path, "rb") as handle:
+            if size <= chunk * 4:
+                for block in iter(lambda: handle.read(chunk), b""):
+                    digest.update(block)
+            else:
+                digest.update(handle.read(chunk))
+                handle.seek(size // 2)
+                digest.update(handle.read(chunk))
+                handle.seek(max(0, size - chunk))
+                digest.update(handle.read(chunk))
+        return digest.hexdigest()
+    except OSError:
+        return None
 
 def _load_bpm_cache() -> dict:
     """bpm_cache.json を読み込む。壊れていれば空 dict。"""
@@ -12955,10 +12993,12 @@ def detect_bpm_details(path: str, sample_sec: int = 30,
         st = os.stat(path)
     except OSError:
         return None
+    digest = _file_content_digest(path)
     with _bpm_cache_lock:
         ent = _load_bpm_cache().get(path)
         if (use_cache and ent and ent.get("version") == BPM_DETECT_VERSION
-                and ent.get("mtime_ns") == st.st_mtime_ns and ent.get("size") == st.st_size):
+                and ent.get("digest") == digest and digest is not None
+                and ent.get("size") == st.st_size):
             try:
                 bpm = float(ent["bpm"])
                 beats = tuple(float(value) for value in ent["beats"])
@@ -12982,7 +13022,7 @@ def detect_bpm_details(path: str, sample_sec: int = 30,
     with _bpm_cache_lock:
         cache = _load_bpm_cache()
         cache[path] = {"version": BPM_DETECT_VERSION, "mtime_ns": st.st_mtime_ns,
-                       "size": st.st_size, "bpm": bpm, "beats": beats}
+                       "digest": digest, "size": st.st_size, "bpm": bpm, "beats": beats}
         _save_bpm_cache()
     return bpm, beats
 
@@ -13110,7 +13150,8 @@ def detect_bpm_reference(path: str, sample_sec: int = 30):
     with _bpm_cache_lock:
         entry = _load_bpm_cache().get(path)
     if (entry and entry.get("version") == BPM_DETECT_VERSION
-            and entry.get("mtime_ns") == st.st_mtime_ns
+            and entry.get("digest") is not None
+            and entry.get("digest") == _file_content_digest(path)
             and entry.get("size") == st.st_size):
         try:
             bpm = float(entry["bpm"])
@@ -13962,6 +14003,24 @@ class SettingsDialog(QDialog):
         self._ss_anim_pulse_origin.setCurrentIndex(
             self._ss_anim_pulse_origin.findData(_origin))
         fg.addRow(T("パルスの拡大起点:"), self._ss_anim_pulse_origin)
+        # [v2.43.46] V31 #4: spotlight_laser の向き（下から／上から／上下から）
+        self._ss_spotlight_direction = QComboBox()
+        for _code, _label in (("top", T("上から")), ("bottom", T("下から")),
+                              ("both", T("上下から"))):
+            self._ss_spotlight_direction.addItem(_label, _code)
+        _spot_dir = normalize_spotlight_direction(
+            self._cfg.get("ss_spotlight_direction", "top"))
+        self._ss_spotlight_direction.setCurrentIndex(
+            self._ss_spotlight_direction.findData(_spot_dir))
+        fg.addRow(T("スポットライトの向き:"), self._ss_spotlight_direction)
+        # [v2.43.46] V31 #6: smoke mode (burst / drift / both)
+        self._ss_smoke_mode = QComboBox()
+        for _code, _label in (("burst", T("噴出")), ("drift", T("漂い")),
+                              ("both", T("両方"))):
+            self._ss_smoke_mode.addItem(_label, _code)
+        _smoke_mode = normalize_smoke_mode(self._cfg.get("ss_smoke_mode", "both"))
+        self._ss_smoke_mode.setCurrentIndex(self._ss_smoke_mode.findData(_smoke_mode))
+        fg.addRow(T("スモークの動き:"), self._ss_smoke_mode)
         self._fx_renderer = QComboBox()
         for _code, _label in (
                 ("auto", T("自動（GPU優先）")),
@@ -14432,6 +14491,12 @@ class SettingsDialog(QDialog):
             if hasattr(self, "_ss_anim_pulse_origin"):
                 self._cfg["ss_anim_pulse_origin"] = normalize_pulse_origin(
                     self._ss_anim_pulse_origin.currentData())
+            if hasattr(self, "_ss_spotlight_direction"):
+                self._cfg["ss_spotlight_direction"] = normalize_spotlight_direction(
+                    self._ss_spotlight_direction.currentData())
+            if hasattr(self, "_ss_smoke_mode"):
+                self._cfg["ss_smoke_mode"] = normalize_smoke_mode(
+                    self._ss_smoke_mode.currentData())
             if hasattr(self, "_fx_renderer"):
                 self._cfg["fx_renderer"] = str(self._fx_renderer.currentData())
             if hasattr(self, "_fx_quality"):
