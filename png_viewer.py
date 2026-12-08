@@ -260,7 +260,7 @@ from hmv.effect_widgets import AnimatedToggle, EffectControl, EffectGrid
 from hmv.effects import HmvEffectLayer, prefetch_neon_assets, shutdown_neon_assets
 from hmv.effects_p2 import P2EffectRenderer
 from hmv.gpu_adapter import GPU_EFFECT_KEYS, GpuFxAdapter
-from hmv.rotation import RandomRotation
+from hmv.rotation import DjRotation, RandomRotation
 from hmv.gpu_effects import ShaderEffectView
 from hmv.initialization import HmvInitializationError, InitializationProgress
 from hmv.slideshow import SlideshowEngine, SyncMode, click_direction
@@ -361,7 +361,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.46"
+APP_VERSION  = "v2.43.47"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -2802,6 +2802,7 @@ HMV_PRESET_DEFAULTS = {
     "ss_anim_pulse_origin": "center",
     "ss_spotlight_direction": "top",
     "ss_smoke_mode": "both",
+    "ss_effect_mode": "rotation",
     # [v2.43.38] ss_effect_order_mode は撤去（旧値が残っていても無視してランダムローテーション）。
     "ss_anim_pool": ["fade", "slide_lr", "slide_ud", "zoom", "pulse"],
     "ss_bgm_speed": 1.0,
@@ -9168,11 +9169,17 @@ class FullViewer(QDialog):
         # 有効化エフェクトから 3〜5 個をランダム同時表示。4/8 拍境界でのみ入れ替え、
         # 直前と同一組み合わせは避ける。拍は snapshot.beat_index（V22 と同じ情報源）。
         rotation = getattr(self, "_hmv_rotation", None)
-        if rotation is None:
-            rotation = RandomRotation(); self._hmv_rotation = rotation
+        _rotation_mode = str(self._audio_cfg("ss_effect_mode", "rotation"))
+        if rotation is None or getattr(rotation, "mode", "rotation") != _rotation_mode:
+            # [v2.43.46] V32 #3: DJ mode switches pools by song section.
+            rotation = (DjRotation() if _rotation_mode == "dj" else RandomRotation())
+            self._hmv_rotation = rotation
         if selected is None:
             candidates = [key for key, is_on in enabled.items() if is_on]
-            selected = rotation.update(int(getattr(snapshot, "beat_index", 0) or 0), candidates)
+            selected = rotation.update(
+                int(getattr(snapshot, "beat_index", 0) or 0), candidates,
+                section=getattr(snapshot, "section", None),
+                drop_intensity=float(getattr(snapshot, "drop_intensity", 0.0) or 0.0))
             # 選ばれていないエフェクトは「無効」と同じ扱い（イベントで発火しない）
             enabled = {key: (bool(is_on) and key in selected) for key, is_on in enabled.items()}
         strengths = {
@@ -14021,6 +14028,15 @@ class SettingsDialog(QDialog):
         _smoke_mode = normalize_smoke_mode(self._cfg.get("ss_smoke_mode", "both"))
         self._ss_smoke_mode.setCurrentIndex(self._ss_smoke_mode.findData(_smoke_mode))
         fg.addRow(T("スモークの動き:"), self._ss_smoke_mode)
+        # [v2.43.46] V32 #3: DJ mode (section-aware pools) vs plain rotation.
+        self._ss_effect_mode = QComboBox()
+        for _code, _label in (("rotation", T("ランダムローテーション")),
+                              ("dj", T("DJモード（展開に合わせる）"))):
+            self._ss_effect_mode.addItem(_label, _code)
+        _effect_mode = str(self._cfg.get("ss_effect_mode", "rotation"))
+        _effect_index = self._ss_effect_mode.findData(_effect_mode)
+        self._ss_effect_mode.setCurrentIndex(_effect_index if _effect_index >= 0 else 0)
+        fg.addRow(T("エフェクトの出し方:"), self._ss_effect_mode)
         self._fx_renderer = QComboBox()
         for _code, _label in (
                 ("auto", T("自動（GPU優先）")),
@@ -14497,6 +14513,8 @@ class SettingsDialog(QDialog):
             if hasattr(self, "_ss_smoke_mode"):
                 self._cfg["ss_smoke_mode"] = normalize_smoke_mode(
                     self._ss_smoke_mode.currentData())
+            if hasattr(self, "_ss_effect_mode"):
+                self._cfg["ss_effect_mode"] = str(self._ss_effect_mode.currentData())
             if hasattr(self, "_fx_renderer"):
                 self._cfg["fx_renderer"] = str(self._fx_renderer.currentData())
             if hasattr(self, "_fx_quality"):

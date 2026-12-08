@@ -218,6 +218,21 @@ EFFECT_SPECS: tuple[EffectSpec, ...] = (
     EffectSpec("spotlight_laser", "ss_reactive_spotlight_laser", "スポットライトレーザー", "p2", False),
     EffectSpec("screen_split", "ss_reactive_screen_split", "画面分割", "p1", False),
     EffectSpec("smoke", "ss_reactive_smoke", "スモーク", "p1", False),
+    EffectSpec("moving_light", "ss_reactive_moving_light", "ムービングライト", "p2", False),
+    EffectSpec("laser_curtain", "ss_reactive_laser_curtain", "レーザーカーテン", "p2", False),
+    EffectSpec("kaleidoscope", "ss_reactive_kaleidoscope", "万華鏡", "p2", False),
+    EffectSpec("flare_burst", "ss_reactive_flare_burst", "レンズフレアバースト", "p2", False),
+    EffectSpec("liquid_metal", "ss_reactive_liquid_metal", "リキッドメタル", "p2", False),
+    EffectSpec("pixel_sort", "ss_reactive_pixel_sort", "ピクセルソート", "p2", False),
+    EffectSpec("color_liquid", "ss_reactive_color_liquid", "カラーリキッド", "p2", False),
+    EffectSpec("motion_echo", "ss_reactive_motion_echo", "モーションエコー", "p2", False),
+    EffectSpec("confetti", "ss_reactive_confetti", "コンフェッティ", "p2", False),
+    EffectSpec("spark_shower", "ss_reactive_spark_shower", "スパークシャワー", "p2", False),
+    EffectSpec("wireframe_space", "ss_reactive_wireframe_space", "ワイヤーフレーム空間", "p2", False),
+    EffectSpec("plasma_burst", "ss_reactive_plasma_burst", "プラズマ爆発", "p2", False),
+    EffectSpec("audio_ring", "ss_reactive_audio_ring", "オーディオリング", "p2", False),
+    EffectSpec("time_stop", "ss_reactive_time_stop", "タイムストップ", "p2", False),
+    EffectSpec("beat_shock", "ss_reactive_beat_shock", "ビートショック", "p2", False),
 )
 EFFECT_SPEC_BY_KEY: Mapping[str, EffectSpec] = MappingProxyType(
     {spec.key: spec for spec in EFFECT_SPECS})

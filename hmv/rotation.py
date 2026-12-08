@@ -35,6 +35,8 @@ SAFE_FLASH_MAX = 0.12
 class RandomRotation:
     """有効エフェクトのサブセットを 4/8 拍境界でランダム入れ替え。"""
 
+    mode = "rotation"
+
     def __init__(self, rng: random.Random | None = None) -> None:
         self._rng = rng or random.Random()
         self._selected: frozenset[str] = frozenset()
@@ -82,8 +84,13 @@ class RandomRotation:
                 chosen = frozenset(lst)
         return chosen
 
-    def update(self, beat_index: int, candidates: list[str]) -> frozenset[str]:
-        """毎フレーム呼ぶ。beat_index が区間長を越えた拍境界でのみ切替。"""
+    def update(self, beat_index: int, candidates: list[str],
+               section: object = None, drop_intensity: float = 0.0) -> frozenset[str]:
+        """毎フレーム呼ぶ。beat_index が区間長を越えた拍境界でのみ切替。
+
+        [v2.43.46] V32 #3: ``section``/``drop_intensity`` are accepted for
+        the DJ mode; the plain rotation ignores them.
+        """
         beat_index = max(0, int(beat_index))
         if not self._selected or not (set(self._selected) & set(candidates)) or self._remaining <= 0:
             # 初回 / 候補が尽きた / 区間満了 → この拍境界で選び直す
@@ -159,3 +166,72 @@ class RandomRotation:
         walk_factor = 0.90 + 0.10 * (walk - 1.0)            # ≒0.9..1.1
         value = lfo_factor * walk_factor
         return max(MOD_LO, min(MOD_HI, value))
+
+
+# [v2.43.46] V32 #3: DJ mode - the pool itself follows the song section.
+SECTION_POOLS = {
+    "breakdown": ("smoke", "motion_echo", "glow", "energy_aura",
+                  "moving_light", "audio_ring", "color_liquid"),
+    "build_up": ("laser_curtain", "moving_light", "beat_zoom", "scanline",
+                 "warp_tunnel", "laser_sweep", "plasma_burst"),
+    "pre_drop": ("laser_curtain", "moving_light", "beat_zoom", "scanline",
+                 "flare_burst", "plasma_burst"),
+    "drop": ("plasma_burst", "kaleidoscope", "moving_light", "beat_shock",
+             "confetti", "flare_burst", "wireframe_space", "audio_ring"),
+    "normal": ("glow", "outline", "line_ripple", "energy_aura", "spectrum",
+               "moving_light", "liquid_metal", "particles"),
+}
+
+
+class DjRotation(RandomRotation):
+    """[v2.43.46] V32 #3: section-aware effect pools.
+
+    Break → smoke/echo/soft light, Buildup → lasers/scanline/zoom,
+    Drop → plasma/kaleidoscope/shock/confetti, Peak (drop with high
+    intensity) → several at once. The pool changes at section boundaries;
+    within a section the usual 4/8-beat rotation still applies.
+    """
+
+    mode = "dj"
+
+    def __init__(self, rng: random.Random | None = None) -> None:
+        super().__init__(rng)
+        self._section = None
+        self._drop_intensity = 0.0
+        self._section_log: list[tuple[int, object, frozenset[str]]] = []
+
+    def reset(self) -> None:
+        super().reset()
+        self._section = None
+
+    @property
+    def section_log(self) -> list[tuple[int, object, frozenset[str]]]:
+        return list(self._section_log)
+
+    def update(self, beat_index: int, candidates: list[str],
+               section: object = None, drop_intensity: float = 0.0) -> frozenset[str]:
+        name = getattr(section, "value", section)
+        pool = SECTION_POOLS.get(str(name or "normal"))
+        allowed = [key for key in (pool or ()) if key in candidates]
+        if not allowed:
+            allowed = list(candidates)
+        if section is not self._section:
+            self._section = section
+            self._remaining = 0
+            self._selected = frozenset()
+        self._drop_intensity = max(0.0, min(1.0, float(drop_intensity)))
+        return super().update(beat_index, allowed)
+
+    def _choose(self, candidates: list[str]) -> frozenset[str]:
+        pool = sorted(set(candidates))
+        if (str(getattr(self._section, "value", self._section)) == "drop"
+                and self._drop_intensity >= 0.7 and pool):
+            count = min(len(pool), max(5, min(7, len(pool))))
+            return frozenset(pool[:count] if len(pool) <= count
+                             else self._rng.sample(pool, count))
+        return super()._choose(candidates)
+
+    def _advance(self, beat_index: int, candidates: list[str]) -> frozenset[str]:
+        chosen = super()._advance(beat_index, candidates)
+        self._section_log.append((beat_index, self._section, chosen))
+        return chosen

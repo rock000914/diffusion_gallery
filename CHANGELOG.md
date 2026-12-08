@@ -4,6 +4,18 @@ PNG/画像メタデータビューア (PySide6版) — 更新履歴
 
 ---
 
+## [v2.43.47] 2026-12-08  （FIX_PROMPT_V32 全項目）
+
+**ライン波紋のサンプル再現／新規15種／DJモード（最終形 全40種）**
+
+- **#1 ライン波紋（line_ripple）を SAMPLE_line_ripple に合わせて再設計**: 中心から広がるリングを廃止し、細く発光する波状ライン20本（青→シアン→マゼンタ）を横方向へ流す描画に変更。位相は 0.85 rad/s で進行し、振幅・明るさは中高域に反応（無音では強さ 0.06 まで沈む）。GPU は合成シェーダ内の手続き描画、CPU は `_LineRippleItem` のパス描画。実描画フレームを `LINE_RIPPLE_v2.43.47_frame.png` として Drive に保存（`SAMPLE_line_ripple.png` と並べて確認可能）。
+- **#2 新規エフェクト15種**（EFFECT_SPECS に追加、合計40種）:
+  - moving_light（4光源が周回・ビーム回転）、laser_curtain（縦横の細レーザーが波打ち走査）、kaleidoscope（極座標ミラー折り、4/6/8分割）、flare_burst（拍・ドロップで星形フレア）、liquid_metal（fbm 歪み＋虹色光沢）、pixel_sort（輝度依存の横スミア近似）、color_liquid（ノイズで色相混合）、motion_echo（フレーム履歴リング、DROP のみ 1.6 秒クールダウンでリセット）、confetti（紙吹雪、キックで放出・回転落下）、spark_shower（火花、重力落下）、wireframe_space（遠近グリッド）、plasma_burst（膨張するノイズリング）、audio_ring（円形スペクトラム、低音は外・高音は内）、time_stop（ドロップで静止リング＋クールダウン）、beat_shock（キックで方向性のある帯状押し出し）。
+  - GPU は変位／合成／パーティクル各パスの手続き描画（追加パスは motion_echo の履歴1パスのみ、合計6パスで予算12以内）。CPU は `_VjOverlayItem` / `_VjTransformItem` / `_EchoItem` と粒子プールで同等表現。pixel_sort は近似実装（輝度しきい値＋行単位の横スミア）。
+- **#3 DJモード**: 設定「エフェクトの出し方」で従来のランダムローテーションと切替（既定は従来）。`DjRotation` が解析セクションに応じてプールを変更（Break=スモーク/エコー/発光/オーラ、Buildup=レーザー系/走査線/ズーム、Drop=プラズマ/万華鏡/ビートショック/コンフェッティ、Peak=複数同時）。セクション遷移ログをテストで確認。
+
+- **テスト**: 新規 `tests/test_v32_v35.py` 4件、`tests/test_gl_readback_v35.py`（実GL）2件、`tests/test_kick_sync_v35.py` 2件（VOL27）。全件: `TOTAL run=387 fail=0 err=0 skip=3`（skip は offscreen のため実GLが使えない 実GLテスト3件、理由表示あり）、終了コード 0。
+
 ## [v2.43.46] 2026-12-08  （FIX_PROMPT_V31 全7項）
 
 **発光・輪郭・走査線・スポットライト・画面分割・スモーク・解析キャッシュ**

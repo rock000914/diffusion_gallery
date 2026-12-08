@@ -118,6 +118,18 @@ uniform float u_outline_echo_opacity;   // [v2.43.42] GPU輪郭エコー
 uniform float u_split_amt;             // [v2.43.46] V31 #5 screen_split
 uniform int u_split_mode;
 uniform float u_split_off;
+// [v2.43.46] V32 procedural image effects
+uniform float u_kaleido_amt;
+uniform float u_kaleido_seg;
+uniform float u_kaleido_phase;
+uniform float u_metal_amt;
+uniform float u_metal_phase;
+uniform float u_psort_amt;
+uniform float u_psort_threshold;
+uniform float u_colorliq_amt;
+uniform float u_colorliq_phase;
+uniform float u_dirshock_amt;
+uniform vec2 u_dirshock_dir;
 
 vec2 letterbox(vec2 uv) {
     float va = u_resolution.x / u_resolution.y;
@@ -138,12 +150,26 @@ float wave_disp(vec2 p, float phase, float str) {
     return sin(p.y * 12.56636 + phase * 8.28) * influence * str * (1.0 - phase);
 }
 
+float vj_hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float vj_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(vj_hash(i), vj_hash(i + vec2(1.0, 0.0)), u.x),
+               mix(vj_hash(i + vec2(0.0, 1.0)), vj_hash(i + vec2(1.0, 1.0)), u.x),
+               u.y);
+}
+
 void main() {
     vec2 uv = letterbox(v_uv);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         frag_color = u_bg;
         return;
     }
+    float aspect = u_tex_size.x / u_tex_size.y;
     // [v2.43.46] V31 #5 screen_split: per-beat split/mirror patterns with a
     // strength-scaled beat offset. Seams stay continuous (edges clamp).
     if (u_split_amt > 0.001) {
@@ -164,7 +190,43 @@ void main() {
         }
         uv = clamp(suv, 0.0, 1.0);
     }
-    float aspect = u_tex_size.x / u_tex_size.y;
+    // [v2.43.46] V32 #2: kaleidoscope - polar fold into mirrored sectors.
+    if (u_kaleido_amt > 0.001) {
+        vec2 kp = (uv - 0.5) * vec2(aspect, 1.0);
+        float kr = length(kp);
+        float ka = atan(kp.y, kp.x);
+        float seg = 6.2831853 / max(2.0, u_kaleido_seg);
+        ka = mod(ka + u_kaleido_phase, seg);
+        ka = abs(ka - seg * 0.5);
+        vec2 folded = vec2(cos(ka), sin(ka)) * kr;
+        uv = mix(uv, vec2(folded.x / aspect + 0.5, folded.y + 0.5),
+                 clamp(u_kaleido_amt, 0.0, 1.0));
+    }
+    // [v2.43.46] V32 #2: liquid_metal - fbm warp of the sampling position.
+    if (u_metal_amt > 0.001) {
+        float n1 = vj_noise(uv * 6.0 + vec2(u_metal_phase * 0.30, u_metal_phase * 0.17));
+        float n2 = vj_noise(uv * 11.0 - vec2(u_metal_phase * 0.21, u_metal_phase * 0.31));
+        uv += (vec2(n1, n2) - 0.5) * 0.06 * u_metal_amt;
+    }
+    // [v2.43.46] V32 #2: pixel_sort (approximation: luminance-gated
+    // per-row horizontal smear, documented in the report).
+    if (u_psort_amt > 0.001) {
+        float row_seed = floor(uv.y * 90.0);
+        float rnd = vj_hash(vec2(row_seed, 3.7));
+        float lum = dot(texture(u_tex, uv).rgb, vec3(0.2126, 0.7152, 0.0722));
+        if (lum > u_psort_threshold && rnd > 0.35) {
+            uv.x = clamp(uv.x + (rnd - 0.5) * 0.12 * u_psort_amt, 0.0, 1.0);
+        }
+    }
+    // [v2.43.46] V32 #2: beat_shock - directional banded push.
+    if (u_dirshock_amt > 0.001) {
+        vec2 sd = uv - 0.5;
+        float sr = length(sd);
+        vec2 sdir = normalize(sd + vec2(0.0001));
+        float band = sin(sr * 28.0 - u_dirshock_amt * 7.0);
+        uv += (sdir * 0.6 + u_dirshock_dir * 0.4) * band
+              * 0.035 * u_dirshock_amt * (1.0 - min(1.0, sr));
+    }
     uv = (uv - u_origin) / max(u_scale, 0.05) + u_origin;
     vec2 p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5);
     if (u_vortex_str > 0.001) {
@@ -205,6 +267,17 @@ void main() {
     col.g = texture(u_tex, uv).g;
     col.b = texture(u_tex, uv - off - goff).b;
     col = mix(col, u_tint_color, u_tint_mix);
+    // [v2.43.46] V32 #2: iridescent metal sheen / liquid color mixing.
+    if (u_metal_amt > 0.001) {
+        float sheen = 0.5 + 0.5 * sin(uv.x * 9.0 + u_metal_phase * 2.0 + uv.y * 7.0);
+        vec3 irid = 0.5 + 0.5 * cos(vec3(0.0, 2.1, 4.2) + sheen * 6.0);
+        col = mix(col, col * (0.55 + 0.75 * irid), 0.45 * u_metal_amt);
+    }
+    if (u_colorliq_amt > 0.001) {
+        float n = vj_noise(uv * 3.0 + u_colorliq_phase * 0.4);
+        col = mix(col, col.gbr * vec3(1.05, 0.90, 1.20),
+                  n * 0.55 * u_colorliq_amt);
+    }
     if (u_outline_opacity > 0.001) {
         vec2 texel = 2.0 / u_tex_size;
         float lum_r = dot(texture(u_tex, uv + vec2(texel.x, 0.0)).rgb,
@@ -280,9 +353,8 @@ uniform float u_beat_flash;
 uniform vec3 u_beat_color;
 uniform vec2 u_resolution;
 uniform vec2 u_tex_size;
-uniform vec4 u_line_waves[8];
 uniform vec4 u_shock_waves[6];
-uniform vec3 u_line_color;
+uniform vec3 u_line_flow;      // [v2.43.46] V32 #1 (phase, strength, energy)
 uniform vec3 u_shock_color;
 uniform vec4 u_spec[6];
 uniform float u_spectrum_opacity;
@@ -312,6 +384,28 @@ uniform float u_smoke_amt;
 uniform float u_smoke_burst;
 uniform float u_smoke_drift;
 uniform float u_smoke_time;
+// [v2.43.46] V32 procedural overlays
+uniform float u_move_op;
+uniform float u_move_phase;
+uniform int u_move_count;
+uniform vec3 u_move_color;
+uniform float u_curtain_op;
+uniform float u_curtain_phase;
+uniform float u_flare_op;
+uniform vec4 u_flares[4];
+uniform vec3 u_flare_color;
+uniform float u_wire_op;
+uniform float u_wire_phase;
+uniform float u_plasma_op;
+uniform float u_plasma_phase;
+uniform vec3 u_plasma_color;
+uniform float u_aring_op;
+uniform vec4 u_aring[6];
+uniform vec3 u_aring_color;
+uniform float u_tstop_op;
+uniform float u_tstop_ring;
+uniform float u_echo_op;
+uniform sampler2D u_echo;
 
 vec2 letterbox(vec2 uv) {
     float va = u_resolution.x / u_resolution.y;
@@ -385,14 +479,38 @@ void main() {
     }
 
     if (inside) {
-        // line_ripple (pen 0.0072 of short side) and bass_shockwave
-        // (pen 0.0093), colors are neon_color(0.58) / neon_color(0.12)
-        // resolved on the CPU side.
-        for (int i = 0; i < 8; i++) {
-            vec4 w = u_line_waves[i];
-            if (w.y > 0.001) {
-                c += u_line_color
-                     * (band_at(rmin, w.x, 0.0054, aa) * w.y);
+        // [v2.43.46] V32 #1 line_ripple: 20 flowing neon lines matching the
+        // CPU _LineRippleItem (SAMPLE_line_ripple: thin glowing ribbons,
+        // blue→cyan→magenta, drifting sideways).
+        if (u_line_flow.y > 0.001) {
+            float phase = u_line_flow.x;
+            float strength = u_line_flow.y;
+            float energy = clamp(u_line_flow.z, 0.0, 1.0);
+            float amplitude = 0.055 + 0.085 * energy;
+            float v = 1.0 - iuv.y;      // top-down, same as the CPU painter
+            for (int i = 0; i < 20; i++) {
+                float fi = float(i);
+                float t = fi / 19.0;
+                float base = 0.05 + 0.90 * t;
+                float freq = 0.85 + 0.55 * sin(fi * 1.37 + 0.6);
+                float ph = phase + fi * 0.55;
+                float amp = amplitude
+                          * (0.55 + 0.45 * sin(fi * 0.91 + phase * 0.17));
+                float y = base + amp * sin(iuv.x * 6.2831853 * freq + ph)
+                        + amp * 0.45 * sin(iuv.x * 6.2831853 * freq * 2.2
+                                           - ph * 1.2 + fi * 0.8);
+                float dist = abs(v - y);
+                float core = exp(-pow(dist / 0.0016, 2.0));
+                float body = exp(-pow(dist / 0.0045, 2.0));
+                float halo = exp(-pow(dist / 0.018, 2.0));
+                vec3 blue = vec3(0.06, 0.50, 1.00);
+                vec3 cyan = vec3(0.08, 0.96, 1.00);
+                vec3 magenta = vec3(0.98, 0.16, 0.78);
+                vec3 ink = t < 0.5 ? mix(blue, cyan, t * 2.0)
+                                  : mix(cyan, magenta, (t - 0.5) * 2.0);
+                float depth = 0.55 + 0.45 * sin(fi * 1.71 + 0.4);
+                c += (ink * halo * 0.20 + ink * body * 0.55
+                      + vec3(1.0) * core * 0.55) * depth * strength;
             }
         }
         for (int i = 0; i < 6; i++) {
@@ -523,6 +641,108 @@ void main() {
                 }
             }
         }
+        // [v2.43.46] V32 #2 procedural overlays -------------------------
+        // moving_light: several orbiting lights with rotating beams.
+        if (u_move_op > 0.001) {
+            vec3 acc = vec3(0.0);
+            for (int i = 0; i < 4; i++) {
+                if (i >= u_move_count) break;
+                float fi = float(i);
+                vec2 pos = vec2(
+                    0.5 + 0.38 * sin(u_move_phase * (0.6 + 0.1 * fi) + fi * 1.9),
+                    0.5 + 0.32 * cos(u_move_phase * (0.8 + 0.12 * fi) + fi * 1.3));
+                vec2 d = (iuv - pos) * vec2(aspect, 1.0);
+                float r = length(d);
+                float core = exp(-r * r / 0.0016);
+                float glow = exp(-r * r / 0.012) * 0.4;
+                float ang = u_move_phase * 0.7 + fi * 2.1;
+                vec2 bdir = vec2(cos(ang), sin(ang));
+                float proj = dot(d, bdir);
+                float perp = abs(d.x * bdir.y - d.y * bdir.x);
+                float beam = (proj > 0.0
+                              ? exp(-perp * perp / 0.0006) * exp(-proj * 1.8) : 0.0) * 0.5;
+                acc += u_move_color * ((core + glow + beam)
+                                       * (0.6 + 0.4 * sin(fi * 2.3)));
+            }
+            c += acc * u_move_op;
+        }
+        // laser_curtain: vertical + horizontal thin beams that wave and scan.
+        if (u_curtain_op > 0.001) {
+            for (int i = 0; i < 10; i++) {
+                float fi = float(i);
+                float x = (fi + 0.5) / 10.0 + 0.03 * sin(u_curtain_phase * 1.3 + fi);
+                float dx = abs(iuv.x - x);
+                c += vec3(0.20, 0.90, 1.00) * exp(-dx * dx / 0.00002);
+                float y = (fi + 0.5) / 10.0
+                        + 0.03 * cos(u_curtain_phase * 1.1 + fi * 1.7);
+                float dy = abs(iuv.y - y);
+                c += vec3(1.00, 0.30, 0.80) * exp(-dy * dy / 0.00002);
+            }
+            c *= (1.0 + 0.6 * u_curtain_op);
+        }
+        // flare_burst: star flares at up to four points.
+        if (u_flare_op > 0.001) {
+            for (int i = 0; i < 4; i++) {
+                vec4 flare = u_flares[i];
+                if (flare.w <= 0.001) continue;
+                vec2 d = (iuv - flare.xy) * vec2(aspect, 1.0);
+                float r = length(d);
+                float size = max(0.05, flare.z);
+                float core = exp(-r * r / max(0.0002, size * size * 0.02));
+                float ang = atan(d.y, d.x);
+                float rays = pow(abs(cos(ang * 4.0)), 18.0)
+                           + 0.7 * pow(abs(cos(ang * 3.0 + 0.5)), 26.0);
+                float streak = rays * exp(-r / size);
+                c += u_flare_color * (core + streak * 0.6) * flare.w;
+            }
+        }
+        // wireframe_space: perspective neon grid.
+        if (u_wire_op > 0.001) {
+            vec2 gp = (iuv - 0.5) * vec2(aspect, 1.0);
+            float z = 1.0 / max(0.08, abs(gp.y) + 0.12);
+            vec2 grid = vec2(gp.x * z, z * 2.0 + u_wire_phase * 3.0);
+            vec2 g = abs(fract(grid) - 0.5);
+            float line = 1.0 - smoothstep(0.0, 0.06, min(g.x, g.y));
+            float fade = exp(-abs(gp.y) * 3.0);
+            c += vec3(0.25, 0.90, 1.00) * line * fade * u_wire_op * 0.8;
+        }
+        // plasma_burst: expanding noisy rings from the center.
+        if (u_plasma_op > 0.001) {
+            vec2 d = (iuv - 0.5) * vec2(aspect, 1.0);
+            float r = length(d);
+            float ring = 0.0;
+            for (int i = 0; i < 3; i++) {
+                float rad = fract(u_plasma_phase * 0.6 + float(i) / 3.0) * 0.9;
+                ring += exp(-pow((r - rad) / 0.035, 2.0)) * (1.0 - rad);
+            }
+            float n = smoke_noise(d * 12.0 + u_plasma_phase * 3.0);
+            c += mix(vec3(1.0, 0.25, 0.85), vec3(0.2, 0.8, 1.0), n)
+                 * ring * (0.5 + 0.5 * n) * u_plasma_op;
+        }
+        // audio_ring: circular spectrum, bass outside / highs inside.
+        if (u_aring_op > 0.001) {
+            vec2 d = (iuv - 0.5) * vec2(aspect, 1.0);
+            float r = length(d);
+            float a01 = atan(d.y, d.x) / 6.2831853 + 0.5;
+            int bin = int(a01 * 24.0) % 24;
+            float level = u_aring[bin / 4][bin % 4];
+            float radius = 0.24 + (1.0 - float(bin) / 23.0) * 0.10 + level * 0.14;
+            float ring = exp(-pow((r - radius) / 0.02, 2.0));
+            float inner = exp(-pow((r - 0.20) / 0.006, 2.0)) * 0.4;
+            c += u_aring_color * (ring + inner) * u_aring_op;
+        }
+        // time_stop: bright freeze ring.
+        if (u_tstop_op > 0.001) {
+            vec2 d = (iuv - 0.5) * vec2(aspect, 1.0);
+            float r = length(d);
+            float ring = exp(-pow((r - u_tstop_ring) / 0.03, 2.0));
+            c += vec3(0.90, 0.97, 1.00) * ring * u_tstop_op;
+        }
+        // motion_echo: screen-blended history ghost.
+        if (u_echo_op > 0.001) {
+            vec3 echo = texture(u_echo, v_uv).rgb;
+            c = 1.0 - (1.0 - c) * (1.0 - clamp(echo * u_echo_op, 0.0, 1.0));
+        }
     }
 
     // [v2.43.46] V31 #6 smoke: procedural fbm in the composite pass (no
@@ -547,6 +767,22 @@ void main() {
     c = 1.0 - (1.0 - c) * (1.0 - clamp(bf_add, 0.0, 1.0));
     c += vec3(0.839, 0.965, 1.0) * clamp(u_flash, 0.0, 0.12);
     frag_color = vec4(c, 1.0);
+}
+"""
+
+
+ECHO_FRAG = """#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+uniform sampler2D u_tex;
+uniform sampler2D u_prev;
+uniform float u_decay;
+// [v2.43.46] V32 #2: motion_echo history - brightest of the current frame
+// and the decayed previous echo. Beat resets decay to 0 in the adapter.
+void main() {
+    vec3 cur = texture(u_tex, v_uv).rgb;
+    vec3 prev = texture(u_prev, v_uv).rgb;
+    frag_color = vec4(max(cur, prev * u_decay), 1.0);
 }
 """
 
@@ -626,6 +862,39 @@ class GpuFxParams:
     smoke_burst: float = 0.0
     smoke_drift: float = 0.0
     smoke_time: float = 0.0
+    # [v2.43.46] V32 procedural effects
+    kaleido_amt: float = 0.0
+    kaleido_seg: float = 6.0
+    kaleido_phase: float = 0.0
+    metal_amt: float = 0.0
+    metal_phase: float = 0.0
+    psort_amt: float = 0.0
+    psort_threshold: float = 0.5
+    colorliq_amt: float = 0.0
+    colorliq_phase: float = 0.0
+    dirshock_amt: float = 0.0
+    dirshock_dir: tuple = (0.0, 0.0)
+    move_op: float = 0.0
+    move_phase: float = 0.0
+    move_count: int = 0
+    move_color: tuple = (1.0, 1.0, 1.0)
+    curtain_op: float = 0.0
+    curtain_phase: float = 0.0
+    flare_op: float = 0.0
+    flares: tuple = ()
+    flare_color: tuple = (1.0, 1.0, 1.0)
+    wire_op: float = 0.0
+    wire_phase: float = 0.0
+    plasma_op: float = 0.0
+    plasma_phase: float = 0.0
+    plasma_color: tuple = (1.0, 1.0, 1.0)
+    aring_op: float = 0.0
+    aring: tuple = ()
+    aring_color: tuple = (1.0, 1.0, 1.0)
+    tstop_op: float = 0.0
+    tstop_ring: float = 0.0
+    echo_op: float = 0.0
+    echo_decay: float = 0.8
     bloom_str: float = 0.0
     flash: float = 0.0
     beat_flash: float = 0.0
@@ -637,6 +906,7 @@ class GpuFxParams:
     outline_echo_opacity: float = 0.0
     line_waves: tuple = ()    # up to 8 x (radius, alpha), radius in
     shock_waves: tuple = ()   # up to 6 x (radius, alpha), short-side units
+    line_flow: tuple = (0.0, 0.0, 0.0)   # [v2.43.46] V32 #1 (phase, strength, energy)
     line_color: tuple = (0.0, 0.0, 0.0)
     shock_color: tuple = (0.0, 0.0, 0.0)
     spectrum: tuple = (0.0,) * 24
@@ -865,6 +1135,7 @@ class ShaderEffectView(QOpenGLWidget):
             "extract": EXTRACT_FRAG,
             "blur": BLUR_FRAG,
             "composite": COMPOSITE_FRAG,
+            "echo": ECHO_FRAG,
         }
         for name, frag_src in sources.items():
             program = QOpenGLShaderProgram(self)
@@ -892,7 +1163,8 @@ class ShaderEffectView(QOpenGLWidget):
             "displace": (("u_tex", 0),),
             "extract": (("u_tex", 0),),
             "blur": (("u_tex", 0),),
-            "composite": (("u_scene", 0), ("u_bloom", 1)),
+            "composite": (("u_scene", 0), ("u_bloom", 1), ("u_echo", 2)),
+            "echo": (("u_tex", 0), ("u_prev", 1)),
         }
         for prog_name, samplers in sampler_units.items():
             sampler_prog = self._programs[prog_name]
@@ -985,6 +1257,10 @@ class ShaderEffectView(QOpenGLWidget):
         self._fbo_scene = QOpenGLFramebufferObject(sw, sh)
         self._fbo_a = QOpenGLFramebufferObject(bw, bh)
         self._fbo_b = QOpenGLFramebufferObject(bw, bh)
+        # [v2.43.46] V32 #2: motion_echo history (ping-pong at scene size).
+        self._fbo_echo = QOpenGLFramebufferObject(sw, sh)
+        self._fbo_echo_prev = QOpenGLFramebufferObject(sw, sh)
+        self._echo_dirty = True
         self._target_size = key
         self._scene_size = (sw, sh)
         self._bloom_size = (bw, bh)
@@ -1108,6 +1384,18 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_split_amt", float(p.split_amt))
         prog.setUniformValue1i("u_split_mode", int(p.split_mode))
         prog.setUniformValue1f("u_split_off", float(p.split_off))
+        prog.setUniformValue1f("u_kaleido_amt", float(p.kaleido_amt))
+        prog.setUniformValue1f("u_kaleido_seg", float(p.kaleido_seg))
+        prog.setUniformValue1f("u_kaleido_phase", float(p.kaleido_phase))
+        prog.setUniformValue1f("u_metal_amt", float(p.metal_amt))
+        prog.setUniformValue1f("u_metal_phase", float(p.metal_phase))
+        prog.setUniformValue1f("u_psort_amt", float(p.psort_amt))
+        prog.setUniformValue1f("u_psort_threshold", float(p.psort_threshold))
+        prog.setUniformValue1f("u_colorliq_amt", float(p.colorliq_amt))
+        prog.setUniformValue1f("u_colorliq_phase", float(p.colorliq_phase))
+        prog.setUniformValue1f("u_dirshock_amt", float(p.dirshock_amt))
+        prog.setUniformValue("u_dirshock_dir",
+                             QVector2D(p.dirshock_dir[0], p.dirshock_dir[1]))
         self._texture.bind(0)
         prog.setUniformValue("u_tex", 0)
         self._vao.bind()
@@ -1116,6 +1404,34 @@ class ShaderEffectView(QOpenGLWidget):
         self._texture.release()
         prog.release()
         self._fbo_scene.release()
+
+        # Pass 1b: motion_echo history (V32 #2). Ping-pong at scene size;
+        # decay 0 on the beat wipes the trail.
+        if p.echo_op > 0.001:
+            self._fbo_echo_prev.bind()
+            gl.glViewport(0, 0, sw, sh)
+            prog = self._programs["echo"]
+            prog.bind()
+            prog.setUniformValue1f("u_decay", float(p.echo_decay))
+            gl.glActiveTexture(_GL_TEXTURE0)
+            gl.glBindTexture(_GL_TEXTURE_2D, self._fbo_scene.texture())
+            gl.glActiveTexture(_GL_TEXTURE0 + 1)
+            gl.glBindTexture(_GL_TEXTURE_2D, self._fbo_echo.texture())
+            self._vao.bind()
+            gl.glDrawArrays(_GL_TRIANGLE_STRIP, 0, 4)
+            self._vao.release()
+            prog.release()
+            self._fbo_echo_prev.release()
+            self._fbo_echo, self._fbo_echo_prev = self._fbo_echo_prev, self._fbo_echo
+            self._echo_dirty = False
+        elif not self._echo_dirty:
+            for target in (self._fbo_echo, self._fbo_echo_prev):
+                target.bind()
+                gl.glViewport(0, 0, sw, sh)
+                gl.glClearColor(0.0, 0.0, 0.0, 1.0)
+                gl.glClear(_GL_COLOR_BUFFER_BIT)
+                target.release()
+            self._echo_dirty = True
 
         # Passes 2-4: bloom chain (skipped when the quality ladder
         # turns bloom off; the composite then applies u_bloom_gain=0)
@@ -1136,17 +1452,13 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue("u_resolution", QVector2D(width, height))
         prog.setUniformValue(
             "u_tex_size", QVector2D(self._tex_size[0], self._tex_size[1]))
-        for i in range(8):
-            wave = p.line_waves[i] if i < len(p.line_waves) else (0.0, 0.0)
-            prog.setUniformValue(
-                f"u_line_waves[{i}]", QVector4D(wave[0], wave[1], 0.0, 0.0))
         for i in range(6):
             wave = p.shock_waves[i] if i < len(p.shock_waves) else (0.0, 0.0)
             prog.setUniformValue(
                 f"u_shock_waves[{i}]", QVector4D(wave[0], wave[1], 0.0, 0.0))
         prog.setUniformValue(
-            "u_line_color",
-            QVector3D(p.line_color[0], p.line_color[1], p.line_color[2]))
+            "u_line_flow",
+            QVector3D(p.line_flow[0], p.line_flow[1], p.line_flow[2]))
         prog.setUniformValue(
             "u_shock_color",
             QVector3D(p.shock_color[0], p.shock_color[1], p.shock_color[2]))
@@ -1193,12 +1505,42 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_smoke_burst", float(p.smoke_burst))
         prog.setUniformValue1f("u_smoke_drift", float(p.smoke_drift))
         prog.setUniformValue1f("u_smoke_time", float(p.smoke_time))
+        # [v2.43.46] V32 procedural overlays
+        prog.setUniformValue1f("u_move_op", float(p.move_op))
+        prog.setUniformValue1f("u_move_phase", float(p.move_phase))
+        prog.setUniformValue1i("u_move_count", int(p.move_count))
+        prog.setUniformValue("u_move_color", QVector3D(*p.move_color))
+        prog.setUniformValue1f("u_curtain_op", float(p.curtain_op))
+        prog.setUniformValue1f("u_curtain_phase", float(p.curtain_phase))
+        prog.setUniformValue1f("u_flare_op", float(p.flare_op))
+        for i in range(4):
+            flare = p.flares[i] if i < len(p.flares) else (0.0, 0.0, 0.0, 0.0)
+            prog.setUniformValue(f"u_flares[{i}]", QVector4D(*flare))
+        prog.setUniformValue("u_flare_color", QVector3D(*p.flare_color))
+        prog.setUniformValue1f("u_wire_op", float(p.wire_op))
+        prog.setUniformValue1f("u_wire_phase", float(p.wire_phase))
+        prog.setUniformValue1f("u_plasma_op", float(p.plasma_op))
+        prog.setUniformValue1f("u_plasma_phase", float(p.plasma_phase))
+        prog.setUniformValue("u_plasma_color", QVector3D(*p.plasma_color))
+        prog.setUniformValue1f("u_aring_op", float(p.aring_op))
+        for i in range(6):
+            values = p.aring[i] if i < len(p.aring) else (0.0, 0.0, 0.0, 0.0)
+            prog.setUniformValue(f"u_aring[{i}]", QVector4D(*values))
+        prog.setUniformValue("u_aring_color", QVector3D(*p.aring_color))
+        prog.setUniformValue1f("u_tstop_op", float(p.tstop_op))
+        prog.setUniformValue1f("u_tstop_ring", float(p.tstop_ring))
+        prog.setUniformValue1f("u_echo_op", float(p.echo_op))
         gl.glActiveTexture(_GL_TEXTURE0)
         gl.glBindTexture(_GL_TEXTURE_2D, self._fbo_scene.texture())
         prog.setUniformValue("u_scene", 0)
         gl.glActiveTexture(_GL_TEXTURE0 + 1)
         gl.glBindTexture(_GL_TEXTURE_2D, self._fbo_a.texture())
         prog.setUniformValue("u_bloom", 1)
+        gl.glActiveTexture(_GL_TEXTURE0 + 2)
+        gl.glBindTexture(_GL_TEXTURE_2D,
+                         self._fbo_echo.texture() if self._fbo_echo is not None
+                         else self._fbo_a.texture())
+        prog.setUniformValue("u_echo", 2)
         gl.glActiveTexture(_GL_TEXTURE0)
         self._vao.bind()
         gl.glDrawArrays(_GL_TRIANGLE_STRIP, 0, 4)

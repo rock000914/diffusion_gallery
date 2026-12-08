@@ -14,9 +14,12 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QImage,
+    QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
+    QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QGraphicsEllipseItem,
@@ -45,6 +48,11 @@ _IMPLEMENTED_KEYS = frozenset({
     "distortion_ripple", "particles", "flash", "color_rotation",
     "bass_shockwave", "rgb_glitch", "spectrum", "particle_burst",
     "laser_sweep", "warp_tunnel",
+    # [v2.43.46] V32 additions
+    "moving_light", "laser_curtain", "kaleidoscope", "flare_burst",
+    "liquid_metal", "pixel_sort", "color_liquid", "motion_echo",
+    "confetti", "spark_shower", "wireframe_space", "plasma_burst",
+    "audio_ring", "time_stop", "beat_shock",
 })
 _P1_KEYS = (
     "bass_shockwave", "rgb_glitch", "spectrum", "particle_burst",
@@ -389,6 +397,7 @@ class _Particle:
     vy: float
     gravity: float
     strength: float
+    spin: float = 0.0
 
 
 class _DistortionItem(QGraphicsPixmapItem):
@@ -583,6 +592,386 @@ class _TunnelItem(QGraphicsItem):
         painter.restore()
 
 
+class _LineRippleItem(QGraphicsItem):
+    """[v2.43.46] V32 #1: flowing neon lines (SAMPLE_line_ripple).
+
+    Many thin glowing sine ribbons fill the frame, each with its own
+    frequency/phase and a blue→cyan→magenta color, drifting sideways.
+    """
+
+    LINE_COUNT = 20
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._size = QSize(1, 1)
+        self.phase = 0.0
+        self.strength = 0.0
+        self.energy = 0.0
+
+    def set_size(self, size: QSize) -> None:
+        if size != self._size:
+            self.prepareGeometryChange()
+            self._size = size
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(0, 0, self._size.width(), self._size.height())
+
+    @staticmethod
+    def line_color(t: float) -> QColor:
+        if t < 0.5:
+            k = t * 2.0
+            return QColor.fromRgbF(0.06 + 0.02 * k, 0.50 + 0.46 * k, 1.0)
+        k = (t - 0.5) * 2.0
+        return QColor.fromRgbF(0.08 + 0.90 * k, 0.96 - 0.80 * k, 1.0 - 0.22 * k)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        width, height = self._size.width(), self._size.height()
+        if width <= 0 or height <= 0 or self.strength <= 0.001:
+            return
+        painter.save()
+        painter.setClipRect(self.boundingRect())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        short = max(1.0, min(width, height))
+        energy = max(0.0, min(1.0, self.energy))
+        amplitude = height * (0.055 + 0.085 * energy)
+        steps = 72
+        for index in range(self.LINE_COUNT):
+            t = index / (self.LINE_COUNT - 1)
+            base = height * (0.05 + 0.90 * t)
+            freq = 0.85 + 0.55 * math.sin(index * 1.37 + 0.6)
+            phase = self.phase + index * 0.55
+            amp = amplitude * (0.55 + 0.45 * math.sin(index * 0.91 + self.phase * 0.17))
+            path = QPainterPath()
+            for step in range(steps + 1):
+                u = step / steps
+                x = width * u
+                y = (base
+                     + amp * math.sin(u * math.tau * freq + phase)
+                     + amp * 0.45 * math.sin(
+                         u * math.tau * freq * 2.2 - phase * 1.2 + index * 0.8))
+                if step == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            color = self.line_color(t)
+            depth = 0.55 + 0.45 * math.sin(index * 1.71 + 0.4)
+            strength = self.strength
+            glow = QColor(color)
+            glow.setAlphaF(0.20 * depth * strength)
+            pen = QPen(glow, max(3.5, short * 0.012))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawPath(path)
+            body = QColor(color)
+            body.setAlphaF(0.55 * depth * strength)
+            pen = QPen(body, max(1.2, short * 0.0032))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawPath(path)
+            core = QColor(220, 250, 255)
+            core.setAlphaF(0.55 * depth * strength)
+            pen = QPen(core, max(0.6, short * 0.0012))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawPath(path)
+        painter.restore()
+
+
+class _VjOverlayItem(QGraphicsItem):
+    """[v2.43.46] V32 #2: procedural neon overlays (CPU).
+
+    One item covers the overlay-style effects; ``mode`` selects the
+    drawing routine and ``extras`` carries mode-specific data.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._size = QSize(1, 1)
+        self.mode = ""
+        self.phase = 0.0
+        self.energy = 0.0
+        self.strength = 0.0
+        self.beat = 0
+        self.extras: tuple = ()
+
+    def set_size(self, size: QSize) -> None:
+        if size != self._size:
+            self.prepareGeometryChange()
+            self._size = size
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(0, 0, self._size.width(), self._size.height())
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        width, height = self._size.width(), self._size.height()
+        if width <= 0 or height <= 0 or not self.mode or self.strength <= 0.001:
+            return
+        painter.save()
+        painter.setClipRect(self.boundingRect())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        short = max(1.0, min(width, height))
+        aspect = width / max(1.0, float(height))
+        strength = self.strength
+        phase = self.phase
+        if self.mode == "moving_light":
+            for index in range(int(self.extras[0]) if self.extras else 3):
+                fi = float(index)
+                px = width * (0.5 + 0.38 * math.sin(phase * (0.6 + 0.1 * fi) + fi * 1.9))
+                py = height * (0.5 + 0.32 * math.cos(phase * (0.8 + 0.12 * fi) + fi * 1.3))
+                radius = short * (0.03 + 0.01 * (index % 2))
+                glow = QRadialGradient(QPointF(px, py), radius * 4.0)
+                glow.setColorAt(0.0, QColor(235, 250, 255, 210))
+                glow.setColorAt(0.25, QColor(90, 220, 255, 140))
+                glow.setColorAt(1.0, QColor(30, 80, 160, 0))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(glow))
+                painter.drawEllipse(QPointF(px, py), radius * 4.0, radius * 4.0)
+                angle = phase * 0.7 + fi * 2.1
+                dx, dy = math.cos(angle), math.sin(angle)
+                beam = QLinearGradient(px, py, px + dx * short * 0.5, py + dy * short * 0.5)
+                beam.setColorAt(0.0, QColor(120, 230, 255, 90))
+                beam.setColorAt(1.0, QColor(120, 230, 255, 0))
+                painter.setBrush(QBrush(beam))
+                half = short * 0.02
+                path = QPainterPath()
+                path.moveTo(px + dx * short * 0.5 + -dy * half,
+                            py + dy * short * 0.5 + dx * half)
+                path.lineTo(px + dx * short * 0.5 - -dy * half,
+                            py + dy * short * 0.5 - dx * half)
+                path.lineTo(px, py)
+                path.closeSubpath()
+                painter.drawPath(path)
+        elif self.mode == "curtain":
+            for index in range(10):
+                fi = float(index)
+                x = width * ((fi + 0.5) / 10.0 + 0.03 * math.sin(phase * 1.3 + fi))
+                pen = QPen(QColor(60, 230, 255, round(160 * strength)), max(1.0, short * 0.0022))
+                painter.setPen(pen)
+                painter.drawLine(QPointF(x, 0), QPointF(x + short * 0.03 * math.sin(phase + fi), height))
+                y = height * ((fi + 0.5) / 10.0 + 0.03 * math.cos(phase * 1.1 + fi * 1.7))
+                pen = QPen(QColor(255, 80, 200, round(150 * strength)), max(1.0, short * 0.0022))
+                painter.setPen(pen)
+                painter.drawLine(QPointF(0, y), QPointF(width, y + short * 0.03 * math.cos(phase + fi)))
+        elif self.mode == "flare":
+            for (fx, fy, size, intensity) in self.extras:
+                cx, cy = fx * width, fy * height
+                length = short * size * 4.0
+                for index in range(8):
+                    angle = index * math.pi / 4.0 + phase * 0.2
+                    dx, dy = math.cos(angle), math.sin(angle)
+                    ray = QLinearGradient(cx, cy, cx + dx * length, cy + dy * length)
+                    ray.setColorAt(0.0, QColor(255, 250, 235, round(220 * intensity * strength)))
+                    ray.setColorAt(1.0, QColor(180, 220, 255, 0))
+                    pen = QPen(QBrush(ray), max(1.0, short * 0.004))
+                    painter.setPen(pen)
+                    painter.drawLine(QPointF(cx, cy), QPointF(cx + dx * length, cy + dy * length))
+                glow = QRadialGradient(QPointF(cx, cy), length * 0.35)
+                glow.setColorAt(0.0, QColor(255, 255, 255, round(230 * intensity * strength)))
+                glow.setColorAt(1.0, QColor(160, 220, 255, 0))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(glow))
+                painter.drawEllipse(QPointF(cx, cy), length * 0.35, length * 0.35)
+        elif self.mode == "wireframe":
+            horizon = height * 0.5
+            for index in range(12):
+                depth = 0.12 + index * 0.14
+                z = 1.0 / depth
+                y = horizon + (height * 0.45) / z
+                fade = max(0.0, 1.0 - depth)
+                painter.setPen(QPen(QColor(80, 230, 255, round(180 * fade * strength)), 1.0))
+                painter.drawLine(QPointF(0, y), QPointF(width, y))
+            for index in range(-8, 9):
+                painter.setPen(QPen(QColor(80, 230, 255, round(120 * strength)), 1.0))
+                painter.drawLine(QPointF(width * 0.5, horizon),
+                                 QPointF(width * 0.5 + index * width * 0.09, height))
+        elif self.mode == "plasma":
+            center = QPointF(width * 0.5, height * 0.5)
+            for index in range(3):
+                radius = short * (((phase * 0.6 + index / 3.0) % 1.0) * 0.9)
+                hue = (index * 0.33 + phase * 0.2) % 1.0
+                color = _neon_color(hue)
+                pen = QPen(QColor(color.red(), color.green(), color.blue(),
+                                  round(170 * (1.0 - radius / (short * 0.9)) * strength)),
+                           max(2.0, short * 0.012))
+                painter.setPen(pen)
+                painter.drawEllipse(center, radius, radius * 0.8)
+        elif self.mode == "audio_ring":
+            levels = self.extras or (0.0,) * 24
+            center = QPointF(width * 0.5, height * 0.5)
+            for index in range(24):
+                level = float(levels[index])
+                angle = index / 24.0 * math.tau - math.pi * 0.5
+                radius = short * (0.24 + (1.0 - index / 23.0) * 0.10 + level * 0.14)
+                color = _neon_color(index / 23.0)
+                pen = QPen(QColor(color.red(), color.green(), color.blue(),
+                                  round(200 * strength)), max(1.5, short * 0.004))
+                painter.setPen(pen)
+                inner = short * 0.20
+                painter.drawLine(
+                    QPointF(center.x() + math.cos(angle) * inner,
+                            center.y() + math.sin(angle) * inner),
+                    QPointF(center.x() + math.cos(angle) * radius,
+                            center.y() + math.sin(angle) * radius))
+        elif self.mode == "time_stop":
+            radius = short * min(1.2, 0.15 + phase * 0.5)
+            pen = QPen(QColor(230, 248, 255, round(200 * strength)),
+                       max(2.0, short * 0.01))
+            painter.setPen(pen)
+            center = QPointF(width * 0.5, height * 0.5)
+            painter.drawEllipse(center, radius, radius)
+            painter.drawEllipse(center, radius * 0.85, radius * 0.85)
+        painter.restore()
+
+
+class _VjTransformItem(QGraphicsPixmapItem):
+    """[v2.43.46] V32 #2: image-transform effects on the display pixmap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mode = ""
+        self.phase = 0.0
+        self.strength = 0.0
+        self.segments = 6
+        self.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        source = self.pixmap()
+        if source.isNull() or not self.mode or self.strength <= 0.001:
+            return
+        width, height = source.width(), source.height()
+        if width <= 0 or height <= 0:
+            return
+        target = QRectF(0, 0, width, height)
+        painter.save()
+        painter.setClipRect(target)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if self.mode == "shock":
+            bands = 36
+            band_h = height / bands
+            for index in range(bands):
+                shift = (math.sin(index * 0.8 - self.phase * 14.0)
+                         * width * 0.03 * self.strength
+                         * (1.0 - index / bands))
+                painter.drawPixmap(
+                    QRectF(shift, index * band_h, width, band_h + 0.6),
+                    source, QRectF(0, index * band_h, width, band_h))
+        elif self.mode == "kaleido":
+            segments = max(2, int(self.segments))
+            wedge = 360.0 / segments
+            center = QPointF(width * 0.5, height * 0.5)
+            for index in range(segments):
+                painter.save()
+                clip = QPainterPath()
+                clip.moveTo(center)
+                clip.arcTo(QRectF(center.x() - width, center.y() - height,
+                                 width * 2, height * 2),
+                           index * wedge, wedge)
+                clip.closeSubpath()
+                painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
+                painter.translate(center)
+                painter.rotate(index * wedge + math.degrees(self.phase * 0.3))
+                if index % 2:
+                    painter.scale(1.0, -1.0)
+                painter.translate(-center)
+                painter.drawPixmap(target, source, QRectF(source.rect()))
+                painter.restore()
+        elif self.mode == "metal":
+            bands = 28
+            band_h = height / bands
+            for index in range(bands):
+                shift = math.sin(self.phase * 1.6 + index * 0.55) * width * 0.02 * self.strength
+                painter.drawPixmap(QRectF(shift, index * band_h, width, band_h + 0.6),
+                                   source, QRectF(0, index * band_h, width, band_h))
+            sheen = QLinearGradient(0, 0, width, height)
+            sheen.setColorAt(0.0, QColor(60, 220, 255, round(70 * self.strength)))
+            sheen.setColorAt(0.5, QColor(255, 120, 220, round(50 * self.strength)))
+            sheen.setColorAt(1.0, QColor(120, 255, 220, round(70 * self.strength)))
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            painter.fillRect(target, QBrush(sheen))
+        elif self.mode == "psort":
+            image = source.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+            stride = image.bytesPerLine()
+            buffer = bytearray(image.bits())
+            row_bytes = width * 4
+            threshold = 110
+            for y in range(height):
+                base = y * stride
+                row = buffer[base:base + row_bytes]
+                # run-length sort approximation: shift bright runs sideways
+                x = 0
+                while x < width:
+                    lum = row[x * 4] * 0.0722 + row[x * 4 + 1] * 0.7152 + row[x * 4 + 2] * 0.2126
+                    if lum > threshold:
+                        run = 1
+                        while (x + run < width and run < 60):
+                            l2 = (row[(x + run) * 4] * 0.0722 + row[(x + run) * 4 + 1] * 0.7152
+                                  + row[(x + run) * 4 + 2] * 0.2126)
+                            if l2 <= threshold:
+                                break
+                            run += 1
+                        shift = int(run * 0.8 * self.strength)
+                        if shift:
+                            segment = row[x * 4:(x + run) * 4]
+                            row[(x + shift) * 4:(x + run + shift) * 4] = segment
+                        x += run
+                    else:
+                        x += 1
+                buffer[base:base + row_bytes] = row
+            painter.drawImage(target, QImage(bytes(buffer), width, height, stride,
+                                             QImage.Format.Format_RGBA8888))
+        elif self.mode == "colorliq":
+            painter.drawPixmap(target, source, QRectF(source.rect()))
+            liquid = QLinearGradient(0, 0, width, height)
+            liquid.setColorAt(0.0, QColor(0, 140, 255, round(90 * self.strength)))
+            liquid.setColorAt((self.phase * 0.2) % 1.0,
+                              QColor(255, 60, 200, round(80 * self.strength)))
+            liquid.setColorAt(1.0, QColor(60, 255, 210, round(90 * self.strength)))
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            painter.fillRect(target, QBrush(liquid))
+        painter.restore()
+
+
+class _EchoItem(QGraphicsPixmapItem):
+    """[v2.43.46] V32 #2: motion_echo history (shrunk pixmaps)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.history: list[QPixmap] = []
+        self.strength = 0.0
+        self.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+
+    def push(self, pixmap: QPixmap, cap: int = 3) -> None:
+        if pixmap.isNull():
+            return
+        self.history.append(QPixmap(pixmap))
+        del self.history[:-cap]
+
+    def clear_history(self) -> None:
+        self.history.clear()
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        source = self.pixmap()
+        if source.isNull() or self.strength <= 0.001:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        target = QRectF(0, 0, source.width(), source.height())
+        for index, ghost in enumerate(reversed(self.history)):
+            alpha = self.strength * (0.34 - index * 0.09)
+            if alpha <= 0.01:
+                continue
+            inset = (index + 1) * 0.012
+            painter.setOpacity(max(0.0, alpha))
+            painter.drawPixmap(target.adjusted(-inset * source.width(),
+                                               -inset * source.height(),
+                                               inset * source.width(),
+                                               inset * source.height()),
+                               ghost, QRectF(ghost.rect()))
+        painter.restore()
+
+
 class _GlowParticleItem(QGraphicsItem):
     """[v2.43.36] レーザースイープ風の光る粒子。
     外側は色のソフトグロー + 中心は白く芯、加算合成。CPU フォールバック用。
@@ -594,6 +983,7 @@ class _GlowParticleItem(QGraphicsItem):
         super().__init__()
         self._size = 1.0
         self._color = QColor(255, 255, 255)
+        self._shape = "dot"
         self.setOpacity(1.0)
 
     def set_size(self, size: float) -> None:
@@ -605,6 +995,9 @@ class _GlowParticleItem(QGraphicsItem):
     def set_color(self, color: QColor) -> None:
         self._color = QColor(color)
 
+    def set_shape(self, shape: str) -> None:
+        self._shape = shape if shape in ("dot", "confetti") else "dot"
+
     def boundingRect(self) -> QRectF:
         r = self._size * 0.5 + self._size * self._GLOW_PAD
         return QRectF(-r, -r, r * 2.0, r * 2.0)
@@ -614,6 +1007,12 @@ class _GlowParticleItem(QGraphicsItem):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
+        if self._shape == "confetti":
+            # [v2.43.46] V32: a small rotating paper rectangle.
+            painter.setBrush(self._color)
+            painter.drawRect(QRectF(-r * 1.1, -r * 0.55, r * 2.2, r * 1.1))
+            painter.restore()
+            return
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
         color = QColor(self._color)
         # 外側グロー（色）
@@ -722,6 +1121,13 @@ class HmvEffectLayer:
         self._spectrum_item = self._track(_SpectrumItem(), "hmv.spectrum", 4.0)
         self._tunnel_item = self._track(_TunnelItem(), "hmv.warp_tunnel", 5.0)
         self._laser_item = self._track(_LaserItem(), "hmv.laser_sweep", 6.0)
+        self._line_ripple_item = self._track(
+            _LineRippleItem(), "hmv.line_ripple", 7.0)
+        # [v2.43.46] V32: shared procedural items.
+        self._vj_overlay = self._track(_VjOverlayItem(), "hmv.vj_overlay", 8.0)
+        self._vj_transform = self._track(_VjTransformItem(), "hmv.vj_transform", 8.5)
+        self._echo_item = self._track(_EchoItem(), "hmv.motion_echo", 8.7)
+        self._flare_states: list = []
         self._outline_item = self._track(
             QGraphicsPixmapItem(), "hmv.outline", 9.0)
         self._outline_item.setTransformationMode(
@@ -837,8 +1243,10 @@ class HmvEffectLayer:
         self._update_spectrum(context, active, dt)
         self._update_particles(context, active, dt)
         self._update_laser(context, active, dt)
+        self._update_line_ripple(context, active)
         self._update_tunnel(context, active, dt)
         self._update_flash(active)
+        self._update_v32(context, active, dt)
 
     def _response(self, key: str) -> float:
         if not self._context.effect_enabled(key):
@@ -948,6 +1356,11 @@ class HmvEffectLayer:
         burst_trigger = max(drop_event, downbeat, kick if not drop_event else 0.0, onset)
         if active["particle_burst"] and burst_trigger > 0.0:
             self._spawn_particles(burst_trigger, burst=True)
+        # [v2.43.46] V32: confetti on kicks/downbeats, sparks on transients.
+        if active.get("confetti", False) and max(kick, downbeat) > 0.0:
+            self._spawn_particles(max(kick, downbeat), burst=True, kind="confetti")
+        if active.get("spark_shower", False) and max(onset, kick, drop_event) > 0.0:
+            self._spawn_particles(max(onset, kick, drop_event), burst=True, kind="spark")
         if active["color_rotation"] and bar > 0.0:
             self._palette_index = (self._palette_index + 1) % 4
         if active["warp_tunnel"] and downbeat > 0.0:
@@ -1103,6 +1516,13 @@ class HmvEffectLayer:
         self._spectrum_item.setPos(top_left)
         self._laser_item.set_size(size)
         self._laser_item.setPos(top_left)
+        self._line_ripple_item.set_size(size)
+        self._line_ripple_item.setPos(top_left)
+        self._vj_overlay.set_size(size)
+        self._vj_overlay.setPos(top_left)
+        for item in (self._vj_transform, self._echo_item):
+            item.setPos(top_left)
+            item.setScale(self._image_scale)
         self._tunnel_item.set_size(size)
         self._tunnel_item.setPos(top_left)
         self._tint_item.setRect(self._fitted)
@@ -1361,10 +1781,14 @@ class HmvEffectLayer:
         self._spectrum_item.setVisible(active["spectrum"]
                                        and max(self._spectrum_levels) > 0.01)
 
-    def _spawn_particles(self, strength: float, burst: bool) -> None:
+    def _spawn_particles(self, strength: float, burst: bool,
+                         kind: str | None = None) -> None:
         if len(self._particles) >= _MAX_PARTICLES:
             return
-        response = self._response("particle_burst" if burst else "particles")
+        spawn_kind = kind or ("burst" if burst else "ambient")
+        key = {"burst": "particle_burst", "ambient": "particles",
+               "confetti": "confetti", "spark": "spark_shower"}[spawn_kind]
+        response = self._response(key)
         count = min(_MAX_PARTICLES - len(self._particles),
                     max(2, round((28 if burst else 16) * (0.55 + response)
                                  * self._readability_guard)))
@@ -1383,32 +1807,64 @@ class HmvEffectLayer:
                     "hmv.particle_burst" if burst else "hmv.particles", 11.0)
             self._particle_spawn_seq += 1
             item.setZValue(11.0 + (self._particle_spawn_seq % 512) * 0.0001)
-            angle = self._rng.uniform(0.0, math.tau)
-            radius = minimum * self._rng.uniform(0.08, 0.24)
-            speed = minimum * self._rng.uniform(0.32, 0.72) * (1.25 if burst else 0.65)
-            size = max(1.2, minimum * self._rng.uniform(0.012, 0.026)
-                       * (1.15 if burst else 0.85) / self._view_scale)
-            color = _neon_color(self._rng.random())
-            item.setData(0, "hmv.particle_burst" if burst else "hmv.particles")
+            if spawn_kind == "confetti":
+                # [v2.43.46] V32: paper pieces rain from the top edge.
+                x = self._fitted.left() + self._rng.random() * fw
+                y = self._fitted.top() - minimum * 0.05
+                vx = (self._rng.random() - 0.5) * minimum * 0.25
+                vy = minimum * self._rng.uniform(0.10, 0.28)
+                gravity = minimum * 0.16
+                size = max(2.0, minimum * self._rng.uniform(0.010, 0.020) / self._view_scale)
+                life = self._rng.uniform(1.2, 2.2)
+                color = _neon_color(self._rng.random())
+                item.set_shape("confetti")
+                spin = self._rng.uniform(-6.0, 6.0)
+            elif spawn_kind == "spark":
+                angle = self._rng.uniform(0.0, math.tau)
+                radius = minimum * self._rng.uniform(0.02, 0.12)
+                speed = minimum * self._rng.uniform(0.5, 1.1)
+                x = ox + math.cos(angle) * radius
+                y = oy + math.sin(angle) * radius
+                vx = math.cos(angle) * speed
+                vy = math.sin(angle) * speed
+                gravity = minimum * 0.32
+                size = max(1.2, minimum * self._rng.uniform(0.006, 0.014) / self._view_scale)
+                life = self._rng.uniform(0.4, 0.9)
+                color = QColor(255, 240, 210) if self._rng.random() < 0.5 else _neon_color(self._rng.random())
+                item.set_shape("dot")
+                spin = 0.0
+            else:
+                angle = self._rng.uniform(0.0, math.tau)
+                radius = minimum * self._rng.uniform(0.08, 0.24)
+                speed = minimum * self._rng.uniform(0.32, 0.72) * (1.25 if burst else 0.65)
+                size = max(1.2, minimum * self._rng.uniform(0.012, 0.026)
+                           * (1.15 if burst else 0.85) / self._view_scale)
+                color = _neon_color(self._rng.random())
+                x = ox + math.cos(angle) * radius
+                y = oy + math.sin(angle) * radius
+                vx = math.cos(angle) * speed
+                vy = math.sin(angle) * speed
+                gravity = minimum * (0.05 if burst else 0.015)
+                life = self._rng.uniform(0.55, 1.05 if burst else 0.75)
+                item.set_shape("dot")
+                spin = 0.0
+            item.setData(0, f"hmv.{key}")
             item.set_color(color)          # [v2.43.36] レーザー風グロー+白芯
             item.set_size(size)
-            item.setPos(ox + math.cos(angle) * radius,
-                        oy + math.sin(angle) * radius)
+            item.setPos(x, y)
             item.show()
             self._particles.append(_Particle(
-                item, "burst" if burst else "ambient", 0.0,
-                self._rng.uniform(0.55, 1.05 if burst else 0.75),
-                ox + math.cos(angle) * radius,
-                oy + math.sin(angle) * radius,
-                math.cos(angle) * speed, math.sin(angle) * speed,
-                minimum * (0.05 if burst else 0.015), strength,
+                item, spawn_kind, 0.0, life, x, y, vx, vy, gravity, strength,
+                spin,
             ))
 
     def _update_particles(
         self, context: EffectContext, active: dict[str, bool], dt: float,
     ) -> None:
         for particle in list(self._particles):
-            key = "particle_burst" if particle.kind == "burst" else "particles"
+            key = {"burst": "particle_burst", "ambient": "particles",
+                   "confetti": "confetti", "spark": "spark_shower"}.get(
+                       particle.kind, "particles")
             if not active[key]:
                 self._retire_particle(particle)
                 continue
@@ -1423,6 +1879,8 @@ class HmvEffectLayer:
                 particle.y + particle.vy * particle.age
                 + 0.5 * particle.gravity * particle.age * particle.age,
             )
+            if particle.spin:
+                particle.item.setRotation(particle.spin * particle.age * 57.2958)
             particle.item.setOpacity(_clamp(
                 (1.0 - progress) ** 1.3 * particle.strength
                 * self._response(key) * self._readability_guard))
@@ -1450,6 +1908,135 @@ class HmvEffectLayer:
         self._laser_item.setOpacity(_clamp(opacity, 0.0, 0.90))
         self._laser_item.setVisible(active["laser_sweep"]
                                     and (snapshot.playing or snapshot.energy > 0.02))
+
+    def _update_line_ripple(self, context: EffectContext,
+                            active: dict[str, bool]) -> None:
+        # [v2.43.46] V32 #1: flowing neon lines (SAMPLE_line_ripple).
+        item = self._line_ripple_item
+        visible = active["line_ripple"] and not self._fitted.isEmpty()
+        item.setVisible(visible)
+        if not visible:
+            item.strength = 0.0
+            return
+        snapshot = context.snapshot
+        item.phase = self._elapsed * 0.85
+        item.energy = min(1.0, 0.25 + snapshot.mid * 0.42 + snapshot.high * 0.33)
+        # The flow is audio-driven so it settles in silence (readability).
+        audio = min(1.0, snapshot.mid * 0.6 + snapshot.high * 0.4)
+        item.strength = min(
+            1.0, self._response("line_ripple") * self._readability_guard
+            * (0.06 + 0.94 * audio))
+        item.update()
+
+    def _update_v32(self, context: EffectContext, active: dict[str, bool],
+                    dt: float) -> None:
+        """[v2.43.46] V32 #2: the fifteen new effects (CPU side)."""
+        snapshot = context.snapshot
+        beat = int(snapshot.beat_index) if snapshot.playing else 0
+        guard = self._readability_guard
+        # ---- image-transform item (one at a time; transient shock first)
+        transform = self._vj_transform
+        transform.setPixmap(self._display)
+        transform.phase = self._elapsed
+        transform.segments = (4.0, 6.0, 8.0)[beat % 3]
+        transform_key = None
+        for key, name in (("beat_shock", "shock"),
+                          ("kaleidoscope", "kaleido"),
+                          ("liquid_metal", "metal"),
+                          ("pixel_sort", "psort"),
+                          ("color_liquid", "colorliq")):
+            if active[key]:
+                transform.mode = name
+                transform_key = key
+                break
+        else:
+            transform.mode = ""
+        transform.strength = (self._response(transform_key) * guard
+                              if transform_key else 0.0)
+        if transform_key == "beat_shock":
+            transform.strength *= self._kick_env
+        transform.setVisible(bool(transform_key) and transform.strength > 0.001)
+        transform.update()
+
+        # ---- procedural overlay
+        overlay = self._vj_overlay
+        overlay.phase = self._elapsed
+        overlay.beat = beat
+        overlay.energy = min(1.0, 0.25 + snapshot.mid * 0.42 + snapshot.high * 0.33)
+        overlay_key = None
+        for key, name in (("moving_light", "moving_light"),
+                          ("laser_curtain", "curtain"),
+                          ("flare_burst", "flare"),
+                          ("wireframe_space", "wireframe"),
+                          ("plasma_burst", "plasma"),
+                          ("audio_ring", "audio_ring"),
+                          ("time_stop", "time_stop")):
+            if active[key]:
+                overlay.mode = name
+                overlay_key = key
+                break
+        else:
+            overlay.mode = ""
+        overlay.strength = (self._response(overlay_key) * guard
+                            if overlay_key else 0.0)
+        overlay.extras = ()
+        if overlay.mode == "moving_light":
+            overlay.extras = (2 + beat % 3,)
+        elif overlay.mode == "flare":
+            if not hasattr(self, "_flare_last"):
+                self._flare_last = -10.0
+            if ((snapshot.drop_intensity > 0.5 or self._bar_env > 0.8)
+                    and self._elapsed - self._flare_last > 0.4):
+                self._flare_last = self._elapsed
+                self._flare_states.append(
+                    [self._rng.uniform(0.15, 0.85), self._rng.uniform(0.15, 0.85), 0.0])
+            self._flare_states = [s for s in self._flare_states if s[2] + dt < 1.2]
+            for state in self._flare_states:
+                state[2] += dt
+            overlay.extras = tuple(
+                (x, y, 0.10 + 0.10 * (1.0 - age / 1.2), 1.0 - age / 1.2)
+                for x, y, age in self._flare_states)
+            overlay.strength *= min(1.0, 0.3 + len(self._flare_states) * 0.3)
+        elif overlay.mode == "audio_ring":
+            overlay.extras = tuple(self._spectrum_levels)
+        elif overlay.mode == "plasma":
+            overlay.strength *= 0.4 + 0.6 * self._kick_env
+        elif overlay.mode == "time_stop":
+            if not hasattr(self, "_tstop_until"):
+                self._tstop_until = -10.0
+                self._tstop_start = -1.0
+            if snapshot.is_drop and self._elapsed - self._tstop_until > 6.0:
+                self._tstop_start = self._elapsed
+                self._tstop_until = (
+                    self._elapsed + min(2.0, 60.0 / max(60.0, snapshot.bpm)))
+            if self._elapsed < self._tstop_until:
+                held = self._elapsed - self._tstop_start
+                overlay.phase = held
+                overlay.strength *= max(0.2, 1.0 - held / 2.0)
+            else:
+                overlay.strength = 0.0
+        overlay.setVisible(bool(overlay.mode) and overlay.strength > 0.001)
+        overlay.update()
+
+        # ---- motion_echo history (shrunk pixmaps). G5: the trail is not
+        # wiped per beat; only a DROP resets it, with a 1.6 s cooldown.
+        echo = self._echo_item
+        echo.setPixmap(self._display)
+        if active["motion_echo"]:
+            echo.strength = self._response("motion_echo") * guard * 0.8
+            drop_now = (snapshot.is_drop
+                        and self._elapsed - getattr(self, "_echo_last_reset", -10.0) > 1.6)
+            if drop_now:
+                echo.clear_history()
+                self._echo_last_reset = self._elapsed
+            else:
+                echo.push(self._display)
+            echo.setVisible(True)
+            echo.update()
+        else:
+            echo.strength = 0.0
+            echo.setVisible(False)
+            echo.clear_history()
 
     def _update_tunnel(self, context: EffectContext, active: dict[str, bool], dt: float) -> None:
         snapshot = context.snapshot

@@ -41,6 +41,10 @@ GPU_EFFECT_KEYS = (
     "laser_sweep", "energy_ring", "scanline", "energy_aura",
     "particles", "particle_burst", "electric_arc", "spotlight_laser",
     "screen_split", "smoke",
+    "moving_light", "laser_curtain", "kaleidoscope", "flare_burst",
+    "liquid_metal", "pixel_sort", "color_liquid", "motion_echo",
+    "confetti", "spark_shower", "wireframe_space", "plasma_burst",
+    "audio_ring", "time_stop", "beat_shock",
 )
 
 # The Phase 2A graphic effects, kept as a named subset (the Phase 2
@@ -299,8 +303,6 @@ class GpuFxAdapter:
             if len(self._distortions) >= 3:
                 self._distortions.pop(0)
             self._distortions.append([0.0, bar])
-        if active["line_ripple"] and beat > 0.0:
-            self._spawn_ripple(self._line_ripples, beat, 8)
         if active["bass_shockwave"] and max(kick, downbeat, drop_event) > 0.0:
             self._spawn_ripple(
                 self._shockwaves, max(kick, downbeat, drop_event), 6)
@@ -310,6 +312,13 @@ class GpuFxAdapter:
                             kick if not drop_event else 0.0, onset)
         if active["particle_burst"] and burst_trigger > 0.0:
             self._spawn_particles(burst_trigger, burst=True, guard=guard)
+        # [v2.43.46] V32: confetti on kicks/downbeats, sparks on transients.
+        if active["confetti"] and max(kick, downbeat) > 0.0:
+            self._spawn_particles(max(kick, downbeat), burst=True, guard=guard,
+                                  kind="confetti")
+        if active["spark_shower"] and max(onset, kick, drop_event) > 0.0:
+            self._spawn_particles(max(onset, kick, drop_event), burst=True,
+                                  guard=guard, kind="spark")
         if active["color_rotation"] and bar > 0.0:
             self._palette_index = (self._palette_index + 1) % 4
         if active["warp_tunnel"] and downbeat > 0.0:
@@ -333,8 +342,8 @@ class GpuFxAdapter:
         if len(states) < cap:
             states.append([0.0, strength * 0.45, 0.035])
 
-    def _spawn_particles(self, strength: float, burst: bool,
-                         guard: float) -> None:
+    def _spawn_particles(self, strength: float, burst: bool, guard: float,
+                         kind: str | None = None) -> None:
         """Mirror of HmvEffectLayer._spawn_particles.
 
         Simulation space is short-side units relative to the fitted
@@ -345,8 +354,10 @@ class GpuFxAdapter:
         """
         if len(self._particles) >= _MAX_PARTICLES:
             return
-        response = self._response(
-            "particle_burst" if burst else "particles")
+        spawn_kind = kind or ("burst" if burst else "ambient")
+        key = {"burst": "particle_burst", "ambient": "particles",
+               "confetti": "confetti", "spark": "spark_shower"}[spawn_kind]
+        response = self._response(key)
         count = min(_MAX_PARTICLES - len(self._particles),
                     max(2, round((28 if burst else 16) * (0.55 + response)
                                  * guard)))
@@ -354,19 +365,41 @@ class GpuFxAdapter:
         ox = self._rng.uniform(-0.35, 0.35)
         oy = self._rng.uniform(-0.35, 0.35)
         for _ in range(count):
-            angle = self._rng.uniform(0.0, math.tau)
-            radius = self._rng.uniform(0.08, 0.24)
-            speed = self._rng.uniform(0.32, 0.72) * (1.25 if burst
-                                                    else 0.65)
-            size = self._rng.uniform(0.012, 0.026) * (1.15 if burst
-                                                      else 0.85)
-            color = _neon_color(self._rng.random())
-            life = self._rng.uniform(0.55, 1.05 if burst else 0.75)
+            if spawn_kind == "confetti":
+                x = self._rng.uniform(-0.5, 0.5)
+                y = -0.45
+                vx = self._rng.uniform(-0.08, 0.08)
+                vy = self._rng.uniform(0.10, 0.28)
+                gravity = 0.16
+                size = self._rng.uniform(0.010, 0.020)
+                life = self._rng.uniform(1.2, 2.2)
+                color = _neon_color(self._rng.random())
+            elif spawn_kind == "spark":
+                angle = self._rng.uniform(0.0, math.tau)
+                radius = self._rng.uniform(0.02, 0.12)
+                speed = self._rng.uniform(0.5, 1.1)
+                x = ox + math.cos(angle) * radius
+                y = oy + math.sin(angle) * radius
+                vx = math.cos(angle) * speed
+                vy = math.sin(angle) * speed
+                gravity = 0.32
+                size = self._rng.uniform(0.006, 0.014)
+                life = self._rng.uniform(0.4, 0.9)
+                color = (1.0, 0.94, 0.82) if self._rng.random() < 0.5 else _neon_color(self._rng.random())
+            else:
+                angle = self._rng.uniform(0.0, math.tau)
+                radius = self._rng.uniform(0.08, 0.24)
+                speed = self._rng.uniform(0.32, 0.72) * (1.25 if burst else 0.65)
+                x = ox + math.cos(angle) * radius
+                y = oy + math.sin(angle) * radius
+                vx = math.cos(angle) * speed
+                vy = math.sin(angle) * speed
+                gravity = 0.05 if burst else 0.015
+                size = self._rng.uniform(0.012, 0.026) * (1.15 if burst else 0.85)
+                life = self._rng.uniform(0.55, 1.05 if burst else 0.75)
+                color = _neon_color(self._rng.random())
             self._particles.append([
-                "burst" if burst else "ambient", 0.0, life,
-                ox + math.cos(angle) * radius, oy + math.sin(angle) * radius,
-                math.cos(angle) * speed, math.sin(angle) * speed,
-                0.05 if burst else 0.015, strength, size, color,
+                spawn_kind, 0.0, life, x, y, vx, vy, gravity, strength, size, color,
             ])
 
     # ------------------------------------------------------------- params
@@ -569,13 +602,17 @@ class GpuFxAdapter:
 
         if not active["line_ripple"]:
             self._line_ripples.clear()
-        p.line_color = _neon_color(0.58)
-        p.line_waves = tuple(
-            self._age_waves(self._line_ripples, dt, _LINE_RIPPLE_LIFE_S,
-                            0.07, 0.82, self._response("line_ripple") * guard))
+        # [v2.43.46] V32 #1: flowing neon lines (SAMPLE_line_ripple); the
+        # same phase/energy formulas as the CPU _LineRippleItem.
+        _line_energy = _clamp(0.25 + snapshot.mid * 0.42 + snapshot.high * 0.33)
+        _line_audio = _clamp(snapshot.mid * 0.6 + snapshot.high * 0.4)
+        p.line_flow = (self._elapsed * 0.85,
+                       self._response("line_ripple") * guard
+                       * (0.06 + 0.94 * _line_audio),
+                       _line_energy)
+        p.shock_color = _neon_color(0.12)
         if not active["bass_shockwave"]:
             self._shockwaves.clear()
-        p.shock_color = _neon_color(0.12)
         p.shock_waves = tuple(
             self._age_waves(self._shockwaves, dt, _SHOCKWAVE_LIFE_S,
                             0.05, 0.62,
@@ -654,6 +691,89 @@ class GpuFxAdapter:
             p.smoke_burst = self._kick_env if mode in ("burst", "both") else 0.0
             p.smoke_drift = 1.0 if mode in ("drift", "both") else 0.0
             p.smoke_time = self._elapsed
+
+        # [v2.43.46] V32 #2: the fifteen new effects.
+        if active["kaleidoscope"]:
+            p.kaleido_amt = _clamp(context.scaled_strength("kaleidoscope") / 2.0)
+            p.kaleido_seg = (4.0, 6.0, 8.0)[int(snapshot.beat_index) % 3] \
+                if snapshot.playing else (4.0, 6.0, 8.0)[int(self._elapsed) % 3]
+            p.kaleido_phase = self._elapsed * 0.6 + snapshot.beat_index * 0.35
+        if active["liquid_metal"]:
+            p.metal_amt = self._response("liquid_metal") * guard
+            p.metal_phase = self._elapsed
+        if active["pixel_sort"]:
+            p.psort_amt = self._response("pixel_sort") * (0.35 + 0.65 * self._kick_env)
+            p.psort_threshold = 0.45 + 0.15 * math.sin(self._elapsed * 1.7)
+        if active["color_liquid"]:
+            p.colorliq_amt = self._response("color_liquid") * guard
+            p.colorliq_phase = self._elapsed
+        if active["beat_shock"]:
+            p.dirshock_amt = self._kick_env
+            p.dirshock_dir = (math.sin(snapshot.beat_index * 2.1),
+                              math.cos(snapshot.beat_index * 1.7))
+        if active["moving_light"]:
+            p.move_op = min(0.9, self._response("moving_light") * guard * 0.8)
+            p.move_phase = self._elapsed
+            p.move_count = 2 + int(snapshot.beat_index) % 3 if snapshot.playing else 2
+            p.move_color = _neon_color((self._elapsed * 0.11) % 1.0)
+        if active["laser_curtain"]:
+            p.curtain_op = min(0.7, self._response("laser_curtain") * guard * 0.6)
+            p.curtain_phase = self._elapsed + snapshot.beat_index * 0.5
+        if active["flare_burst"]:
+            if not hasattr(self, "_flares"):
+                self._flares = []
+            trigger = max(strengths.get(MusicEventKind.DROP, 0.0),
+                          strengths.get(MusicEventKind.DOWNBEAT, 0.0) * 0.8,
+                          strengths.get(MusicEventKind.KICK, 0.0) * 0.5)
+            if trigger > 0.25 and len(self._flares) < 4:
+                self._flares.append([self._rng.uniform(0.15, 0.85),
+                                     self._rng.uniform(0.15, 0.85),
+                                     0.0, 0.10 + 0.10 * trigger])
+            self._flares = [[x, y, age + dt, life] for x, y, age, life in self._flares
+                            if age + dt < 1.2]
+            p.flare_op = min(0.85, self._response("flare_burst") * guard)
+            p.flares = tuple((x, y, 0.08 + 0.10 * (1.0 - age / 1.2), (1.0 - age / 1.2))
+                             for x, y, age, life in self._flares)
+            p.flare_color = _neon_color((self._elapsed * 0.17) % 1.0)
+        if active["wireframe_space"]:
+            p.wire_op = min(0.85, self._response("wireframe_space") * guard)
+            p.wire_phase = self._elapsed * 0.6
+        if active["plasma_burst"]:
+            p.plasma_op = min(0.85, self._response("plasma_burst") * guard
+                              * (0.4 + 0.6 * self._kick_env))
+            p.plasma_phase = self._elapsed
+            p.plasma_color = _neon_color((self._elapsed * 0.23) % 1.0)
+        if active["audio_ring"]:
+            p.aring_op = min(0.9, self._response("audio_ring") * guard)
+            levels = (list(self._spectrum_levels) + [0.0] * 24)[:24]
+            p.aring = tuple(tuple(levels[i * 4:i * 4 + 4]) for i in range(6))
+            p.aring_color = _neon_color((self._elapsed * 0.09) % 1.0)
+        if active["time_stop"]:
+            if not hasattr(self, "_tstop_until"):
+                self._tstop_until = -10.0
+                self._tstop_start = -1.0
+            drop_now = strengths.get(MusicEventKind.DROP, 0.0) > 0.3
+            if drop_now and self._elapsed - self._tstop_until > 6.0:
+                self._tstop_start = self._elapsed
+                self._tstop_until = self._elapsed + min(2.0, 60.0 / max(60.0, snapshot.bpm))
+            if self._elapsed < self._tstop_until:
+                held = self._elapsed - self._tstop_start
+                p.tstop_op = min(0.9, self._response("time_stop") * (1.0 - held / 2.0))
+                p.tstop_ring = 0.15 + held * 0.5
+            else:
+                p.tstop_op = 0.0
+        if active["motion_echo"]:
+            p.echo_op = min(0.9, self._response("motion_echo") * guard * 0.75)
+            # [v2.43.46] G5: do not wipe the trail every beat. The history
+            # resets only on a DROP, with a 1.6 s cooldown.
+            drop_event = strengths.get(MusicEventKind.DROP, 0.0) > 0.3
+            if not hasattr(self, "_echo_last_reset"):
+                self._echo_last_reset = -10.0
+            reset_now = (drop_event
+                         and self._elapsed - self._echo_last_reset > 1.6)
+            if reset_now:
+                self._echo_last_reset = self._elapsed
+            p.echo_decay = 0.0 if reset_now else 0.82
         return p
 
     def _update_particles(self, active, guard, dt) -> list:
@@ -665,8 +785,9 @@ class GpuFxAdapter:
         out = []
         alive = []
         for particle in self._particles:
-            key = ("particle_burst" if particle[0] == "burst"
-                   else "particles")
+            key = {"burst": "particle_burst", "ambient": "particles",
+                   "confetti": "confetti", "spark": "spark_shower"}.get(
+                       particle[0], "particles")
             if not active[key]:
                 continue
             particle[1] += dt

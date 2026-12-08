@@ -44,31 +44,29 @@ class GpuFxAdapterPhase2Tests(unittest.TestCase):
     def test_phase2_keys_are_in_app_facing_set(self):
         # Phase 2B integration: the Phase 2A graphic effects are now
         # accepted by the app path decision.
-        self.assertEqual(len(GPU_EFFECT_KEYS), 25)   # [v2.43.46] + screen_split + smoke
+        self.assertEqual(len(GPU_EFFECT_KEYS), 40)   # [v2.43.46] V31+V32 final set
         self.assertEqual(len(PHASE2_EFFECT_KEYS), 8)
         for key in PHASE2_EFFECT_KEYS:
             self.assertIn(key, GPU_EFFECT_KEYS)
 
-    def test_line_ripple_spawns_on_beat_with_companion(self):
-        context = _context(keys=("line_ripple",),
-                           snapshot=AudioSnapshot(playing=True))
-        params = self.adapter.update(
-            context, (MusicEvent(MusicEventKind.BEAT, strength=0.9),), 16)
-        self.assertEqual(len(params.line_waves), 2)  # main + companion
-        radius, alpha = params.line_waves[0]
-        self.assertAlmostEqual(radius, 0.07, delta=0.02)
-        self.assertGreater(alpha, 0.5)
-        companion_radius, companion_alpha = params.line_waves[1]
-        self.assertAlmostEqual(companion_radius, 0.07 + 0.035, delta=0.02)
-        self.assertLess(companion_alpha, alpha)
+    def test_line_ripple_flow_follows_audio(self):
+        # [v2.43.46] V32 #1: flowing neon lines replace the ring waves.
+        loud = AudioSnapshot(playing=True, mid=0.9, high=0.9)
+        context = _context(keys=("line_ripple",), snapshot=loud)
+        first = self.adapter.update(context, (), 16)
+        second = self.adapter.update(context, (), 160)
+        phase1, strength1, energy1 = first.line_flow
+        phase2, strength2, _ = second.line_flow
+        self.assertGreater(strength1, 0.5)
+        self.assertGreater(phase2, phase1)          # the flow advances
+        self.assertGreater(energy1, 0.5)
 
-    def test_line_ripple_expires_after_life(self):
-        context = _context(keys=("line_ripple",),
-                           snapshot=AudioSnapshot(playing=True))
-        self.adapter.update(
-            context, (MusicEvent(MusicEventKind.BEAT, strength=0.9),), 16)
-        params = self.adapter.update(context, (), 1000)
-        self.assertEqual(params.line_waves, ())
+    def test_line_ripple_settles_in_silence(self):
+        loud = AudioSnapshot(playing=True, mid=0.9, high=0.9)
+        quiet = AudioSnapshot(playing=True)
+        self.adapter.update(_context(keys=("line_ripple",), snapshot=loud), (), 16)
+        params = self.adapter.update(_context(keys=("line_ripple",), snapshot=quiet), (), 16)
+        self.assertLess(params.line_flow[1], 0.1)
 
     def test_shockwave_spawns_on_kick_and_caps(self):
         context = _context(keys=("bass_shockwave",),

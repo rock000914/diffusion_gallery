@@ -1,0 +1,149 @@
+"""Real-GL verification (FIX_PROMPT_V35 絶対条件2-1/2-4).
+
+Runs only when a real OpenGL context can be created (not offscreen):
+skips with a reason otherwise. Checks that every shader program links
+with an empty gl_error, then renders each of the 40 effects through the
+actual GPU pipeline and measures the readback difference per effect.
+
+The window is a frameless tool window with WA_ShowWithoutActivating so
+the test never takes focus from the user.
+
+Run:  python -m unittest tests.test_gl_readback_v35 -v
+"""
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+_ISOLATED_ROOT = tempfile.TemporaryDirectory(prefix="dg_gl_v35_")
+for _key in ("LOCALAPPDATA", "APPDATA"):
+    os.environ.setdefault(_key, str(Path(_ISOLATED_ROOT.name) / _key))
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication
+
+from hmv.contracts import (
+    EFFECT_SPECS,
+    AudioSnapshot,
+    EffectContext,
+    HmvSection,
+    MusicEvent,
+    MusicEventKind,
+)
+from hmv.gpu_adapter import GpuFxAdapter
+from hmv.gpu_effects import ShaderEffectView
+
+SIZE = (320, 240)
+
+
+def _photo() -> QImage:
+    # 16:9 source inside the 4:3 view: the letterbox bands are where the
+    # energy_aura halo is drawn (it lives outside the fitted rect).
+    image = QImage(SIZE[0], 180, QImage.Format.Format_ARGB32_Premultiplied)
+    painter = QPainter(image)
+    painter.fillRect(image.rect(), QColor(60, 70, 90))
+    painter.fillRect(20, 20, 120, 90, QColor(200, 120, 60))
+    painter.fillRect(150, 60, 140, 100, QColor(60, 140, 200))
+    painter.end()
+    return image
+
+
+def _loud(beat: int) -> AudioSnapshot:
+    return AudioSnapshot(
+        playing=True, rms=0.9, sub_bass=0.9, bass=0.9, mid=0.9, high=0.9,
+        onset=0.9, beat=0.9, beat_index=beat, beat_phase=0.5, bpm=128.0,
+        bar_index=beat // 4, bar_phase=0.5, spectrum=(0.8,) * 24,
+        section=HmvSection.DROP, drop_intensity=0.9)
+
+
+def _context(keys, beat: int) -> EffectContext:
+    return EffectContext(
+        snapshot=_loud(beat),
+        intensity=1.2,
+        enabled={spec.key: spec.key in keys for spec in EFFECT_SPECS},
+        strengths={key: 150.0 for key in keys},
+    )
+
+
+def _changed(before: QImage, after: QImage, threshold: int = 6) -> int:
+    if before.size() != after.size():
+        return -1
+    first = before.convertToFormat(QImage.Format.Format_RGBA8888)
+    second = after.convertToFormat(QImage.Format.Format_RGBA8888)
+    a, b = bytes(first.bits()), bytes(second.bits())
+    count = 0
+    for offset in range(0, len(a), 4):
+        if (abs(a[offset] - b[offset]) + abs(a[offset + 1] - b[offset + 1])
+                + abs(a[offset + 2] - b[offset + 2])) >= threshold:
+            count += 1
+    return count
+
+
+@unittest.skipIf(os.environ.get("QT_QPA_PLATFORM") == "offscreen",
+                 "offscreen: real OpenGL readback unavailable")
+class RealGlReadbackTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.view = ShaderEffectView()
+        cls.view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        cls.view.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        cls.view.resize(*SIZE)
+        cls.view.move(40, 40)
+        cls.view.set_image(_photo())
+        cls.view.show()
+        cls.app.processEvents()
+        for _ in range(3):
+            cls.app.processEvents()
+            cls.view.grabFramebuffer()
+        if not cls.view.gl_ready:
+            cls.view.close()
+            raise unittest.SkipTest(
+                "real OpenGL context unavailable: " + (cls.view.gl_error or "gl_ready False"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.view.close()
+
+    def test_shaders_compile_without_errors(self):
+        self.assertTrue(self.view.gl_ready)
+        self.assertEqual(self.view.gl_error, "")
+        programs = sorted(self.view._programs)
+        print(f"\n[GL] renderer={self.view.renderer_info}")
+        print(f"[GL] programs={programs}")
+        for name in ("displace", "extract", "blur", "composite", "echo", "particles"):
+            self.assertIn(name, self.view._programs)
+
+    def test_all_40_effects_produce_gpu_readback_difference(self):
+        adapter = GpuFxAdapter()
+        events = (
+            MusicEvent(MusicEventKind.KICK, strength=1.0),
+            MusicEvent(MusicEventKind.BEAT, strength=1.0),
+            MusicEvent(MusicEventKind.ONSET, strength=1.0),
+            MusicEvent(MusicEventKind.DROP, strength=1.0),
+        )
+        # Baseline: same view, no effects.
+        adapter.reset()
+        for frame in range(3):
+            params = adapter.update(_context((), frame), (), 16)
+            self.view.set_frame_params(params)
+            baseline = self.view.grabFramebuffer()
+        results = {}
+        for key in (spec.key for spec in EFFECT_SPECS):
+            adapter.reset()
+            for frame in range(4):
+                params = adapter.update(
+                    _context((key,), 6 + frame // 2),
+                    events if frame == 0 else (), 16)
+                self.view.set_frame_params(params)
+                frame_image = self.view.grabFramebuffer()
+            results[key] = _changed(baseline, frame_image)
+        print(f"\n[GL readback changed px per effect] {results}")
+        self.assertEqual(len(results), 40)
+        for key, count in results.items():
+            self.assertGreater(count, 20, f"{key}: {count}")
+
+
+if __name__ == "__main__":
+    unittest.main()
