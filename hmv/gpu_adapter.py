@@ -1,0 +1,711 @@
+"""Adapter from EffectContext to GPU shader parameters.
+
+Mirrors the envelope state machine of the CPU layer (hmv/effects.py
+HmvEffectLayer._process_events and the P2 renderer) for the effects
+that the GPU pipeline implements, and converts the result into
+GpuFxParams. Keeping the formulas in one place here means the CPU and
+GPU paths react to the same events with the same timing; any formula
+change in the CPU layer must be mirrored here (and vice versa).
+
+GPU_EFFECT_KEYS is the app-facing set (what FullViewer's path decision
+accepts): all 19 effects the GPU pipeline implements (Phase 1 + Phase 2).
+PHASE2_EFFECT_KEYS names the 8 graphic effects added in Phase 2A and
+enabled for the app in Phase 2B; it stays as a subset of
+GPU_EFFECT_KEYS for the Phase 2 harness and tests.
+PHASE3_EFFECT_KEYS names the last 3 effects (particles, particle_burst,
+electric_arc) added in Phase 3A and enabled for the app in Phase 3B;
+it stays as a subset of GPU_EFFECT_KEYS for the Phase 3 harness and
+tests. With this, all 22 effects are GPU-implemented.
+"""
+from __future__ import annotations
+
+import math
+import random
+from typing import Iterable
+
+from hmv.contracts import (
+    EffectContext,
+    HmvSection,
+    MusicEvent,
+    MusicEventKind,
+    normalize_pulse_origin,
+)
+from hmv.gpu_effects import GpuFxParams
+
+GPU_EFFECT_KEYS = (
+    "kick_pulse", "beat_zoom", "distortion_ripple", "vortex",
+    "warp_tunnel", "rgb_glitch", "prism_distortion", "color_rotation",
+    "glow", "flash", "beat_flash",
+    "outline", "line_ripple", "bass_shockwave", "spectrum",
+    "laser_sweep", "energy_ring", "scanline", "energy_aura",
+    "particles", "particle_burst", "electric_arc", "spotlight_laser",
+)
+
+# The Phase 2A graphic effects, kept as a named subset (the Phase 2
+# harness and tests iterate it). Since Phase 2B these are also part of
+# GPU_EFFECT_KEYS above.
+PHASE2_EFFECT_KEYS = (
+    "outline", "line_ripple", "bass_shockwave", "spectrum",
+    "laser_sweep", "energy_ring", "scanline", "energy_aura",
+)
+
+# The Phase 3A effects. Since Phase 3B these are also part of
+# GPU_EFFECT_KEYS above.
+PHASE3_EFFECT_KEYS = (
+    "particles", "particle_burst", "electric_arc",
+)
+
+_ALL_KEYS = GPU_EFFECT_KEYS + PHASE3_EFFECT_KEYS
+
+_MAX_PARTICLES = 96
+
+_SPECTRUM_BIN_COUNT = 24
+_LINE_RIPPLE_LIFE_S = 0.88
+_SHOCKWAVE_LIFE_S = 0.72
+_AURA_COLOR = (55 / 255.0, 225 / 255.0, 1.0)
+
+_NEON_STOPS = (
+    (72, 225, 255),
+    (125, 115, 255),
+    (255, 82, 214),
+    (112, 255, 218),
+)
+
+_MAX_FLASH_OPACITY = 0.12
+_MIN_FLASH_INTERVAL_S = 0.50
+_KICK_ONSET_REFRACTORY_S = 0.20
+_MAX_IMAGE_SCALE = 1.12
+_DISTORTION_LIFE_S = 0.92
+
+# [v2.43.32] 渦（vortex）は旧実装が角度を加算し続けたため、スライドを流すほど
+# ねじれが強くなり最終的に画像が崩れて見えた。位相を 0..2π で循環させ、
+# 中心での最大ねじれ角と強度を固定して「一定の渦」に収める。
+_VORTEX_PHASE_RATE = 1.1        # 位相の進行速度 (rad/s)
+_VORTEX_MAX_TWIST = 0.85        # 中心での最大ねじれ角 (rad ≒ 49°)
+_VORTEX_STRENGTH_SCALE = 0.55   # 旧 1.0 相当から弱める
+
+
+def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
+    return max(low, min(high, float(value)))
+
+
+def _neon_color(t: float) -> tuple:
+    """Same 4-stop palette interpolation as hmv.effects._neon_color."""
+    pos = (t % 1.0) * (len(_NEON_STOPS) - 1)
+    idx = min(int(pos), len(_NEON_STOPS) - 2)
+    frac = pos - idx
+    a, b = _NEON_STOPS[idx], _NEON_STOPS[idx + 1]
+    return tuple((a[i] + (b[i] - a[i]) * frac) / 255.0 for i in range(3))
+
+
+def _origin_uv(value: object) -> tuple:
+    """Pulse origin as shader UV (displayed top is v=1 after the
+    vertically mirrored texture upload in ShaderEffectView)."""
+    origin = normalize_pulse_origin(value)
+    x = 0.0 if origin == "left" else 1.0 if origin == "right" else 0.5
+    y = 1.0 if origin == "top" else 0.0 if origin == "bottom" else 0.5
+    return (x, y)
+
+
+class GpuFxAdapter:
+    """Stateful converter: one instance per viewer, fed once per frame."""
+
+    def __init__(self) -> None:
+        self._beat_pulse_scale = 1.0
+        self.reset()
+
+    # ------------------------------------------------------------- public
+    def set_beat_pulse_scale(self, scale: float) -> None:
+        self._beat_pulse_scale = max(0.05, float(scale))
+
+    def beat_pulse_scale(self) -> float:
+        return self._beat_pulse_scale
+
+    def reset_vortex(self) -> None:
+        """[v2.43.32] 画像切替時に渦の位相を先頭へ戻す。
+
+        渦は位相を循環させて上限内に収めているが、スライドごとに 0 から
+        始めた方が「切替のたびに巻き直す」見え方になり、前の画像の渦が
+        残って崩れて見えるのを防げる。
+        """
+        self._vortex_phase = 0.0
+
+    def reset(self) -> None:
+        self._elapsed = 0.0
+        self._kick_env = 0.0
+        self._beat_env = 0.0
+        self._bar_env = 0.0
+        self._glitch_burst = 0.0
+        self._glitch_level = 0.0
+        self._glitch_phase = 0.0
+        self._flash_env = 0.0
+        self._last_flash_time = -10.0
+        self._beat_flash_energy = 0.0
+        self._laser_pulse = 0.0
+        self._laser_phase = 0.0
+        self._line_ripples: list = []   # [age, strength, radius_offset]
+        self._shockwaves: list = []     # [age, strength, radius_offset]
+        self._spectrum_levels: list = [0.0] * _SPECTRUM_BIN_COUNT
+        self._spectrum_was_active = False
+        self._distortions: list = []  # [age, strength]
+        self._palette_index = 0
+        self._tunnel_phase = 0.0
+        self._vortex_phase = 0.0
+        self._last_beat_index = -1
+        self._last_bar_index = -1
+        self._last_section = None
+        self._fallback_kick_armed = True
+        self._last_fallback_kick = -10.0
+        self._last_onset_kick = -10.0
+        self._last_kick_trigger_s = -10.0
+        self._last_kick_beat_index = -2
+        self._previous_onset = 0.0
+        self._previous_low = 0.0
+        self._context: EffectContext | None = None
+        self._arc_energy = 0.0
+        self._particles: list = []  # [kind, age, life, x, y, vx, vy,
+                                    #  gravity, strength, size, color]
+        self._rng = random.Random(0x484D56)
+
+    def update(
+        self,
+        context: EffectContext,
+        events: Iterable[MusicEvent] = (),
+        dt_ms: float = 16.0,
+    ) -> GpuFxParams:
+        self._context = context
+        dt = max(0.0, float(dt_ms)) / 1000.0
+        self._elapsed += dt
+        event_list = tuple(events or ())
+        active = {
+            key: bool(context.effect_enabled(key)
+                      and context.scaled_strength(key) > 0.0)
+            for key in _ALL_KEYS
+        }
+        visual_count = sum(active.values())
+        guard = 1.0 / (1.0 + 0.10 * max(0, visual_count - 4))
+        if visual_count >= 8:
+            guard *= 1.0 - 0.18 * context.snapshot.drop_intensity
+        guard = _clamp(guard, 0.80, 1.0)
+        strengths = self._process_events(context, event_list, dt, active,
+                                         guard)
+        return self._build_params(context, active, guard, strengths, dt)
+
+    # ------------------------------------------------------------- events
+    def _response(self, key: str) -> float:
+        context = self._context
+        if context is None or not context.effect_enabled(key):
+            return 0.0
+        return 1.0 - math.exp(-3.0 * context.scaled_strength(key))
+
+    def _process_events(self, context, events, dt, active, guard) -> dict:
+        """Mirror of HmvEffectLayer._process_events (GPU-relevant parts)."""
+        snapshot = context.snapshot
+        strengths = {kind: 0.0 for kind in MusicEventKind}
+        for event in events:
+            strengths[event.kind] = max(strengths[event.kind], event.strength)
+
+        if context.suppress_beat_events:
+            strengths[MusicEventKind.BEAT] = 0.0
+            strengths[MusicEventKind.DOWNBEAT] = 0.0
+        beat_index = snapshot.beat_index
+        bar_index = snapshot.bar_index
+        beat_changed = beat_index >= 0 and beat_index != self._last_beat_index
+        bar_changed = bar_index >= 0 and bar_index != self._last_bar_index
+        if (snapshot.playing and beat_changed and not context.suppress_beat_events
+                and not (strengths[MusicEventKind.BEAT]
+                         or strengths[MusicEventKind.DOWNBEAT])):
+            strengths[MusicEventKind.BEAT] = max(0.55, snapshot.beat)
+            if bar_changed or beat_index % 4 == 0:
+                strengths[MusicEventKind.DOWNBEAT] = max(0.7, snapshot.beat)
+        if (snapshot.playing and bar_changed and not context.suppress_beat_events
+                and not strengths[MusicEventKind.DOWNBEAT]):
+            strengths[MusicEventKind.DOWNBEAT] = max(0.65, snapshot.beat)
+        if snapshot.is_drop and self._last_section is not HmvSection.DROP:
+            strengths[MusicEventKind.DROP] = max(
+                strengths[MusicEventKind.DROP],
+                0.75 + snapshot.drop_intensity * 0.25)
+
+        low = max(snapshot.sub_bass, snapshot.bass)
+        same_beat = (snapshot.beat_index >= 0
+                     and snapshot.beat_index == self._last_kick_beat_index)
+        if low < 0.20:
+            self._fallback_kick_armed = True
+        if strengths[MusicEventKind.KICK] > 0:
+            self._fallback_kick_armed = False
+        elif strengths[MusicEventKind.ONSET] >= 0.30:
+            self._last_onset_kick = self._elapsed
+            self._fallback_kick_armed = False
+        elif (snapshot.playing and self._fallback_kick_armed
+              and not context.beat_pulse_active and not same_beat):
+            onset_kick = (snapshot.onset > max(0.30, self._previous_onset + 0.08)
+                          and low > 0.26)
+            bass_kick = low > max(0.42, self._previous_low + 0.12)
+            if ((onset_kick or bass_kick)
+                    and self._elapsed - self._last_fallback_kick > 0.18
+                    and self._elapsed - self._last_onset_kick > 0.18):
+                strengths[MusicEventKind.KICK] = _clamp(
+                    low * 0.65 + snapshot.onset * 0.35)
+                self._last_fallback_kick = self._elapsed
+                self._fallback_kick_armed = False
+
+        kick = strengths[MusicEventKind.KICK]
+        onset = strengths[MusicEventKind.ONSET]
+        # ONSET sharing (wave 12) must not manufacture a second pulse in the
+        # same beat.  A KICK is always honoured immediately (never gated
+        # here); only the ONSET-as-kick merge is de-duplicated.  The 200 ms
+        # window handles the other detector's lag, and the beat-index guard
+        # stops a later off-beat onset in a beat that already pulsed.
+        if (onset >= 0.30
+                and not same_beat
+                and self._elapsed - self._last_kick_trigger_s
+                >= _KICK_ONSET_REFRACTORY_S):
+            kick = max(kick, onset)
+        if kick > 0.0:
+            self._last_kick_trigger_s = self._elapsed
+            if beat_index >= 0:
+                self._last_kick_beat_index = beat_index
+        beat = strengths[MusicEventKind.BEAT]
+        downbeat = strengths[MusicEventKind.DOWNBEAT]
+        drop_event = strengths[MusicEventKind.DROP]
+        bar = max(downbeat, drop_event)
+        self._kick_env = max(self._kick_env * math.exp(-dt / 0.12), kick)
+        beat_phase = (snapshot.beat * math.exp(-snapshot.beat_phase * 5.0)
+                      if snapshot.playing and not context.suppress_beat_events
+                      else 0.0)
+        bar_phase = (snapshot.beat * math.exp(-snapshot.bar_phase * 5.0)
+                     if snapshot.playing and not context.suppress_beat_events
+                     else 0.0)
+        self._beat_env = max(
+            self._beat_env * math.exp(-dt / 0.16), beat, beat_phase * 0.75)
+        self._bar_env = max(
+            self._bar_env * math.exp(-dt / 0.26), bar, bar_phase * 0.55)
+        self._laser_pulse = max(
+            self._laser_pulse * math.exp(-dt / 0.20), beat, downbeat)
+        self._glitch_burst = max(
+            self._glitch_burst * math.exp(-dt / 0.11), onset, drop_event)
+        flash_trigger = max(kick, downbeat, drop_event)
+        if (flash_trigger > 0.35
+                and self._elapsed - self._last_flash_time >= _MIN_FLASH_INTERVAL_S):
+            self._last_flash_time = self._elapsed
+        else:
+            flash_trigger = 0.0
+        self._flash_env = max(
+            self._flash_env * math.exp(-dt / 0.09), flash_trigger)
+
+        if active["distortion_ripple"] and bar > 0.0:
+            if len(self._distortions) >= 3:
+                self._distortions.pop(0)
+            self._distortions.append([0.0, bar])
+        if active["line_ripple"] and beat > 0.0:
+            self._spawn_ripple(self._line_ripples, beat, 8)
+        if active["bass_shockwave"] and max(kick, downbeat, drop_event) > 0.0:
+            self._spawn_ripple(
+                self._shockwaves, max(kick, downbeat, drop_event), 6)
+        if active["particles"] and beat > 0.0:
+            self._spawn_particles(beat, burst=False, guard=guard)
+        burst_trigger = max(drop_event, downbeat,
+                            kick if not drop_event else 0.0, onset)
+        if active["particle_burst"] and burst_trigger > 0.0:
+            self._spawn_particles(burst_trigger, burst=True, guard=guard)
+        if active["color_rotation"] and bar > 0.0:
+            self._palette_index = (self._palette_index + 1) % 4
+        if active["warp_tunnel"] and downbeat > 0.0:
+            self._tunnel_phase = 0.0
+        if active["laser_sweep"] and downbeat > 0.0:
+            self._laser_phase = 0.0
+
+        self._last_beat_index = beat_index
+        self._last_bar_index = bar_index
+        self._last_section = snapshot.section
+        self._previous_onset = snapshot.onset
+        self._previous_low = low
+        return strengths
+
+    @staticmethod
+    def _spawn_ripple(states: list, strength: float, cap: int) -> None:
+        """Mirror of _spawn_ripple: main wave + companion at 45%."""
+        if len(states) >= cap:
+            return
+        states.append([0.0, strength, 0.0])
+        if len(states) < cap:
+            states.append([0.0, strength * 0.45, 0.035])
+
+    def _spawn_particles(self, strength: float, burst: bool,
+                         guard: float) -> None:
+        """Mirror of HmvEffectLayer._spawn_particles.
+
+        Simulation space is short-side units relative to the fitted
+        center with y down (the CPU layer's scene axes); the renderer
+        converts to screen space. Sizes are diameters. The CPU size
+        floor (1.2 scene px) and view_scale division are renderer-side
+        concerns; the point size is clamped in the vertex shader.
+        """
+        if len(self._particles) >= _MAX_PARTICLES:
+            return
+        response = self._response(
+            "particle_burst" if burst else "particles")
+        count = min(_MAX_PARTICLES - len(self._particles),
+                    max(2, round((28 if burst else 16) * (0.55 + response)
+                                 * guard)))
+        # [v2.43.38] 出現ごとに中心点を変える。端を避け、中央 70%×70%（short-side 単位）。
+        ox = self._rng.uniform(-0.35, 0.35)
+        oy = self._rng.uniform(-0.35, 0.35)
+        for _ in range(count):
+            angle = self._rng.uniform(0.0, math.tau)
+            radius = self._rng.uniform(0.08, 0.24)
+            speed = self._rng.uniform(0.32, 0.72) * (1.25 if burst
+                                                    else 0.65)
+            size = self._rng.uniform(0.012, 0.026) * (1.15 if burst
+                                                      else 0.85)
+            color = _neon_color(self._rng.random())
+            life = self._rng.uniform(0.55, 1.05 if burst else 0.75)
+            self._particles.append([
+                "burst" if burst else "ambient", 0.0, life,
+                ox + math.cos(angle) * radius, oy + math.sin(angle) * radius,
+                math.cos(angle) * speed, math.sin(angle) * speed,
+                0.05 if burst else 0.015, strength, size, color,
+            ])
+
+    # ------------------------------------------------------------- params
+    def _build_params(self, context, active, guard, strengths, dt) -> GpuFxParams:
+        snapshot = context.snapshot
+        p = GpuFxParams()
+        p.origin = _origin_uv(context.pulse_origin)
+
+        kick_add = (min(0.10, 0.080 * self._response("kick_pulse") * self._kick_env)
+                    if active["kick_pulse"] else 0.0)
+        beat_envelope = max(self._beat_env, self._bar_env * 0.6)
+        beat_add = (min(0.08, 0.060 * self._response("beat_zoom") * beat_envelope)
+                    if active["beat_zoom"] else 0.0)
+        if context.suppress_beat_zoom and active["kick_pulse"]:
+            # The beat pulse already owns this beat: adding the grid zoom
+            # would produce a second thump between the KICK/ONSET pulses.
+            beat_add = 0.0
+        p.scale = min(_MAX_IMAGE_SCALE,
+                      (1.0 + kick_add + beat_add) * self._beat_pulse_scale)
+
+        for wave in self._distortions:
+            wave[0] += dt
+        self._distortions = [w for w in self._distortions
+                             if w[0] < _DISTORTION_LIFE_S]
+        waves = self._distortions[:2]
+        if waves:
+            p.ripple_str = waves[0][1]
+            p.ripple_phase = waves[0][0] / _DISTORTION_LIFE_S
+        if len(waves) > 1:
+            p.ripple2_str = waves[1][1]
+            p.ripple2_phase = waves[1][0] / _DISTORTION_LIFE_S
+        p.ripple_shift = (
+            0.040 * (0.35 + 0.65 * min(
+                1.5, context.scaled_strength("distortion_ripple"))) * guard
+            if active["distortion_ripple"] else 0.0)
+
+        if active["vortex"]:
+            # [v2.43.38] FEATURE_PROMPT_V24：「左回転して戻る」→「左右に振る」。
+            # ねじれ角 = max_twist × sin(phase) で正負対称に振動（右→左→右）。
+            # [v2.43.32] 上限・強度スケール・画像切替時の位相リセットは維持。
+            self._vortex_phase = (
+                self._vortex_phase + dt * _VORTEX_PHASE_RATE) % math.tau
+            p.vortex_angle = _VORTEX_MAX_TWIST * math.sin(self._vortex_phase)
+            p.vortex_str = _clamp(
+                min(0.80, (0.22 + snapshot.mid * 0.45)
+                    * context.scaled_strength("vortex")) / 0.80
+            ) * _VORTEX_STRENGTH_SCALE
+        else:
+            # 無効時は位相を戻し、再び有効化したときに 0 から始める。
+            self._vortex_phase = 0.0
+
+        if active["warp_tunnel"]:
+            if snapshot.playing and snapshot.bpm > 0.0:
+                self._tunnel_phase = snapshot.bar_phase
+            else:
+                self._tunnel_phase = (
+                    self._tunnel_phase
+                    + dt * (0.10 + snapshot.bass * 0.28
+                            + snapshot.drop_intensity * 0.20)) % 1.0
+            p.tunnel_phase = self._tunnel_phase
+            opacity = _clamp(0.28 + snapshot.bass * 0.30 + self._bar_env * 0.20,
+                             0.0, 0.80)
+            p.tunnel_str = self._response("warp_tunnel") * guard * opacity
+
+        if active["rgb_glitch"]:
+            target = _clamp(max(snapshot.high * 0.78, snapshot.onset * 0.92,
+                                snapshot.drop_intensity * 0.72,
+                                self._glitch_burst)
+                            * self._response("rgb_glitch"))
+            tau = 0.045 if target > self._glitch_level else 0.13
+            blend = 1.0 if dt <= 0.0 else 1.0 - math.exp(-dt / tau)
+            self._glitch_level += (target - self._glitch_level) * blend
+            self._glitch_phase += dt * (2.0 + snapshot.high * 4.0)
+            p.glitch_amt = self._glitch_level
+            p.glitch_phase = self._glitch_phase
+
+        if active["prism_distortion"]:
+            onset_event = any(
+                kind in (MusicEventKind.ONSET, MusicEventKind.DROP)
+                for kind, value in strengths.items() if value > 0.0)
+            amount = max(snapshot.onset, snapshot.high * 0.55,
+                         1.0 if onset_event else 0.0)
+            if amount > 0.08:
+                # [v2.43.38] FEATURE_PROMPT_V24：最大変位/色収差を現行の1.6〜2倍に。
+                p.prism_amt = _clamp(
+                    amount * min(3.6, context.scaled_strength("prism_distortion")), 0.0, 2.0)
+
+        palette = _neon_color(self._palette_index / 4.0)
+        if active["color_rotation"]:
+            p.tint_color = palette
+            p.tint_mix = min(
+                0.45, 0.30 * self._response("color_rotation")
+                * (snapshot.energy + self._bar_env * 0.5) * guard)
+
+        if active["glow"]:
+            # Linear in the strength setting (not the saturating
+            # _response curve). The base is kept low enough that the
+            # product stays below the cap at strength 100 even in loud
+            # sections, so the slider keeps working up to 200
+            # (v2.43.23). Screen blending in the renderer keeps bright
+            # photos from blowing out (v2.43.22).
+            # [v2.43.41] V26 #2：呼吸(4〜8秒,0.8〜1.1倍) + 拍併用、上限を守る
+            _breath = 0.9 + 0.1 * math.sin(math.tau * self._elapsed / 6.0)
+            p.bloom_str = min(
+                0.60, (0.16 + 0.30 * snapshot.bass + 0.12 * snapshot.mid)
+                * min(2.0, context.scaled_strength("glow")) * guard * _breath)
+            # [v2.43.41] glow 色相ドリフトは outline と同じ palette 位相。
+            # p.tint_color(color_rotation) は破壊しない。
+
+        if active["flash"]:
+            p.flash = min(
+                _MAX_FLASH_OPACITY,
+                _MAX_FLASH_OPACITY * self._response("flash")
+                * self._flash_env * guard)
+
+        beat_event = any(
+            strengths.get(kind, 0.0) > 0.0
+            for kind in (MusicEventKind.BEAT, MusicEventKind.DOWNBEAT,
+                         MusicEventKind.KICK))
+        if beat_event:
+            self._beat_flash_energy = 1.0
+        self._beat_flash_energy *= math.exp(-dt * 10.0)
+        if active["beat_flash"]:
+            p.beat_flash = min(
+                _MAX_FLASH_OPACITY, self._beat_flash_energy * 0.38
+                * context.scaled_strength("beat_flash"))   # [v2.43.39] 安全上限0.12
+            # [v2.43.39] FIX_PROMPT_V25：拍ごとにパレットから色を選ぶ。
+            p.beat_color = _neon_color((snapshot.beat_index % 8) / 8.0)
+
+        # ---- Phase 3A: electric_arc + particles ----
+        arc_event = any(
+            strengths.get(kind, 0.0) > 0.0
+            for kind in (MusicEventKind.ONSET, MusicEventKind.DROP))
+        if arc_event:
+            self._arc_energy = 1.0
+        self._arc_energy *= math.exp(-dt * 7.0)
+        if active["electric_arc"]:
+            p.arc_opacity = min(
+                0.90, self._arc_energy
+                * context.scaled_strength("electric_arc"))
+            p.arc_energy = self._arc_energy
+            p.arc_time = self._elapsed
+            # [v2.43.41] V26 #4：拍ごとに y + 角度(水平±15°) をランダム更新
+            if (arc_event or beat_event or not hasattr(self, "_arc_y")):
+                self._arc_y = self._rng.uniform(0.2, 0.8)
+                self._arc_angle = self._rng.uniform(-0.2618, 0.2618)   # ±15°
+            p.arc_y = getattr(self, "_arc_y", 0.5)
+            p.arc_angle = getattr(self, "_arc_angle", 0.0)
+        p.particles = tuple(self._update_particles(active, guard, dt))
+
+        # [v2.43.38] spotlight_laser: 画面上部ランダム x から下へ広がる扇形コーン、
+        # ゆっくり首を振る / 拍で位置が変わる。
+        if active["spotlight_laser"]:
+            _strength = context.scaled_strength("spotlight_laser")
+            _beat = snapshot.beat_index if snapshot.playing else 0
+            p.spotlight_x = 0.5 + 0.40 * math.sin((_beat * 0.61803398875) % math.tau)
+            p.spotlight_swing = 0.16 * math.sin(self._elapsed * 1.3 + _beat * 0.9)
+            p.spotlight_color = _neon_color((self._elapsed * 0.15 + _beat * 0.1) % 1.0)
+            p.spotlight_opacity = min(0.85, 0.55 * _strength * guard)
+
+        # ---- Phase 2A graphic effects ----
+        if active["outline"]:
+            # [v2.43.41] V26 #1：色がゆっくり遷移（1周16〜32s、color_rotation無しでも）
+            outline_palette = int(self._elapsed / 24.0 * 4.0) % 4
+            p.outline_color = _neon_color(outline_palette / 4.0)
+            p.outline_opacity = min(
+                0.88, (0.42 + 0.36 * snapshot.energy + 0.12 * self._beat_env)
+                * (0.65 + 0.35 * self._response("outline")) * guard
+                * (0.85 + 0.15 * math.sin(math.tau * self._elapsed / 6.0)))   # V26 #1 濃さの揺らぎ
+            # [v2.43.42] GPU 輪郭エコー（CPU _update_outline_echoes と同じ拡大/フェード/上限）
+            if not hasattr(self, "_outline_echoes"):
+                self._outline_echoes = []
+            if (self._bar_env > 0.5 or self._beat_env > 0.8) and (not self._outline_echoes or (self._elapsed - self._outline_echoes[-1]) > 0.25):
+                if len(self._outline_echoes) < 3:
+                    self._outline_echoes.append(self._elapsed)
+            self._outline_echoes = [s for s in self._outline_echoes if self._elapsed - s < 0.9]   # 0.5〜0.9秒で消える
+            if self._outline_echoes:
+                _p = min(1.0, (self._elapsed - self._outline_echoes[-1]) / 0.7)
+                p.outline_echo_scale = 1.0 + 0.09 * _p      # 1.0→1.06〜1.12
+                p.outline_echo_opacity = max(0.0, 1.0 - _p) * 0.8 * p.outline_opacity
+
+        if not active["line_ripple"]:
+            self._line_ripples.clear()
+        p.line_color = _neon_color(0.58)
+        p.line_waves = tuple(
+            self._age_waves(self._line_ripples, dt, _LINE_RIPPLE_LIFE_S,
+                            0.07, 0.82, self._response("line_ripple") * guard))
+        if not active["bass_shockwave"]:
+            self._shockwaves.clear()
+        p.shock_color = _neon_color(0.12)
+        p.shock_waves = tuple(
+            self._age_waves(self._shockwaves, dt, _SHOCKWAVE_LIFE_S,
+                            0.05, 0.62,
+                            self._response("bass_shockwave") * guard * 0.95))
+
+        self._update_spectrum(context, active["spectrum"], dt)
+        p.spectrum = tuple(self._spectrum_levels)
+        if active["spectrum"] and max(self._spectrum_levels) > 0.01:
+            # Levels pass through unchanged at strength <= 100 (the
+            # measured-levels contract); above 100 they grow up to
+            # x1.15 so the slider still does something at 200.
+            level_scale = 1.0 + 0.3 * max(
+                0.0, min(1.5, context.scaled_strength("spectrum")) - 1.0)
+            p.spectrum = tuple(
+                min(1.0, level * level_scale)
+                for level in self._spectrum_levels)
+            p.spectrum_opacity = min(
+                0.92, self._response("spectrum") * guard)
+
+        if active["laser_sweep"]:
+            # [v2.43.41] FIX_PROMPT_V26 #3：上から降りる + スイープ(小節/ダウンビート)
+            # ごとに x を fitted 幅内でランダム。境界でのみ変える。角度±5°揺らぎ可(shader)。
+            if not hasattr(self, "_laser_x"):
+                self._laser_x = 0.5
+                self._laser_last_sweep = -1
+            if snapshot.playing and snapshot.bpm > 0.0:
+                sweep_key = snapshot.bar_index   # [v2.43.42] 小節ごとにx、途中では変えない
+                if sweep_key != self._laser_last_sweep:
+                    self._laser_last_sweep = sweep_key
+                    self._laser_x = self._rng.uniform(0.08, 0.92)   # 次の位置（拍/小節境界）
+                self._laser_phase = self._laser_x
+            else:
+                self._laser_x = self._rng.uniform(0.08, 0.92)
+                self._laser_phase = self._laser_x
+            p.laser_phase = self._laser_phase
+            p.laser_color = _neon_color(self._laser_phase * 0.8)
+            if snapshot.playing or snapshot.energy > 0.02:
+                p.laser_opacity = _clamp(
+                    self._response("laser_sweep")
+                    * (0.35 + snapshot.energy * 0.45
+                       + self._laser_pulse * 0.35)
+                    * (0.7 + 0.45 * min(
+                        1.5, context.scaled_strength("laser_sweep")))
+                    * guard, 0.0, 0.95)
+
+        if active["energy_ring"]:
+            ring_strength = context.scaled_strength("energy_ring")
+            pulse = max(snapshot.beat, snapshot.drop_intensity)
+            p.ring_radius = 0.20 + pulse * 0.16
+            p.ring_inner = p.ring_radius * (0.72 + snapshot.high * 0.12)
+            p.ring_opacity = min(0.95, (0.30 + pulse * 0.60) * ring_strength)
+
+        p.scan_scroll = self._elapsed * (0.08 + snapshot.high * 0.20)
+        if active["scanline"]:
+            p.scan_opacity = min(
+                0.85, (0.26 + snapshot.high * 0.45)
+                * context.scaled_strength("scanline"))
+
+        if active["energy_aura"]:
+            aura_strength = context.scaled_strength("energy_aura")
+            p.aura_opacity = min(
+                0.75, (0.14 + snapshot.bass * 0.45) * aura_strength)
+            p.aura_scale = 1.0 + snapshot.bass * 0.025 * min(
+                2.0, aura_strength)
+            # [v2.43.40] 色ゆっくり変化（_AURA_COLOR固定をやめる）
+            p.aura_color = _neon_color((self._elapsed * 0.08 + snapshot.bar_index * 0.03) % 1.0)
+        return p
+
+    def _update_particles(self, active, guard, dt) -> list:
+        """Mirror of _update_particles: analytic ballistic motion,
+        opacity (1 - progress) ** 1.3 * strength * response * guard.
+        Particles retire when their key deactivates or life ends.
+        Output order is spawn order, matching the CPU pool's z-order.
+        """
+        out = []
+        alive = []
+        for particle in self._particles:
+            key = ("particle_burst" if particle[0] == "burst"
+                   else "particles")
+            if not active[key]:
+                continue
+            particle[1] += dt
+            progress = particle[1] / particle[2]
+            if progress >= 1.0:
+                continue
+            alive.append(particle)
+            age = particle[1]
+            x = particle[3] + particle[5] * age
+            y = (particle[4] + particle[6] * age
+                 + 0.5 * particle[7] * age * age)
+            alpha = _clamp((1.0 - progress) ** 1.3 * particle[8]
+                           * self._response(key) * guard)
+            color = particle[10]
+            out.append((x, y, particle[9],
+                        color[0], color[1], color[2], alpha))
+        self._particles = alive
+        return out
+
+    @staticmethod
+    def _age_waves(states: list, dt: float, life: float,
+                   radius_base: float, radius_span: float,
+                   opacity_scale: float) -> list:
+        """Age ripple states and convert to (radius, alpha) shader pairs.
+
+        Mirrors _update_ripples: radius grows linearly with progress,
+        alpha fades as (1 - progress) ** 1.4.
+        """
+        waves = []
+        for state in states:
+            state[0] += dt
+            progress = state[0] / life
+            if progress >= 1.0:
+                continue
+            waves.append((
+                radius_base + progress * radius_span + state[2],
+                (1.0 - progress) ** 1.4 * state[1] * opacity_scale))
+        states[:] = [s for s in states if s[0] / life < 1.0]
+        return waves
+
+    def _update_spectrum(self, context, active: bool, dt: float) -> None:
+        """Mirror of _update_spectrum (level synthesis + smoothing)."""
+        snapshot = context.snapshot
+        if active and not self._spectrum_was_active:
+            self._spectrum_levels = [0.0] * _SPECTRUM_BIN_COUNT
+        measured = len(snapshot.spectrum) == _SPECTRUM_BIN_COUNT
+        for index in range(_SPECTRUM_BIN_COUNT):
+            if measured:
+                target = snapshot.spectrum[index]
+            else:
+                position = index / (_SPECTRUM_BIN_COUNT - 1)
+                if position < 0.45:
+                    level = (snapshot.sub_bass * (1.0 - position * 0.35)
+                             + snapshot.bass * 0.45)
+                elif position < 0.80:
+                    level = snapshot.mid * (
+                        0.82 + 0.18 * math.sin(position * math.pi))
+                else:
+                    level = snapshot.high * 0.88 + snapshot.onset * 0.12
+                shape = 0.52 + 0.48 * math.sin(position * math.pi) ** 0.7
+                modulation = 0.84 + 0.16 * math.sin(
+                    self._elapsed * 5.0 + index * 1.71)
+                target = _clamp(
+                    (level * shape + snapshot.rms * 0.10) * modulation)
+            if not active:
+                target = 0.0
+            tau = 0.055 if target > self._spectrum_levels[index] else 0.16
+            blend = (1.0 if dt <= 0.0 and active
+                     else 1.0 - math.exp(-dt / tau))
+            self._spectrum_levels[index] += (
+                (target - self._spectrum_levels[index]) * blend)
+        self._spectrum_was_active = active
+
+
+
