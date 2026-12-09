@@ -176,7 +176,7 @@ SECTION_POOLS = {
                  "warp_tunnel", "laser_sweep", "plasma_burst"),
     "pre_drop": ("laser_curtain", "moving_light", "beat_zoom", "scanline",
                  "flare_burst", "plasma_burst"),
-    "drop": ("plasma_burst", "kaleidoscope", "moving_light", "beat_shock",
+    "drop": ("plasma_burst", "liquid_metal", "moving_light", "beat_shock",
              "confetti", "flare_burst", "wireframe_space", "audio_ring"),
     "normal": ("glow", "outline", "line_ripple", "energy_aura", "spectrum",
                "moving_light", "liquid_metal", "particles"),
@@ -187,7 +187,7 @@ class DjRotation(RandomRotation):
     """[v2.43.46] V32 #3: section-aware effect pools.
 
     Break → smoke/echo/soft light, Buildup → lasers/scanline/zoom,
-    Drop → plasma/kaleidoscope/shock/confetti, Peak (drop with high
+    Drop → plasma/liquid-metal/shock/confetti, Peak (drop with high
     intensity) → several at once. The pool changes at section boundaries;
     within a section the usual 4/8-beat rotation still applies.
     """

@@ -119,9 +119,7 @@ uniform float u_split_amt;             // [v2.43.46] V31 #5 screen_split
 uniform int u_split_mode;
 uniform float u_split_off;
 // [v2.43.46] V32 procedural image effects
-uniform float u_kaleido_amt;
-uniform float u_kaleido_seg;
-uniform float u_kaleido_phase;
+// [v2.43.49] V38 D: kaleidoscope uniforms removed with the effect.
 uniform float u_metal_amt;
 uniform float u_metal_phase;
 uniform float u_psort_amt;
@@ -190,32 +188,35 @@ void main() {
         }
         uv = clamp(suv, 0.0, 1.0);
     }
-    // [v2.43.46] V32 #2: kaleidoscope - polar fold into mirrored sectors.
-    if (u_kaleido_amt > 0.001) {
-        vec2 kp = (uv - 0.5) * vec2(aspect, 1.0);
-        float kr = length(kp);
-        float ka = atan(kp.y, kp.x);
-        float seg = 6.2831853 / max(2.0, u_kaleido_seg);
-        ka = mod(ka + u_kaleido_phase, seg);
-        ka = abs(ka - seg * 0.5);
-        vec2 folded = vec2(cos(ka), sin(ka)) * kr;
-        uv = mix(uv, vec2(folded.x / aspect + 0.5, folded.y + 0.5),
-                 clamp(u_kaleido_amt, 0.0, 1.0));
-    }
     // [v2.43.46] V32 #2: liquid_metal - fbm warp of the sampling position.
     if (u_metal_amt > 0.001) {
         float n1 = vj_noise(uv * 6.0 + vec2(u_metal_phase * 0.30, u_metal_phase * 0.17));
         float n2 = vj_noise(uv * 11.0 - vec2(u_metal_phase * 0.21, u_metal_phase * 0.31));
         uv += (vec2(n1, n2) - 0.5) * 0.06 * u_metal_amt;
     }
-    // [v2.43.46] V32 #2: pixel_sort (approximation: luminance-gated
-    // per-row horizontal smear, documented in the report).
+    // [v2.43.49] V38 F: color_liquid actually warps the sampling
+    // position (flowing liquid displacement), not just a tint.
+    if (u_colorliq_amt > 0.001) {
+        float w1 = vj_noise(uv * 3.5 + vec2(u_colorliq_phase * 0.35,
+                                            u_colorliq_phase * 0.22));
+        float w2 = vj_noise(uv * 5.0 - vec2(u_colorliq_phase * 0.28,
+                                            u_colorliq_phase * 0.40));
+        uv += (vec2(w1, w2) - 0.5) * 0.055 * u_colorliq_amt;
+        uv = clamp(uv, 0.0, 1.0);
+    }
+    // [v2.43.49] V38 E pixel_sort (coarser): 28-row bands share one
+    // hash; bright runs smear in big blocks with an x-quantised stretch
+    // so the sort direction reads at a glance (was a subtle 90-row
+    // per-pixel smear).
     if (u_psort_amt > 0.001) {
-        float row_seed = floor(uv.y * 90.0);
-        float rnd = vj_hash(vec2(row_seed, 3.7));
+        float band = floor(uv.y * 28.0);
+        float rnd = vj_hash(vec2(band, 3.7));
         float lum = dot(texture(u_tex, uv).rgb, vec3(0.2126, 0.7152, 0.0722));
-        if (lum > u_psort_threshold && rnd > 0.35) {
-            uv.x = clamp(uv.x + (rnd - 0.5) * 0.12 * u_psort_amt, 0.0, 1.0);
+        if (lum > u_psort_threshold && rnd > 0.30) {
+            float stretch = (rnd - 0.5) * 0.20 * u_psort_amt;
+            float cell = floor(uv.x * 24.0);
+            float cell_hash = vj_hash(vec2(cell * 0.37, band * 1.71));
+            uv.x = clamp(uv.x + stretch * (0.6 + 0.8 * cell_hash), 0.0, 1.0);
         }
     }
     // [v2.43.46] V32 #2: beat_shock - directional banded push.
@@ -273,10 +274,18 @@ void main() {
         vec3 irid = 0.5 + 0.5 * cos(vec3(0.0, 2.1, 4.2) + sheen * 6.0);
         col = mix(col, col * (0.55 + 0.75 * irid), 0.45 * u_metal_amt);
     }
+    // [v2.43.49] V38 F color_liquid: stronger two-octave warp mixed
+    // into the sampled colour (the post tint alone read as no change),
+    // plus a travelling warm/cool split so the liquid motion is visible.
     if (u_colorliq_amt > 0.001) {
-        float n = vj_noise(uv * 3.0 + u_colorliq_phase * 0.4);
-        col = mix(col, col.gbr * vec3(1.05, 0.90, 1.20),
-                  n * 0.55 * u_colorliq_amt);
+        float n = vj_noise(uv * 3.0 + u_colorliq_phase * 0.4) * 0.6
+                + vj_noise(uv * 7.0 - u_colorliq_phase * 0.3) * 0.4;
+        float sway = sin(uv.x * 9.0 + u_colorliq_phase * 1.7 + n * 6.28);
+        col = mix(col, col.gbr * vec3(1.18, 0.82, 1.30),
+                  clamp(n * 1.25, 0.0, 1.0) * 0.80 * u_colorliq_amt);
+        col *= 1.0 + sway * 0.16 * u_colorliq_amt;
+        col = mix(col, col * vec3(1.10, 0.92, 0.80),
+                  smoothstep(0.2, 0.9, n) * 0.45 * u_colorliq_amt);
     }
     if (u_outline_opacity > 0.001) {
         vec2 texel = 2.0 / u_tex_size;
@@ -368,10 +377,12 @@ uniform int u_spot_count;
 uniform float u_ring_radius;
 uniform float u_ring_inner;
 uniform float u_ring_opacity;
+uniform float u_ring_hue;   // [v2.43.49] V38 K: energy_ring hue rotation
 uniform float u_scan_opacity;
 uniform float u_scan_scroll;
 uniform float u_scan_kick;
 uniform float u_scan_seed;
+uniform float u_scan_hue;   // [v2.43.49] V38 K: scanline hue cycle
 uniform float u_aura_opacity;
 uniform vec3 u_aura_color;
 uniform float u_aura_scale;
@@ -404,6 +415,7 @@ uniform vec4 u_aring[6];
 uniform vec3 u_aring_color;
 uniform float u_tstop_op;
 uniform float u_tstop_ring;
+uniform float u_tstop_desat;   // [v2.43.49] V38 I: freeze desaturation
 uniform float u_echo_op;
 uniform sampler2D u_echo;
 
@@ -445,6 +457,36 @@ float smoke_noise(vec2 p) {
     return mix(mix(smoke_hash(i), smoke_hash(i + vec2(1.0, 0.0)), u.x),
                mix(smoke_hash(i + vec2(0.0, 1.0)), smoke_hash(i + vec2(1.0, 1.0)), u.x),
                u.y);
+}
+
+// [v2.43.49] V38 Part 1: SAMPLE_spectrum rainbow (x-fixed, no rotation).
+vec3 spectrum_color(float t) {
+    vec3 col = vec3(1.00, 0.18, 0.80);
+    col = mix(col, vec3(1.00, 0.20, 0.22), smoothstep(0.10, 0.20, t));
+    col = mix(col, vec3(1.00, 0.53, 0.10), smoothstep(0.23, 0.33, t));
+    col = mix(col, vec3(0.98, 0.85, 0.18), smoothstep(0.36, 0.46, t));
+    col = mix(col, vec3(0.45, 0.95, 0.25), smoothstep(0.49, 0.57, t));
+    col = mix(col, vec3(0.10, 0.85, 1.00), smoothstep(0.62, 0.72, t));
+    col = mix(col, vec3(0.18, 0.35, 1.00), smoothstep(0.76, 0.86, t));
+    col = mix(col, vec3(0.80, 0.20, 1.00), smoothstep(0.90, 1.00, t));
+    return col;
+}
+
+// Interpolate the 24 measured levels at visual position t in [0, 1].
+float spec_level(float t) {
+    float pos = clamp(t, 0.0, 1.0) * 23.0;
+    int i0 = int(floor(pos));
+    int i1 = min(i0 + 1, 23);
+    float f = pos - float(i0);
+    float a = u_spec[i0 / 4][i0 % 4];
+    float b = u_spec[i1 / 4][i1 % 4];
+    return mix(a, b, f);
+}
+
+// HSV-box hue (0 = red); 0.53 is cyan. Used by ring/scanline (K).
+vec3 hue_color(float h) {
+    vec3 p = abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), 0.85);
 }
 
 void main() {
@@ -526,10 +568,11 @@ void main() {
         if (u_ring_opacity > 0.001) {
             float hw_o = max(2.0 / min_res, 0.0083) * 0.5;
             float hw_i = max(1.2 / min_res, 0.0050) * 0.5;
-            c += vec3(0.14902, 0.86275, 1.0)
+            // [v2.43.49] V38 K: hues rotate slowly per beat (base cyan).
+            c += hue_color(u_ring_hue)
                  * (band_at(rmin, u_ring_radius, hw_o, aa)
                     * u_ring_opacity);
-            c += vec3(0.94510, 0.17647, 0.52941)
+            c += hue_color(u_ring_hue + 0.5)
                  * (band_at(rmin, u_ring_inner, hw_i, aa)
                     * u_ring_opacity * 0.72);
         }
@@ -589,7 +632,11 @@ void main() {
             float dist = abs(qmin.y + curve - yline);
             float hw_c = max(2.0 / min_res, 0.0093) * 0.5;
             float hw_g = max(6.0 / min_res, 0.0280) * 0.5;
-            vec3 arc_color = vec3(0.35294, 0.92157, 1.0);
+            // [v2.43.49] V38 K: arc drifts between blue-white and violet.
+            vec3 arc_color = mix(vec3(0.35, 0.92, 1.00),
+                                 vec3(0.78, 0.58, 1.00),
+                                 0.5 + 0.5 * sin(u_arc_time * 0.8
+                                                 + u_arc_energy * 3.0));
             c += arc_color * (band_at(dist, 0.0, hw_g, aa)
                               * (85.0 / 255.0)) * u_arc_opacity;
             c += arc_color * band_at(dist, 0.0, hw_c, aa)
@@ -616,67 +663,116 @@ void main() {
             }
             float m = mod(row + u_scan_scroll * u_resolution.y + jitter, pitch);
             if (m >= pitch * 0.54 && dropout < 0.5) {
-                c = mix(c, vec3(0.14902, 0.86275, 1.0),
+                // [v2.43.49] V38 K: scanline hue cycles slowly (base cyan).
+                c = mix(c, hue_color(u_scan_hue),
                         (80.0 / 255.0) * u_scan_opacity);
             }
         }
-        // spectrum: 24 bars, x in [0.05, 0.95], baseline at 0.07 from
-        // the bottom, max height 0.20 (CPU _SpectrumItem geometry).
-        if (u_spectrum_opacity > 0.001 && iuv.x >= 0.05 && iuv.x <= 0.95) {
-            float gap_u = 1.0 / 260.0;
-            float bar_w = (0.90 - 23.0 * gap_u) / 24.0;
-            float rel = iuv.x - 0.05;
-            int idx = int(rel / (bar_w + gap_u));
-            float frac = rel - float(idx) * (bar_w + gap_u);
-            if (idx < 24 && frac < bar_w) {
-                float level = u_spec[idx / 4][idx % 4];
-                float bar_h = max(level * 0.20, 1.0 / u_resolution.y);
-                float y = iuv.y - 0.07;
-                if (y >= 0.0 && y <= bar_h) {
-                    c = mix(c, neon_color(float(idx) / 23.0),
-                            (185.0 / 255.0) * u_spectrum_opacity);
-                } else if (y > bar_h && y <= bar_h + 1.0 / u_resolution.y) {
-                    c = mix(c, vec3(0.88235, 0.98824, 1.0),
-                            (220.0 / 255.0) * u_spectrum_opacity);
+        // [v2.43.49] V38 Part 1: SAMPLE_spectrum - 64 neon bars across
+        // the full fitted width, x-fixed rainbow, halo + upward streak,
+        // and a dim floor reflection inside the fitted rect. Bar heights
+        // interpolate the 24 measured levels; silence draws nothing.
+        if (u_spectrum_opacity > 0.001) {
+            float bars = 64.0;
+            float pitch = 1.0 / bars;
+            float bidx = floor(iuv.x / pitch);
+            if (bidx >= 0.0 && bidx < bars) {
+                float bt = (bidx + 0.5) / bars;
+                float level = spec_level(bt);
+                float on = smoothstep(0.012, 0.05, level);
+                if (on > 0.001) {
+                    vec3 scol = spectrum_color(bt);
+                    float bar_w = pitch * 0.58;
+                    float cx = (bidx + 0.5) * pitch;
+                    float base_y = 0.30;             // iuv.y: 0 bottom, 1 top
+                    float bar_h = level * 0.44;
+                    float top = base_y + bar_h;
+                    float dx = abs(iuv.x - cx);
+                    float op = u_spectrum_opacity * on;
+                    // rounded bar (SDF)
+                    vec2 half_sz = vec2(bar_w * 0.5, bar_h * 0.5);
+                    vec2 ctr = vec2(cx, base_y + bar_h * 0.5);
+                    float rad = min(bar_w * 0.42, bar_h * 0.5);
+                    vec2 q = abs(vec2(iuv.x, iuv.y) - ctr) - (half_sz - rad);
+                    float sdf = length(max(q, vec2(0.0)))
+                              + min(max(q.x, q.y), 0.0) - rad;
+                    float aaw = max(fwidth(sdf) * 1.2, 0.0006);
+                    float mask = 1.0 - smoothstep(-aaw, aaw, sdf);
+                    float vgrad = clamp((iuv.y - base_y) / max(bar_h, 1e-4),
+                                        0.0, 1.0);
+                    vec3 body = scol * (0.60 + 0.50 * vgrad);
+                    body = mix(body, vec3(1.0),
+                               smoothstep(0.72, 1.0, vgrad) * 0.38);
+                    c = mix(c, body, mask * op);
+                    float glow = exp(-pow(dx / (bar_w * 1.5), 2.0))
+                               * (0.10 + 0.17 * level);
+                    float streak = exp(-max(iuv.y - top, 0.0) / 0.035)
+                                 * step(top, iuv.y) * 0.28 * level
+                                 * exp(-pow(dx / (bar_w * 0.9), 2.0));
+                    c += scol * (glow + streak) * op;
+                    // floor reflection (mirrored, compressed, fading)
+                    float depth = base_y - iuv.y;
+                    float refl_h = min(bar_h * 0.58, base_y - 0.005);
+                    if (depth > 0.0 && depth < refl_h) {
+                        float ra = (1.0 - depth / refl_h) * 0.30 * op
+                                 * exp(-pow(dx / (bar_w * 1.3), 2.0));
+                        c = mix(c, scol * 0.42, clamp(ra, 0.0, 1.0));
+                    }
+                    float bl = exp(-pow((iuv.y - base_y) / 0.0035, 2.0));
+                    c += vec3(0.85, 0.95, 1.0) * bl * 0.10 * op;
                 }
             }
         }
         // [v2.43.46] V32 #2 procedural overlays -------------------------
-        // moving_light: several orbiting lights with rotating beams.
+        // [v2.43.49] V38 B: moving_light fixtures are FIXED at the frame
+        // edges; only the beam direction sweeps. (iuv.y = 1 is the top.)
         if (u_move_op > 0.001) {
             vec3 acc = vec3(0.0);
             for (int i = 0; i < 4; i++) {
                 if (i >= u_move_count) break;
                 float fi = float(i);
-                vec2 pos = vec2(
-                    0.5 + 0.38 * sin(u_move_phase * (0.6 + 0.1 * fi) + fi * 1.9),
-                    0.5 + 0.32 * cos(u_move_phase * (0.8 + 0.12 * fi) + fi * 1.3));
+                vec2 pos = vec2(0.16, 0.94);
+                float base_ang = -2.2;                    // down-right
+                if (i == 1) { pos = vec2(0.84, 0.94); base_ang = -0.94; }
+                if (i == 2) { pos = vec2(0.50, 0.97); base_ang = -1.57; }
+                if (i == 3) { pos = vec2(0.50, 0.05); base_ang = 1.57; }
                 vec2 d = (iuv - pos) * vec2(aspect, 1.0);
                 float r = length(d);
-                float core = exp(-r * r / 0.0016);
+                // visible fixed lamp head + halo at the fixture
+                float core = exp(-r * r / 0.0007) * 1.25;
                 float glow = exp(-r * r / 0.012) * 0.4;
-                float ang = u_move_phase * 0.7 + fi * 2.1;
+                float ang = base_ang
+                          + 0.65 * sin(u_move_phase * (0.5 + 0.1 * fi)
+                                       + fi * 1.7);
                 vec2 bdir = vec2(cos(ang), sin(ang));
                 float proj = dot(d, bdir);
                 float perp = abs(d.x * bdir.y - d.y * bdir.x);
                 float beam = (proj > 0.0
                               ? exp(-perp * perp / 0.0006) * exp(-proj * 1.8) : 0.0) * 0.5;
-                acc += u_move_color * ((core + glow + beam)
-                                       * (0.6 + 0.4 * sin(fi * 2.3)));
+                // [v2.43.49] V38 K: each fixture cycles its own hue.
+                vec3 fcol = mix(u_move_color,
+                                hue_color(fract(fi * 0.37
+                                                + u_move_phase * 0.03)),
+                                0.65);
+                acc += fcol * ((core + glow + beam)
+                               * (0.6 + 0.4 * sin(fi * 2.3)));
             }
             c += acc * u_move_op;
         }
-        // laser_curtain: vertical + horizontal thin beams that wave and scan.
+        // [v2.43.49] V38 C+K: laser_curtain 10 -> 7 beams each way, each
+        // beam cycling its own hue (was fixed cyan / magenta).
         if (u_curtain_op > 0.001) {
-            for (int i = 0; i < 10; i++) {
+            for (int i = 0; i < 7; i++) {
                 float fi = float(i);
-                float x = (fi + 0.5) / 10.0 + 0.03 * sin(u_curtain_phase * 1.3 + fi);
+                float x = (fi + 0.5) / 7.0 + 0.03 * sin(u_curtain_phase * 1.3 + fi);
                 float dx = abs(iuv.x - x);
-                c += vec3(0.20, 0.90, 1.00) * exp(-dx * dx / 0.00002);
-                float y = (fi + 0.5) / 10.0
+                c += hue_color(fract(fi * 0.16 + u_curtain_phase * 0.05))
+                   * exp(-dx * dx / 0.00002);
+                float y = (fi + 0.5) / 7.0
                         + 0.03 * cos(u_curtain_phase * 1.1 + fi * 1.7);
                 float dy = abs(iuv.y - y);
-                c += vec3(1.00, 0.30, 0.80) * exp(-dy * dy / 0.00002);
+                c += hue_color(fract(fi * 0.16 + 0.5 + u_curtain_phase * 0.05))
+                   * exp(-dy * dy / 0.00002);
             }
             c *= (1.0 + 0.6 * u_curtain_op);
         }
@@ -704,7 +800,10 @@ void main() {
             vec2 g = abs(fract(grid) - 0.5);
             float line = 1.0 - smoothstep(0.0, 0.06, min(g.x, g.y));
             float fade = exp(-abs(gp.y) * 3.0);
-            c += vec3(0.25, 0.90, 1.00) * line * fade * u_wire_op * 0.8;
+            // [v2.43.49] V38 K: grid hue drifts cyan -> violet with depth.
+            vec3 wcol = hue_color(fract(0.53 + abs(gp.y) * 0.55
+                                        + u_wire_phase * 0.05));
+            c += wcol * line * fade * u_wire_op * 0.8;
         }
         // plasma_burst: expanding noisy rings from the center.
         if (u_plasma_op > 0.001) {
@@ -716,50 +815,72 @@ void main() {
                 ring += exp(-pow((r - rad) / 0.035, 2.0)) * (1.0 - rad);
             }
             float n = smoke_noise(d * 12.0 + u_plasma_phase * 3.0);
-            c += mix(vec3(1.0, 0.25, 0.85), vec3(0.2, 0.8, 1.0), n)
+            // [v2.43.49] V38 K: plasma rings sweep the full hue range.
+            c += hue_color(fract(n * 0.9 + u_plasma_phase * 0.08))
                  * ring * (0.5 + 0.5 * n) * u_plasma_op;
         }
-        // audio_ring: circular spectrum, bass outside / highs inside.
+        // [v2.43.49] V38 H+K: audio_ring - smaller base radius so the
+        // full circle stays inside the fitted rect (was clipped at the
+        // top/bottom edges), per-bin rainbow colour, stronger response.
         if (u_aring_op > 0.001) {
             vec2 d = (iuv - 0.5) * vec2(aspect, 1.0);
             float r = length(d);
             float a01 = atan(d.y, d.x) / 6.2831853 + 0.5;
             int bin = int(a01 * 24.0) % 24;
             float level = u_aring[bin / 4][bin % 4];
-            float radius = 0.24 + (1.0 - float(bin) / 23.0) * 0.10 + level * 0.14;
+            float radius = 0.20 + (1.0 - float(bin) / 23.0) * 0.08
+                         + level * 0.13;
             float ring = exp(-pow((r - radius) / 0.02, 2.0));
-            float inner = exp(-pow((r - 0.20) / 0.006, 2.0)) * 0.4;
-            c += u_aring_color * (ring + inner) * u_aring_op;
+            float inner = exp(-pow((r - 0.165) / 0.006, 2.0)) * 0.4;
+            vec3 bcol = hue_color(float(bin) / 23.0);
+            c += (bcol * ring + hue_color(0.53) * inner) * u_aring_op;
         }
-        // time_stop: bright freeze ring.
+        // [v2.43.49] V38 I: time_stop - contracting freeze ring plus a
+        // desaturation veil while the layer clock is held (adapter).
         if (u_tstop_op > 0.001) {
             vec2 d = (iuv - 0.5) * vec2(aspect, 1.0);
             float r = length(d);
             float ring = exp(-pow((r - u_tstop_ring) / 0.03, 2.0));
             c += vec3(0.90, 0.97, 1.00) * ring * u_tstop_op;
         }
-        // motion_echo: screen-blended history ghost.
+        if (u_tstop_desat > 0.001) {
+            float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            c = mix(c, vec3(luma), clamp(u_tstop_desat * 0.55, 0.0, 1.0));
+        }
+        // [v2.43.49] V38 G: motion_echo - normal-alpha mix toward the
+        // smeared history frame so the PAST image's shape stays readable
+        // (was a screen blend, indistinguishable from glow).
         if (u_echo_op > 0.001) {
             vec3 echo = texture(u_echo, v_uv).rgb;
-            c = 1.0 - (1.0 - c) * (1.0 - clamp(echo * u_echo_op, 0.0, 1.0));
+            c = mix(c, echo, clamp(u_echo_op, 0.0, 1.0));
         }
     }
 
-    // [v2.43.46] V31 #6 smoke: procedural fbm in the composite pass (no
-    // extra pass). Drift is a slow ambient layer; burst rises from the
-    // bottom edge and fades with the kick envelope. Opacity is capped so
-    // the photo stays readable.
+    // [v2.43.49] V38 A smoke (full rework): domain-warped billow fbm so
+    // the layer reads as soft volumetric mist with internal density
+    // variation - not a flat flash. Burst puffs rise from the bottom
+    // edge on kicks; drift is a slow ambient haze. Opacity is capped
+    // (0.42) so the photo stays readable.
     if (inside && u_smoke_amt > 0.001) {
-        vec2 suv = vec2(iuv.x * aspect * 2.0, iuv.y * 3.0 - u_smoke_time * 0.10);
-        float n = smoke_noise(suv) * 0.55
-                + smoke_noise(suv * 2.13 + 5.7) * 0.30
-                + smoke_noise(suv * 4.31 + 11.3) * 0.15;
+        float t = u_smoke_time;
+        vec2 suv = vec2(iuv.x * aspect * 2.0,
+                        iuv.y * 3.0 - t * (0.10 + 0.35 * u_smoke_burst));
+        vec2 warp = vec2(
+            smoke_noise(suv * 1.7 + vec2(0.0, -t * 0.05)),
+            smoke_noise(suv * 1.7 + vec2(7.3, t * 0.04)));
+        vec2 wuv = suv + (warp - 0.5) * 1.1;
+        float base = smoke_noise(wuv) * 0.55
+                   + smoke_noise(wuv * 2.13 + 5.7) * 0.30
+                   + smoke_noise(wuv * 4.31 + 11.3) * 0.15;
+        float billow = 1.0 - abs(2.0 * base - 1.0);
+        float density = clamp(billow * 0.65 + base * 0.45, 0.0, 1.0);
         float from_bottom = 1.0 - iuv.y;                    // iuv.y=1 is top
-        float drift = smoothstep(0.42, 0.88, n) * 0.22 * u_smoke_drift;
-        float burst = smoothstep(0.30, 0.85, n + 0.45 * from_bottom)
+        float drift = smoothstep(0.38, 0.88, density) * 0.26 * u_smoke_drift;
+        float burst = smoothstep(0.28, 0.85, density + 0.45 * from_bottom)
                     * (0.20 + 0.80 * from_bottom) * u_smoke_burst;
-        float amt = clamp((drift + burst) * u_smoke_amt, 0.0, 0.38);
-        vec3 smoke_col = mix(vec3(0.42, 0.48, 0.58), vec3(0.92, 0.96, 1.0), n);
+        float amt = clamp((drift + burst) * u_smoke_amt, 0.0, 0.42);
+        vec3 smoke_col = mix(vec3(0.32, 0.35, 0.42), vec3(0.88, 0.90, 0.94),
+                             clamp(density * 0.75 + base * 0.25, 0.0, 1.0));
         c = mix(c, smoke_col, amt);
     }
 
@@ -777,12 +898,13 @@ out vec4 frag_color;
 uniform sampler2D u_tex;
 uniform sampler2D u_prev;
 uniform float u_decay;
-// [v2.43.46] V32 #2: motion_echo history - brightest of the current frame
-// and the decayed previous echo. Beat resets decay to 0 in the adapter.
+// [v2.43.49] V38 G: motion_echo history - temporal blend toward the
+// previous echo (was max(), a glow-like brightening). u_decay is the
+// retained-history weight; DROP resets it to 0 in the adapter.
 void main() {
     vec3 cur = texture(u_tex, v_uv).rgb;
     vec3 prev = texture(u_prev, v_uv).rgb;
-    frag_color = vec4(max(cur, prev * u_decay), 1.0);
+    frag_color = vec4(mix(cur, prev, clamp(u_decay, 0.0, 1.0) * 0.55), 1.0);
 }
 """
 
@@ -863,9 +985,6 @@ class GpuFxParams:
     smoke_drift: float = 0.0
     smoke_time: float = 0.0
     # [v2.43.46] V32 procedural effects
-    kaleido_amt: float = 0.0
-    kaleido_seg: float = 6.0
-    kaleido_phase: float = 0.0
     metal_amt: float = 0.0
     metal_phase: float = 0.0
     psort_amt: float = 0.0
@@ -893,6 +1012,7 @@ class GpuFxParams:
     aring_color: tuple = (1.0, 1.0, 1.0)
     tstop_op: float = 0.0
     tstop_ring: float = 0.0
+    tstop_desat: float = 0.0      # [v2.43.49] V38 I freeze veil
     echo_op: float = 0.0
     echo_decay: float = 0.8
     bloom_str: float = 0.0
@@ -922,6 +1042,8 @@ class GpuFxParams:
     ring_radius: float = 0.0
     ring_inner: float = 0.0
     ring_opacity: float = 0.0
+    ring_hue: float = 0.53        # [v2.43.49] V38 K (0.53 = cyan)
+    scan_hue: float = 0.53        # [v2.43.49] V38 K
     scan_opacity: float = 0.0
     scan_scroll: float = 0.0  # in image heights (CPU offset / height)
     scan_kick: float = 0.0       # [v2.43.46] V31 #3 kick noise/zapping
@@ -1384,9 +1506,6 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_split_amt", float(p.split_amt))
         prog.setUniformValue1i("u_split_mode", int(p.split_mode))
         prog.setUniformValue1f("u_split_off", float(p.split_off))
-        prog.setUniformValue1f("u_kaleido_amt", float(p.kaleido_amt))
-        prog.setUniformValue1f("u_kaleido_seg", float(p.kaleido_seg))
-        prog.setUniformValue1f("u_kaleido_phase", float(p.kaleido_phase))
         prog.setUniformValue1f("u_metal_amt", float(p.metal_amt))
         prog.setUniformValue1f("u_metal_phase", float(p.metal_phase))
         prog.setUniformValue1f("u_psort_amt", float(p.psort_amt))
@@ -1487,6 +1606,8 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_ring_radius", float(p.ring_radius))
         prog.setUniformValue1f("u_ring_inner", float(p.ring_inner))
         prog.setUniformValue1f("u_ring_opacity", float(p.ring_opacity))
+        prog.setUniformValue1f("u_ring_hue", float(getattr(p, "ring_hue", 0.53)))
+        prog.setUniformValue1f("u_scan_hue", float(getattr(p, "scan_hue", 0.53)))
         prog.setUniformValue1f("u_scan_opacity", float(p.scan_opacity))
         prog.setUniformValue1f("u_scan_scroll", float(p.scan_scroll))
         prog.setUniformValue1f("u_scan_kick", float(p.scan_kick))
@@ -1529,6 +1650,7 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue("u_aring_color", QVector3D(*p.aring_color))
         prog.setUniformValue1f("u_tstop_op", float(p.tstop_op))
         prog.setUniformValue1f("u_tstop_ring", float(p.tstop_ring))
+        prog.setUniformValue1f("u_tstop_desat", float(getattr(p, "tstop_desat", 0.0)))
         prog.setUniformValue1f("u_echo_op", float(p.echo_op))
         gl.glActiveTexture(_GL_TEXTURE0)
         gl.glBindTexture(_GL_TEXTURE_2D, self._fbo_scene.texture())

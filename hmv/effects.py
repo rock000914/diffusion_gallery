@@ -49,7 +49,7 @@ _IMPLEMENTED_KEYS = frozenset({
     "bass_shockwave", "rgb_glitch", "spectrum", "particle_burst",
     "laser_sweep", "warp_tunnel",
     # [v2.43.46] V32 additions
-    "moving_light", "laser_curtain", "kaleidoscope", "flare_burst",
+    "moving_light", "laser_curtain", "flare_burst",  # [v2.43.49] V38 D: kaleidoscope removed
     "liquid_metal", "pixel_sort", "color_liquid", "motion_echo",
     "confetti", "spark_shower", "wireframe_space", "plasma_burst",
     "audio_ring", "time_stop", "beat_shock",
@@ -478,7 +478,58 @@ class _GlitchItem(QGraphicsPixmapItem):
                 painter.restore()
 
 
+# [v2.43.49] V38 Part 1: SAMPLE_spectrum rainbow (x-fixed, no rotation).
+_SPECTRUM_STOPS = (
+    (0.00, (255, 46, 204)), (0.15, (255, 51, 56)), (0.30, (255, 135, 26)),
+    (0.45, (250, 217, 46)), (0.55, (115, 242, 64)), (0.68, (26, 217, 255)),
+    (0.83, (46, 89, 255)), (1.00, (204, 51, 255)),
+)
+
+
+def _spectrum_color(t: float) -> QColor:
+    t = _clamp(t)
+    for index in range(len(_SPECTRUM_STOPS) - 1):
+        t0, c0 = _SPECTRUM_STOPS[index]
+        t1, c1 = _SPECTRUM_STOPS[index + 1]
+        if t <= t1 or index == len(_SPECTRUM_STOPS) - 2:
+            f = 0.0 if t1 <= t0 else _clamp((t - t0) / (t1 - t0))
+            return QColor(int(c0[0] + (c1[0] - c0[0]) * f),
+                          int(c0[1] + (c1[1] - c0[1]) * f),
+                          int(c0[2] + (c1[2] - c0[2]) * f))
+    return QColor(*_SPECTRUM_STOPS[-1][1])
+
+
+def _spec_level_at(levels, t: float) -> float:
+    """Interpolate the 24 measured levels at visual position t in [0, 1]."""
+    count = len(levels)
+    if count == 0:
+        return 0.0
+    if count == 1:
+        return float(levels[0])
+    pos = _clamp(t) * (count - 1)
+    index = int(math.floor(pos))
+    if index >= count - 1:
+        return float(levels[-1])
+    frac = pos - index
+    return float(levels[index]) * (1.0 - frac) + float(levels[index + 1]) * frac
+
+
 class _SpectrumItem(QGraphicsItem):
+    """[v2.43.49] V38 Part 1: SAMPLE_spectrum redesign (CPU path).
+
+    64 thin neon bars span the fitted width; heights interpolate the 24
+    measured levels (no dummy waveform). Colour is fixed by x position
+    (magenta -> red -> orange -> yellow -> green -> cyan -> blue ->
+    violet). Each bar has a bright core, a soft halo and a faint upward
+    streak; below the baseline a dim, fading floor reflection is drawn,
+    clipped to the fitted rect so it never reaches the letterbox.
+    Silence (levels ~0) draws nothing.
+    """
+
+    BAR_COUNT = 64
+    _BASELINE_FROM_BOTTOM = 0.30
+    _MAX_HEIGHT_FRAC = 0.44
+
     def __init__(self) -> None:
         super().__init__()
         self._size = QSize(1, 1)
@@ -498,20 +549,82 @@ class _SpectrumItem(QGraphicsItem):
             return
         painter.save()
         painter.setClipRect(self.boundingRect())
-        gap = max(1.0, width / 260.0)
-        bar_width = max(1.0, (width * 0.90 - gap * 23) / 24)
-        baseline = height * 0.93
-        max_height = height * 0.20
-        start = width * 0.05
-        for index, level in enumerate(self.levels):
-            bar_height = max(1.0, max_height * _clamp(level))
-            x = start + index * (bar_width + gap)
-            color = _neon_color(index / 23.0)
-            color.setAlpha(185)
-            painter.fillRect(QRectF(x, baseline - bar_height, bar_width, bar_height),
-                             color)
-            painter.fillRect(QRectF(x, baseline - bar_height - 2.0,
-                                    bar_width, 1.0), QColor(225, 252, 255, 220))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        baseline = height * (1.0 - self._BASELINE_FROM_BOTTOM)
+        max_height = height * self._MAX_HEIGHT_FRAC
+        pitch = width / self.BAR_COUNT
+        bar_width = pitch * 0.58
+        bars = []
+        for index in range(self.BAR_COUNT):
+            level = _clamp(_spec_level_at(self.levels, (index + 0.5) / self.BAR_COUNT))
+            if level < 0.015:
+                continue
+            bar_height = max_height * level
+            x = index * pitch + (pitch - bar_width) * 0.5
+            bars.append((x, bar_height, level, index))
+        # Floor reflection first (mirrored, compressed, fading downward).
+        for x, bar_height, level, index in bars:
+            depth = min(bar_height * 0.58, baseline - 1.0)
+            if depth < 2.0:
+                continue
+            color = _spectrum_color((index + 0.5) / self.BAR_COUNT)
+            grad = QLinearGradient(0.0, baseline, 0.0, baseline + depth)
+            grad.setColorAt(0.0, QColor(int(color.red() * 0.42),
+                                        int(color.green() * 0.42),
+                                        int(color.blue() * 0.42),
+                                        int(115 * level)))
+            grad.setColorAt(1.0, QColor(color.red(), color.green(),
+                                        color.blue(), 0))
+            painter.fillRect(QRectF(x - bar_width * 0.12, baseline + 0.5,
+                                    bar_width * 1.24, depth), QBrush(grad))
+        # Upward streak above each peak.
+        for x, bar_height, level, index in bars:
+            color = _spectrum_color((index + 0.5) / self.BAR_COUNT)
+            top = baseline - bar_height
+            streak_h = height * 0.16 * level
+            grad = QLinearGradient(0.0, top - streak_h, 0.0, top)
+            grad.setColorAt(0.0, QColor(color.red(), color.green(),
+                                        color.blue(), 0))
+            grad.setColorAt(1.0, QColor(color.red(), color.green(),
+                                        color.blue(), int(85 * level)))
+            painter.fillRect(QRectF(x + bar_width * 0.1, top - streak_h,
+                                    bar_width * 0.8, streak_h), QBrush(grad))
+        # Bars: halo, gradient body, hot cap.
+        for x, bar_height, level, index in bars:
+            color = _spectrum_color((index + 0.5) / self.BAR_COUNT)
+            top = baseline - bar_height
+            halo = QColor(color.red(), color.green(), color.blue(),
+                          int(46 + 58 * level))
+            painter.fillRect(QRectF(x - pitch * 0.21, top - 1.0,
+                                    bar_width + pitch * 0.42, bar_height),
+                             halo)
+            grad = QLinearGradient(0.0, top, 0.0, baseline)
+            grad.setColorAt(0.0, QColor(min(255, int(color.red()
+                        + (255 - color.red()) * 0.45)),
+                                        min(255, int(color.green()
+                        + (255 - color.green()) * 0.45)),
+                                        min(255, int(color.blue()
+                        + (255 - color.blue()) * 0.30)), 235))
+            grad.setColorAt(0.22, QColor(color.red(), color.green(),
+                                         color.blue(), 230))
+            grad.setColorAt(1.0, QColor(int(color.red() * 0.55),
+                                        int(color.green() * 0.55),
+                                        int(color.blue() * 0.55), 225))
+            radius = min(bar_width * 0.45, bar_height)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(grad))
+            painter.drawRoundedRect(QRectF(x, top, bar_width, bar_height),
+                                    radius, radius)
+            cap_h = max(1.5, min(3.0, bar_height * 0.08))
+            painter.fillRect(QRectF(x, top, bar_width, cap_h),
+                             QColor(235, 252, 255, int(175 * level)))
+        # Baseline sheen.
+        sheen = QLinearGradient(0.0, 0.0, width, 0.0)
+        sheen.setColorAt(0.0, QColor(210, 240, 255, 0))
+        sheen.setColorAt(0.5, QColor(210, 240, 255, 95))
+        sheen.setColorAt(1.0, QColor(210, 240, 255, 0))
+        painter.fillRect(QRectF(0.0, baseline - 0.75, width, 1.5),
+                         QBrush(sheen))
         painter.restore()
 
 
@@ -716,42 +829,61 @@ class _VjOverlayItem(QGraphicsItem):
         strength = self.strength
         phase = self.phase
         if self.mode == "moving_light":
+            # [v2.43.49] V38 B: fixtures are FIXED at the frame edges
+            # (drawn as lamp heads); only the beam direction sweeps.
+            fixtures = ((0.16, 0.08, 1.20), (0.84, 0.08, 1.94),
+                        (0.50, 0.05, 1.57), (0.50, 0.94, -1.57))
             for index in range(int(self.extras[0]) if self.extras else 3):
                 fi = float(index)
-                px = width * (0.5 + 0.38 * math.sin(phase * (0.6 + 0.1 * fi) + fi * 1.9))
-                py = height * (0.5 + 0.32 * math.cos(phase * (0.8 + 0.12 * fi) + fi * 1.3))
+                fx, fy, base_ang = fixtures[index % len(fixtures)]
+                px, py = fx * width, fy * height
+                # [v2.43.49] V38 K: each fixture cycles its own hue.
+                fcol = _neon_color((phase * 0.03 + fi * 0.37) % 1.0)
                 radius = short * (0.03 + 0.01 * (index % 2))
                 glow = QRadialGradient(QPointF(px, py), radius * 4.0)
-                glow.setColorAt(0.0, QColor(235, 250, 255, 210))
-                glow.setColorAt(0.25, QColor(90, 220, 255, 140))
-                glow.setColorAt(1.0, QColor(30, 80, 160, 0))
+                glow.setColorAt(0.0, QColor(240, 252, 255, 220))
+                glow.setColorAt(0.25, QColor(fcol.red(), fcol.green(),
+                                             fcol.blue(), 150))
+                glow.setColorAt(1.0, QColor(fcol.red() // 2, fcol.green() // 2,
+                                             fcol.blue() // 2, 0))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QBrush(glow))
                 painter.drawEllipse(QPointF(px, py), radius * 4.0, radius * 4.0)
-                angle = phase * 0.7 + fi * 2.1
+                # the fixed lamp head itself
+                painter.setBrush(QColor(245, 252, 255, 235))
+                painter.drawEllipse(QPointF(px, py), radius * 0.55, radius * 0.55)
+                angle = base_ang + 0.65 * math.sin(
+                    phase * (0.5 + 0.1 * fi) + fi * 1.7)
                 dx, dy = math.cos(angle), math.sin(angle)
-                beam = QLinearGradient(px, py, px + dx * short * 0.5, py + dy * short * 0.5)
-                beam.setColorAt(0.0, QColor(120, 230, 255, 90))
-                beam.setColorAt(1.0, QColor(120, 230, 255, 0))
+                beam = QLinearGradient(px, py, px + dx * short * 0.75, py + dy * short * 0.75)
+                beam.setColorAt(0.0, QColor(fcol.red(), fcol.green(),
+                                            fcol.blue(), 95))
+                beam.setColorAt(1.0, QColor(fcol.red(), fcol.green(),
+                                            fcol.blue(), 0))
                 painter.setBrush(QBrush(beam))
                 half = short * 0.02
                 path = QPainterPath()
-                path.moveTo(px + dx * short * 0.5 + -dy * half,
-                            py + dy * short * 0.5 + dx * half)
-                path.lineTo(px + dx * short * 0.5 - -dy * half,
-                            py + dy * short * 0.5 - dx * half)
+                path.moveTo(px + dx * short * 0.75 + -dy * half,
+                            py + dy * short * 0.75 + dx * half)
+                path.lineTo(px + dx * short * 0.75 - -dy * half,
+                            py + dy * short * 0.75 - dx * half)
                 path.lineTo(px, py)
                 path.closeSubpath()
                 painter.drawPath(path)
         elif self.mode == "curtain":
-            for index in range(10):
+            # [v2.43.49] V38 C+K: 10 -> 7 beams each way; per-beam hues.
+            for index in range(7):
                 fi = float(index)
-                x = width * ((fi + 0.5) / 10.0 + 0.03 * math.sin(phase * 1.3 + fi))
-                pen = QPen(QColor(60, 230, 255, round(160 * strength)), max(1.0, short * 0.0022))
+                x = width * ((fi + 0.5) / 7.0 + 0.03 * math.sin(phase * 1.3 + fi))
+                vcol = _neon_color((fi * 0.16 + phase * 0.05) % 1.0)
+                pen = QPen(QColor(vcol.red(), vcol.green(), vcol.blue(),
+                                  round(165 * strength)), max(1.0, short * 0.0022))
                 painter.setPen(pen)
                 painter.drawLine(QPointF(x, 0), QPointF(x + short * 0.03 * math.sin(phase + fi), height))
-                y = height * ((fi + 0.5) / 10.0 + 0.03 * math.cos(phase * 1.1 + fi * 1.7))
-                pen = QPen(QColor(255, 80, 200, round(150 * strength)), max(1.0, short * 0.0022))
+                y = height * ((fi + 0.5) / 7.0 + 0.03 * math.cos(phase * 1.1 + fi * 1.7))
+                hcol = _neon_color((fi * 0.16 + 0.5 + phase * 0.05) % 1.0)
+                pen = QPen(QColor(hcol.red(), hcol.green(), hcol.blue(),
+                                  round(155 * strength)), max(1.0, short * 0.0022))
                 painter.setPen(pen)
                 painter.drawLine(QPointF(0, y), QPointF(width, y + short * 0.03 * math.cos(phase + fi)))
         elif self.mode == "flare":
@@ -780,10 +912,15 @@ class _VjOverlayItem(QGraphicsItem):
                 z = 1.0 / depth
                 y = horizon + (height * 0.45) / z
                 fade = max(0.0, 1.0 - depth)
-                painter.setPen(QPen(QColor(80, 230, 255, round(180 * fade * strength)), 1.0))
+                # [v2.43.49] V38 K: hue drifts cyan -> violet with depth.
+                wcol = _neon_color((0.02 + index * 0.045 + phase * 0.03) % 1.0)
+                painter.setPen(QPen(QColor(wcol.red(), wcol.green(), wcol.blue(),
+                                           round(180 * fade * strength)), 1.0))
                 painter.drawLine(QPointF(0, y), QPointF(width, y))
             for index in range(-8, 9):
-                painter.setPen(QPen(QColor(80, 230, 255, round(120 * strength)), 1.0))
+                wcol = _neon_color((0.02 + abs(index) * 0.03 + phase * 0.03) % 1.0)
+                painter.setPen(QPen(QColor(wcol.red(), wcol.green(), wcol.blue(),
+                                           round(120 * strength)), 1.0))
                 painter.drawLine(QPointF(width * 0.5, horizon),
                                  QPointF(width * 0.5 + index * width * 0.09, height))
         elif self.mode == "plasma":
@@ -798,30 +935,46 @@ class _VjOverlayItem(QGraphicsItem):
                 painter.setPen(pen)
                 painter.drawEllipse(center, radius, radius * 0.8)
         elif self.mode == "audio_ring":
+            # [v2.43.49] V38 H: smaller base radius (max 0.41*short) so
+            # the full circle stays inside the fitted rect; thicker bars
+            # make the audio response readable.
             levels = self.extras or (0.0,) * 24
             center = QPointF(width * 0.5, height * 0.5)
             for index in range(24):
                 level = float(levels[index])
                 angle = index / 24.0 * math.tau - math.pi * 0.5
-                radius = short * (0.24 + (1.0 - index / 23.0) * 0.10 + level * 0.14)
+                radius = short * (0.20 + (1.0 - index / 23.0) * 0.08 + level * 0.13)
                 color = _neon_color(index / 23.0)
                 pen = QPen(QColor(color.red(), color.green(), color.blue(),
-                                  round(200 * strength)), max(1.5, short * 0.004))
+                                  round(215 * strength)), max(2.0, short * 0.006))
                 painter.setPen(pen)
-                inner = short * 0.20
+                inner = short * 0.165
                 painter.drawLine(
                     QPointF(center.x() + math.cos(angle) * inner,
                             center.y() + math.sin(angle) * inner),
                     QPointF(center.x() + math.cos(angle) * radius,
                             center.y() + math.sin(angle) * radius))
         elif self.mode == "time_stop":
-            radius = short * min(1.2, 0.15 + phase * 0.5)
-            pen = QPen(QColor(230, 248, 255, round(200 * strength)),
-                       max(2.0, short * 0.01))
+            # [v2.43.49] V38 I: slate veil + fast-contracting ring while
+            # the layer clock is held (see HmvEffectLayer.update).
+            painter.setCompositionMode(
+                QPainter.CompositionMode.CompositionMode_SourceOver)
+            painter.fillRect(self.boundingRect(),
+                             QColor(80, 95, 120, int(58 * strength)))
+            painter.setCompositionMode(
+                QPainter.CompositionMode.CompositionMode_Plus)
+            contract = min(1.0, phase / 0.2)
+            radius = short * (0.55 - 0.37 * contract
+                              + 0.008 * math.sin(phase * 6.0) * contract)
+            pen = QPen(QColor(230, 248, 255, round(215 * strength)),
+                       max(2.0, short * 0.012))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             center = QPointF(width * 0.5, height * 0.5)
             painter.drawEllipse(center, radius, radius)
-            painter.drawEllipse(center, radius * 0.85, radius * 0.85)
+            painter.setPen(QPen(QColor(160, 220, 255, round(140 * strength)),
+                                max(1.2, short * 0.006)))
+            painter.drawEllipse(center, radius * 0.82, radius * 0.82)
         painter.restore()
 
 
@@ -857,26 +1010,6 @@ class _VjTransformItem(QGraphicsPixmapItem):
                 painter.drawPixmap(
                     QRectF(shift, index * band_h, width, band_h + 0.6),
                     source, QRectF(0, index * band_h, width, band_h))
-        elif self.mode == "kaleido":
-            segments = max(2, int(self.segments))
-            wedge = 360.0 / segments
-            center = QPointF(width * 0.5, height * 0.5)
-            for index in range(segments):
-                painter.save()
-                clip = QPainterPath()
-                clip.moveTo(center)
-                clip.arcTo(QRectF(center.x() - width, center.y() - height,
-                                 width * 2, height * 2),
-                           index * wedge, wedge)
-                clip.closeSubpath()
-                painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
-                painter.translate(center)
-                painter.rotate(index * wedge + math.degrees(self.phase * 0.3))
-                if index % 2:
-                    painter.scale(1.0, -1.0)
-                painter.translate(-center)
-                painter.drawPixmap(target, source, QRectF(source.rect()))
-                painter.restore()
         elif self.mode == "metal":
             bands = 28
             band_h = height / bands
@@ -891,84 +1024,117 @@ class _VjTransformItem(QGraphicsPixmapItem):
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
             painter.fillRect(target, QBrush(sheen))
         elif self.mode == "psort":
+            # [v2.43.49] V38 E: coarser blocks - rows are processed in
+            # 4-row bands sharing one sorted row, bright runs are longer
+            # (cap 170) and shifted further (x1.7), so the sort direction
+            # reads at a glance instead of fine grain.
             image = source.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
             stride = image.bytesPerLine()
             buffer = bytearray(image.bits())
             row_bytes = width * 4
-            threshold = 110
-            for y in range(height):
-                base = y * stride
-                row = buffer[base:base + row_bytes]
-                # run-length sort approximation: shift bright runs sideways
+            threshold = 95
+            band = 4
+            for by in range(0, height, band):
+                base = by * stride
+                row = bytearray(buffer[base:base + row_bytes])
                 x = 0
                 while x < width:
                     lum = row[x * 4] * 0.0722 + row[x * 4 + 1] * 0.7152 + row[x * 4 + 2] * 0.2126
                     if lum > threshold:
                         run = 1
-                        while (x + run < width and run < 60):
+                        while (x + run < width and run < 170):
                             l2 = (row[(x + run) * 4] * 0.0722 + row[(x + run) * 4 + 1] * 0.7152
                                   + row[(x + run) * 4 + 2] * 0.2126)
                             if l2 <= threshold:
                                 break
                             run += 1
-                        shift = int(run * 0.8 * self.strength)
+                        shift = int(run * 1.7 * self.strength)
                         if shift:
-                            segment = row[x * 4:(x + run) * 4]
-                            row[(x + shift) * 4:(x + run + shift) * 4] = segment
+                            segment = bytes(row[x * 4:(x + run) * 4])
+                            end = min(width, x + run + shift)
+                            row[(x + shift) * 4:end * 4] = segment[:max(0, (end - x - shift)) * 4]
                         x += run
                     else:
                         x += 1
-                buffer[base:base + row_bytes] = row
+                for yy in range(by, min(height, by + band)):
+                    buffer[yy * stride:yy * stride + row_bytes] = row
             painter.drawImage(target, QImage(bytes(buffer), width, height, stride,
                                              QImage.Format.Format_RGBA8888))
         elif self.mode == "colorliq":
-            painter.drawPixmap(target, source, QRectF(source.rect()))
-            liquid = QLinearGradient(0, 0, width, height)
-            liquid.setColorAt(0.0, QColor(0, 140, 255, round(90 * self.strength)))
-            liquid.setColorAt((self.phase * 0.2) % 1.0,
-                              QColor(255, 60, 200, round(80 * self.strength)))
-            liquid.setColorAt(1.0, QColor(60, 255, 210, round(90 * self.strength)))
+            # [v2.43.49] V38 F: the tint alone read as "no change". Now
+            # horizontal bands actually warp sideways (liquid flow) and
+            # three travelling colour blobs mix over the image.
+            bands = 20
+            band_h = height / bands
+            for index in range(bands):
+                shift = (math.sin(index * 0.9 + self.phase * 2.2)
+                         * width * 0.016
+                         + math.sin(index * 2.3 - self.phase * 1.3)
+                         * width * 0.008) * self.strength
+                painter.drawPixmap(
+                    QRectF(shift, index * band_h, width, band_h + 0.6),
+                    source, QRectF(0, index * band_h, width, band_h))
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-            painter.fillRect(target, QBrush(liquid))
+            short = max(1.0, min(width, height))
+            blobs = (
+                (0.5 + 0.35 * math.sin(self.phase * 0.9),
+                 0.5 + 0.30 * math.cos(self.phase * 0.7), (255, 140, 40)),
+                (0.5 + 0.35 * math.sin(self.phase * 0.7 + 2.1),
+                 0.5 + 0.30 * math.cos(self.phase * 1.1 + 1.0), (60, 255, 170)),
+                (0.5 + 0.35 * math.sin(self.phase * 1.3 + 4.0),
+                 0.5 + 0.30 * math.cos(self.phase * 0.6 + 3.0), (255, 60, 200)),
+            )
+            for bx, by, (r, g, b) in blobs:
+                cx, cy = bx * width, by * height
+                grad = QRadialGradient(QPointF(cx, cy), short * 0.5)
+                grad.setColorAt(0.0, QColor(r, g, b,
+                                            int(125 * self.strength)))
+                grad.setColorAt(1.0, QColor(r, g, b, 0))
+                painter.fillRect(QRectF(cx - short * 0.5, cy - short * 0.5,
+                                        short, short), QBrush(grad))
         painter.restore()
 
 
 class _EchoItem(QGraphicsPixmapItem):
-    """[v2.43.46] V32 #2: motion_echo history (shrunk pixmaps)."""
+    """[v2.43.49] V38 G: motion_echo - the PREVIOUS image fading in at
+    full size/position with normal alpha, so its shape stays readable
+    right after a slide change and cannot be confused with glow.
+    Ghosts are captured on source switches (HmvEffectLayer sets
+    ``_echo_pending``) and decay over GHOST_LIFE_S seconds."""
+
+    GHOST_LIFE_S = 0.9
 
     def __init__(self) -> None:
         super().__init__()
-        self.history: list[QPixmap] = []
+        self.ghosts: list[list] = []      # [pixmap, age_seconds]
         self.strength = 0.0
         self.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
 
     def push(self, pixmap: QPixmap, cap: int = 3) -> None:
         if pixmap.isNull():
             return
-        self.history.append(QPixmap(pixmap))
-        del self.history[:-cap]
+        self.ghosts.append([QPixmap(pixmap), 0.0])
+        del self.ghosts[:-cap]
 
     def clear_history(self) -> None:
-        self.history.clear()
+        self.ghosts.clear()
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
         source = self.pixmap()
-        if source.isNull() or self.strength <= 0.001:
+        if source.isNull() or self.strength <= 0.001 or not self.ghosts:
             return
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         target = QRectF(0, 0, source.width(), source.height())
-        for index, ghost in enumerate(reversed(self.history)):
-            alpha = self.strength * (0.34 - index * 0.09)
+        for ghost, age in self.ghosts:
+            if ghost.isNull():
+                continue
+            alpha = self.strength * max(
+                0.0, 1.0 - age / self.GHOST_LIFE_S) * 0.62
             if alpha <= 0.01:
                 continue
-            inset = (index + 1) * 0.012
-            painter.setOpacity(max(0.0, alpha))
-            painter.drawPixmap(target.adjusted(-inset * source.width(),
-                                               -inset * source.height(),
-                                               inset * source.width(),
-                                               inset * source.height()),
-                               ghost, QRectF(ghost.rect()))
+            painter.setOpacity(alpha)
+            painter.drawPixmap(target, ghost, QRectF(ghost.rect()))
         painter.restore()
 
 
@@ -996,7 +1162,7 @@ class _GlowParticleItem(QGraphicsItem):
         self._color = QColor(color)
 
     def set_shape(self, shape: str) -> None:
-        self._shape = shape if shape in ("dot", "confetti") else "dot"
+        self._shape = shape if shape in ("dot", "confetti", "spark") else "dot"
 
     def boundingRect(self) -> QRectF:
         r = self._size * 0.5 + self._size * self._GLOW_PAD
@@ -1011,6 +1177,26 @@ class _GlowParticleItem(QGraphicsItem):
             # [v2.43.46] V32: a small rotating paper rectangle.
             painter.setBrush(self._color)
             painter.drawRect(QRectF(-r * 1.1, -r * 0.55, r * 2.2, r * 1.1))
+            painter.restore()
+            return
+        if self._shape == "spark":
+            # [v2.43.49] V38 J: thin streak along +x (item rotation aligns
+            # it with the velocity) with a white-hot head.
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            length = r * 3.2
+            grad = QLinearGradient(-length, 0.0, r, 0.0)
+            grad.setColorAt(0.0, QColor(self._color.red(), self._color.green(),
+                                        self._color.blue(), 0))
+            grad.setColorAt(0.7, QColor(self._color.red(), self._color.green(),
+                                        self._color.blue(), 200))
+            grad.setColorAt(1.0, QColor(255, 252, 240, 255))
+            pen = QPen(QBrush(grad), max(1.0, r * 0.35))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(-length, 0.0), QPointF(r, 0.0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 252, 240, 255))
+            painter.drawEllipse(QPointF(r * 0.6, 0.0), r * 0.45, r * 0.45)
             painter.restore()
             return
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
@@ -1149,6 +1335,11 @@ class HmvEffectLayer:
                           cache_key: str | None = None) -> None:
         if self._disposed:
             return
+        # [v2.43.49] V38 G: remember the outgoing image so motion_echo
+        # can show it as a fading full-size ghost after the switch.
+        _prev_display = (QPixmap(self._display)
+                         if not self._display.isNull() else None)
+        _prev_key = self._display.cacheKey() if _prev_display is not None else None
         self.reset()
         self._source = QPixmap(pixmap) if pixmap is not None and not pixmap.isNull() else QPixmap()
         self._source_identity = str(cache_key or "")
@@ -1156,6 +1347,9 @@ class HmvEffectLayer:
             self._presentation = QRectF(presentation_rect).normalized()
             self._recycle_transients()
         self._rebuild_source()
+        if (_prev_display is not None and not self._display.isNull()
+                and self._display.cacheKey() != _prev_key):
+            self._echo_pending = _prev_display
 
     def set_presentation_rect(self, rect: QRectF | QRect) -> None:
         if self._disposed:
@@ -1215,7 +1409,6 @@ class HmvEffectLayer:
         origin_changed = context.pulse_origin != self._context.pulse_origin
         self._context = context
         dt = max(0.0, float(dt_ms)) / 1000.0
-        self._elapsed += dt
         event_list = tuple(events or ())
         active = {
             key: bool(context.effect_enabled(key)
@@ -1223,13 +1416,34 @@ class HmvEffectLayer:
                       and context.scaled_strength(key) > 0.0)
             for key in _IMPLEMENTED_KEYS
         }
+        # [v2.43.49] V38 I: time_stop freeze. The hold runs on a real
+        # clock (always advancing); while held, _elapsed and every
+        # effect dt stand still, so the whole frame visibly stops and
+        # then resumes. Cooldown 6 s from the trigger, as before.
+        self._tstop_clock = getattr(self, "_tstop_clock", 0.0) + dt
+        self._tstop_held = None
+        if active.get("time_stop"):
+            snap0 = context.snapshot
+            if (snap0.is_drop
+                    and self._tstop_clock
+                    - getattr(self, "_tstop_last_start", -10.0) > 6.0):
+                self._tstop_last_start = self._tstop_clock
+                self._tstop_start = self._tstop_clock
+                self._tstop_dur = max(
+                    0.7, min(2.0, 120.0 / max(60.0, snap0.bpm or 120.0)))
+            held0 = self._tstop_clock - getattr(self, "_tstop_start", -10.0)
+            if held0 < getattr(self, "_tstop_dur", 0.0):
+                self._tstop_held = held0
+        dt_eff = 0.0 if self._tstop_held is not None else dt
+        if dt_eff > 0.0:
+            self._elapsed += dt
         visual_count = sum(active.values())
         drop = context.snapshot.drop_intensity
         guard = 1.0 / (1.0 + 0.10 * max(0, visual_count - 4))
         if visual_count >= 8:
             guard *= 1.0 - 0.18 * drop
         self._readability_guard = _clamp(guard, 0.80, 1.0)
-        self._process_events(context, event_list, dt, active)
+        self._process_events(context, event_list, dt_eff, active)
         if self._source.isNull() or self._fitted.isEmpty():
             self._hide_all_effects()
             return
@@ -1237,16 +1451,16 @@ class HmvEffectLayer:
             self._layout_items()
         self._update_image_transform(active)
         self._update_neon(context, active)
-        self._update_ripples(active, dt)
-        self._update_distortion(active, dt)
-        self._update_glitch(context, active, dt)
-        self._update_spectrum(context, active, dt)
-        self._update_particles(context, active, dt)
-        self._update_laser(context, active, dt)
-        self._update_line_ripple(context, active, dt)
-        self._update_tunnel(context, active, dt)
+        self._update_ripples(active, dt_eff)
+        self._update_distortion(active, dt_eff)
+        self._update_glitch(context, active, dt_eff)
+        self._update_spectrum(context, active, dt_eff)
+        self._update_particles(context, active, dt_eff)
+        self._update_laser(context, active, dt_eff)
+        self._update_line_ripple(context, active, dt_eff)
+        self._update_tunnel(context, active, dt_eff)
         self._update_flash(active)
-        self._update_v32(context, active, dt)
+        self._update_v32(context, active, dt_eff)
 
     def _response(self, key: str) -> float:
         if not self._context.effect_enabled(key):
@@ -1663,7 +1877,11 @@ class HmvEffectLayer:
             "hmv.bass_shockwave" if shockwave else "hmv.line_ripple",
             8.0 if shockwave else 7.0, pool,
         )
-        color = _neon_color(0.12 if shockwave else 0.58)
+        # [v2.43.49] V38 K: shockwave hue rotates per beat (was 0.12).
+        _beat0 = int(getattr(self._context.snapshot, "beat_index", 0)) \
+            if self._context is not None else 0
+        color = _neon_color((0.12 + _beat0 * 0.137) % 1.0) if shockwave \
+            else _neon_color(0.58)
         short = max(1.0, min(self._fitted.width(), self._fitted.height()))
         pen = QPen(color, short * (0.0093 if shockwave else 0.0072))
         pen.setCosmetic(True)
@@ -1820,18 +2038,22 @@ class HmvEffectLayer:
                 item.set_shape("confetti")
                 spin = self._rng.uniform(-6.0, 6.0)
             elif spawn_kind == "spark":
-                angle = self._rng.uniform(0.0, math.tau)
-                radius = minimum * self._rng.uniform(0.02, 0.12)
-                speed = minimum * self._rng.uniform(0.5, 1.1)
-                x = ox + math.cos(angle) * radius
-                y = oy + math.sin(angle) * radius
-                vx = math.cos(angle) * speed
-                vy = math.sin(angle) * speed
-                gravity = minimum * 0.32
-                size = max(1.2, minimum * self._rng.uniform(0.006, 0.014) / self._view_scale)
-                life = self._rng.uniform(0.4, 0.9)
-                color = QColor(255, 240, 210) if self._rng.random() < 0.5 else _neon_color(self._rng.random())
-                item.set_shape("dot")
+                # [v2.43.49] V38 J: warm sparks shower DOWN from the top
+                # band as thin streaks - fast, gravity-pulled, twinkling.
+                # Ambient particles drift radially in neon hues; sparks
+                # must read completely differently.
+                x = self._fitted.left() + self._rng.random() * fw
+                y = self._fitted.top() + self._rng.random() * fh * 0.28
+                vx = (self._rng.random() - 0.5) * minimum * 0.12
+                vy = minimum * self._rng.uniform(0.45, 0.95)
+                gravity = minimum * 0.55
+                size = max(1.2, minimum * self._rng.uniform(0.004, 0.009) / self._view_scale)
+                life = self._rng.uniform(0.5, 1.1)
+                roll = self._rng.random()
+                color = (QColor(255, 238, 199) if roll < 0.4
+                         else QColor(255, 204, 128) if roll < 0.75
+                         else QColor(255, 158, 71))
+                item.set_shape("spark")
                 spin = 0.0
             else:
                 angle = self._rng.uniform(0.0, math.tau)
@@ -1881,9 +2103,19 @@ class HmvEffectLayer:
             )
             if particle.spin:
                 particle.item.setRotation(particle.spin * particle.age * 57.2958)
-            particle.item.setOpacity(_clamp(
+            opacity = _clamp(
                 (1.0 - progress) ** 1.3 * particle.strength
-                * self._response(key) * self._readability_guard))
+                * self._response(key) * self._readability_guard)
+            if particle.kind == "spark":
+                # [v2.43.49] V38 J: align the streak with the falling
+                # velocity and twinkle hard (unlike the soft drift).
+                vy_now = particle.vy + particle.gravity * particle.age
+                particle.item.setRotation(
+                    math.degrees(math.atan2(vy_now, particle.vx)))
+                twinkle = 0.5 + 0.5 * abs(math.sin(
+                    particle.age * 27.0 + particle.x * 0.013))
+                opacity *= 0.35 + 0.65 * twinkle
+            particle.item.setOpacity(opacity)
 
     def _retire_particle(self, particle: _Particle) -> None:
         particle.item.hide()
@@ -1946,7 +2178,6 @@ class HmvEffectLayer:
         transform.segments = (4.0, 6.0, 8.0)[beat % 3]
         transform_key = None
         for key, name in (("beat_shock", "shock"),
-                          ("kaleidoscope", "kaleido"),
                           ("liquid_metal", "metal"),
                           ("pixel_sort", "psort"),
                           ("color_liquid", "colorliq")):
@@ -2007,24 +2238,22 @@ class HmvEffectLayer:
         elif overlay.mode == "plasma":
             overlay.strength *= 0.4 + 0.6 * self._kick_env
         elif overlay.mode == "time_stop":
-            if not hasattr(self, "_tstop_until"):
-                self._tstop_until = -10.0
-                self._tstop_start = -1.0
-            if snapshot.is_drop and self._elapsed - self._tstop_until > 6.0:
-                self._tstop_start = self._elapsed
-                self._tstop_until = (
-                    self._elapsed + min(2.0, 60.0 / max(60.0, snapshot.bpm)))
-            if self._elapsed < self._tstop_until:
-                held = self._elapsed - self._tstop_start
-                overlay.phase = held
-                overlay.strength *= max(0.2, 1.0 - held / 2.0)
-            else:
+            # [v2.43.49] V38 I: trigger/hold live in update() (real
+            # clock); here we only shape the envelope from _tstop_held.
+            held = getattr(self, "_tstop_held", None)
+            if held is None:
                 overlay.strength = 0.0
+            else:
+                dur0 = max(0.1, getattr(self, "_tstop_dur", 1.0))
+                env0 = min(1.0, held / 0.15) * max(
+                    0.0, min(1.0, (dur0 - held) / 0.25))
+                overlay.phase = held
+                overlay.strength *= env0
         overlay.setVisible(bool(overlay.mode) and overlay.strength > 0.001)
         overlay.update()
 
-        # ---- motion_echo history (shrunk pixmaps). G5: the trail is not
-        # wiped per beat; only a DROP resets it, with a 1.6 s cooldown.
+        # ---- motion_echo: previous-image ghosts (V38 G). G5: the trail
+        # is not wiped per beat; only a DROP resets it, 1.6 s cooldown.
         echo = self._echo_item
         echo.setPixmap(self._display)
         if active["motion_echo"]:
@@ -2035,13 +2264,22 @@ class HmvEffectLayer:
                 echo.clear_history()
                 self._echo_last_reset = self._elapsed
             else:
-                echo.push(self._display)
+                pending = getattr(self, "_echo_pending", None)
+                if pending is not None:
+                    echo.ghosts.append([pending, 0.0])
+                    del echo.ghosts[:-2]
+                    self._echo_pending = None
+                for ghost in echo.ghosts:
+                    ghost[1] += dt
+                echo.ghosts = [g for g in echo.ghosts
+                               if g[1] < _EchoItem.GHOST_LIFE_S]
             echo.setVisible(True)
             echo.update()
         else:
             echo.strength = 0.0
             echo.setVisible(False)
             echo.clear_history()
+            self._echo_pending = None
 
     def _update_tunnel(self, context: EffectContext, active: dict[str, bool], dt: float) -> None:
         snapshot = context.snapshot
@@ -2110,6 +2348,13 @@ class HmvEffectLayer:
         self._last_kick_trigger_s = -1.0
         self._last_kick_beat_index = -2
         self._fallback_kick_armed = True
+        # [v2.43.49] V38 I/G: freeze + echo-ghost state reset.
+        self._tstop_clock = 0.0
+        self._tstop_start = -10.0
+        self._tstop_last_start = -10.0
+        self._tstop_dur = 0.0
+        self._tstop_held = None
+        self._echo_pending = None
         self._spectrum_levels = [0.0] * 24
         self._spectrum_was_active = False
         self._readability_guard = 1.0

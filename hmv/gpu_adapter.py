@@ -41,7 +41,7 @@ GPU_EFFECT_KEYS = (
     "laser_sweep", "energy_ring", "scanline", "energy_aura",
     "particles", "particle_burst", "electric_arc", "spotlight_laser",
     "screen_split", "smoke",
-    "moving_light", "laser_curtain", "kaleidoscope", "flare_burst",
+    "moving_light", "laser_curtain", "flare_burst",  # [v2.43.49] V38 D: kaleidoscope removed
     "liquid_metal", "pixel_sort", "color_liquid", "motion_echo",
     "confetti", "spark_shower", "wireframe_space", "plasma_burst",
     "audio_ring", "time_stop", "beat_shock",
@@ -167,6 +167,13 @@ class GpuFxAdapter:
         self._last_kick_beat_index = -2
         self._previous_onset = 0.0
         self._previous_low = 0.0
+        # [v2.43.49] V38 I: clear the freeze state on reset.
+        self._tstop_clock = 0.0
+        self._tstop_start = -10.0
+        self._tstop_last_start = -10.0
+        self._tstop_dur = 0.0
+        self._tstop_held = None
+        self._frozen = False
         self._context: EffectContext | None = None
         self._arc_energy = 0.0
         self._particles: list = []  # [kind, age, life, x, y, vx, vy,
@@ -181,13 +188,34 @@ class GpuFxAdapter:
     ) -> GpuFxParams:
         self._context = context
         dt = max(0.0, float(dt_ms)) / 1000.0
-        self._elapsed += dt
         event_list = tuple(events or ())
         active = {
             key: bool(context.effect_enabled(key)
                       and context.scaled_strength(key) > 0.0)
             for key in _ALL_KEYS
         }
+        # [v2.43.49] V38 I: time_stop freeze. The hold runs on a real
+        # clock; while held, _elapsed (every effect phase) stands still
+        # and particles age by 0 - the frame visibly stops, then resumes
+        # on the beat. Cooldown 6 s from the trigger, as before.
+        self._tstop_clock = getattr(self, "_tstop_clock", 0.0) + dt
+        self._tstop_held = None
+        if active.get("time_stop"):
+            snapshot0 = context.snapshot
+            if (snapshot0.is_drop
+                    and self._tstop_clock
+                    - getattr(self, "_tstop_last_start", -10.0) > 6.0):
+                self._tstop_last_start = self._tstop_clock
+                self._tstop_start = self._tstop_clock
+                self._tstop_dur = max(
+                    0.7, min(2.0, 120.0 / max(60.0, snapshot0.bpm or 120.0)))
+            start = getattr(self, "_tstop_start", -10.0)
+            held = self._tstop_clock - start
+            if held < getattr(self, "_tstop_dur", 0.0):
+                self._tstop_held = held
+        self._frozen = self._tstop_held is not None
+        if not self._frozen:
+            self._elapsed += dt
         visual_count = sum(active.values())
         guard = 1.0 / (1.0 + 0.10 * max(0, visual_count - 4))
         if visual_count >= 8:
@@ -375,17 +403,25 @@ class GpuFxAdapter:
                 life = self._rng.uniform(1.2, 2.2)
                 color = _neon_color(self._rng.random())
             elif spawn_kind == "spark":
-                angle = self._rng.uniform(0.0, math.tau)
-                radius = self._rng.uniform(0.02, 0.12)
-                speed = self._rng.uniform(0.5, 1.1)
-                x = ox + math.cos(angle) * radius
-                y = oy + math.sin(angle) * radius
-                vx = math.cos(angle) * speed
-                vy = math.sin(angle) * speed
-                gravity = 0.32
-                size = self._rng.uniform(0.006, 0.014)
-                life = self._rng.uniform(0.4, 0.9)
-                color = (1.0, 0.94, 0.82) if self._rng.random() < 0.5 else _neon_color(self._rng.random())
+                # [v2.43.49] V38 J: sparks shower DOWN from the top band
+                # - thin, fast, gravity-pulled, warm colours. Ambient
+                # particles drift radially from the centre in neon hues;
+                # sparks must read completely differently.
+                ctx = self._context
+                vw = float(getattr(ctx, "viewport_width", 0) or 0)
+                vh = float(getattr(ctx, "viewport_height", 0) or 0)
+                half_w = 0.5 * (vw / vh) if vw > 0 and vh > 0 else 0.89
+                x = self._rng.uniform(-half_w, half_w)
+                y = self._rng.uniform(-0.5, -0.18)
+                vx = self._rng.uniform(-0.06, 0.06)
+                vy = self._rng.uniform(0.45, 0.95)
+                gravity = 0.55
+                size = self._rng.uniform(0.004, 0.009)
+                life = self._rng.uniform(0.5, 1.1)
+                roll = self._rng.random()
+                color = ((1.0, 0.93, 0.78) if roll < 0.4
+                         else (1.0, 0.80, 0.50) if roll < 0.75
+                         else (1.0, 0.62, 0.28))
             else:
                 angle = self._rng.uniform(0.0, math.tau)
                 radius = self._rng.uniform(0.08, 0.24)
@@ -613,7 +649,9 @@ class GpuFxAdapter:
         p.line_flow = (self._elapsed * 0.85,
                        self._response("line_ripple") * guard * self._line_env,
                        _line_energy)
-        p.shock_color = _neon_color(0.12)
+        # [v2.43.49] V38 K: shockwave hue rotates per beat (was fixed 0.12).
+        p.shock_color = _neon_color(
+            (0.12 + int(snapshot.beat_index) * 0.137) % 1.0)
         if not active["bass_shockwave"]:
             self._shockwaves.clear()
         p.shock_waves = tuple(
@@ -667,8 +705,12 @@ class GpuFxAdapter:
             p.ring_radius = 0.20 + pulse * 0.16
             p.ring_inner = p.ring_radius * (0.72 + snapshot.high * 0.12)
             p.ring_opacity = min(0.95, (0.30 + pulse * 0.60) * ring_strength)
+            # [v2.43.49] V38 K: hue rotates slowly per beat (0.53 = cyan).
+            p.ring_hue = (0.53 + int(snapshot.beat_index) * 0.021) % 1.0
 
         p.scan_scroll = self._elapsed * (0.08 + snapshot.high * 0.20)
+        # [v2.43.49] V38 K: scanline hue cycles slowly (0.53 = cyan).
+        p.scan_hue = (0.53 + self._elapsed * 0.015) % 1.0
         if active["scanline"]:
             p.scan_opacity = min(
                 0.85, (0.26 + snapshot.high * 0.45)
@@ -696,19 +738,20 @@ class GpuFxAdapter:
             p.smoke_time = self._elapsed
 
         # [v2.43.46] V32 #2: the fifteen new effects.
-        if active["kaleidoscope"]:
-            p.kaleido_amt = _clamp(context.scaled_strength("kaleidoscope") / 2.0)
-            p.kaleido_seg = (4.0, 6.0, 8.0)[int(snapshot.beat_index) % 3] \
-                if snapshot.playing else (4.0, 6.0, 8.0)[int(self._elapsed) % 3]
-            p.kaleido_phase = self._elapsed * 0.6 + snapshot.beat_index * 0.35
+        # [v2.43.49] V38 D: kaleidoscope block removed with the effect.
         if active["liquid_metal"]:
             p.metal_amt = self._response("liquid_metal") * guard
             p.metal_phase = self._elapsed
         if active["pixel_sort"]:
-            p.psort_amt = self._response("pixel_sort") * (0.35 + 0.65 * self._kick_env)
+            # [v2.43.49] V38 E: stronger amount for the coarse bands.
+            p.psort_amt = min(
+                1.4, self._response("pixel_sort")
+                * (0.5 + 0.9 * self._kick_env))
             p.psort_threshold = 0.45 + 0.15 * math.sin(self._elapsed * 1.7)
         if active["color_liquid"]:
-            p.colorliq_amt = self._response("color_liquid") * guard
+            # [v2.43.49] V38 F: visibly stronger liquid warp/tint.
+            p.colorliq_amt = min(
+                1.3, self._response("color_liquid") * guard * 1.35)
             p.colorliq_phase = self._elapsed
         if active["beat_shock"]:
             p.dirshock_amt = self._kick_env
@@ -751,22 +794,22 @@ class GpuFxAdapter:
             levels = (list(self._spectrum_levels) + [0.0] * 24)[:24]
             p.aring = tuple(tuple(levels[i * 4:i * 4 + 4]) for i in range(6))
             p.aring_color = _neon_color((self._elapsed * 0.09) % 1.0)
-        if active["time_stop"]:
-            if not hasattr(self, "_tstop_until"):
-                self._tstop_until = -10.0
-                self._tstop_start = -1.0
-            drop_now = strengths.get(MusicEventKind.DROP, 0.0) > 0.3
-            if drop_now and self._elapsed - self._tstop_until > 6.0:
-                self._tstop_start = self._elapsed
-                self._tstop_until = self._elapsed + min(2.0, 60.0 / max(60.0, snapshot.bpm))
-            if self._elapsed < self._tstop_until:
-                held = self._elapsed - self._tstop_start
-                p.tstop_op = min(0.9, self._response("time_stop") * (1.0 - held / 2.0))
-                p.tstop_ring = 0.15 + held * 0.5
-            else:
-                p.tstop_op = 0.0
+        # [v2.43.49] V38 I: ring contracts fast at the stop instant,
+        # holds, then releases; desaturation veil while held.
+        if active["time_stop"] and getattr(self, "_tstop_held", None) is not None:
+            held = self._tstop_held
+            dur = max(0.1, getattr(self, "_tstop_dur", 1.0))
+            fade_in = min(1.0, held / 0.15)
+            fade_out = max(0.0, min(1.0, (dur - held) / 0.25))
+            env = self._response("time_stop") * min(fade_in, fade_out)
+            p.tstop_op = min(0.9, env)
+            p.tstop_desat = min(1.0, env)
+            contract = min(1.0, held / 0.2)
+            p.tstop_ring = 0.55 - 0.37 * contract \
+                + 0.008 * math.sin(held * 6.0) * contract
         if active["motion_echo"]:
-            p.echo_op = min(0.9, self._response("motion_echo") * guard * 0.75)
+            # [v2.43.49] V38 G: normal-alpha ghost mix (see ECHO_FRAG).
+            p.echo_op = min(0.7, self._response("motion_echo") * guard * 0.55)
             # [v2.43.46] G5: do not wipe the trail every beat. The history
             # resets only on a DROP, with a 1.6 s cooldown.
             drop_event = strengths.get(MusicEventKind.DROP, 0.0) > 0.3
@@ -787,13 +830,15 @@ class GpuFxAdapter:
         """
         out = []
         alive = []
+        # [v2.43.49] V38 I: while time is stopped particles hang frozen.
+        step = 0.0 if getattr(self, "_frozen", False) else dt
         for particle in self._particles:
             key = {"burst": "particle_burst", "ambient": "particles",
                    "confetti": "confetti", "spark": "spark_shower"}.get(
                        particle[0], "particles")
             if not active[key]:
                 continue
-            particle[1] += dt
+            particle[1] += step
             progress = particle[1] / particle[2]
             if progress >= 1.0:
                 continue
@@ -804,6 +849,11 @@ class GpuFxAdapter:
                  + 0.5 * particle[7] * age * age)
             alpha = _clamp((1.0 - progress) ** 1.3 * particle[8]
                            * self._response(key) * guard)
+            if particle[0] == "spark":
+                # [v2.43.49] V38 J: hard twinkle, unlike the soft drift.
+                tw = 0.55 + 0.45 * math.sin(
+                    age * 43.0 + particle[3] * 12.9898 + particle[4] * 78.233)
+                alpha = _clamp(alpha * max(0.12, tw))
             color = particle[10]
             out.append((x, y, particle[9],
                         color[0], color[1], color[2], alpha))

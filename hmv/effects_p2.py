@@ -47,20 +47,48 @@ def _aura_pixmap(source: QPixmap, color: QColor) -> QPixmap:
     return QPixmap.fromImage(aura)
 
 
-def _smoke_sprite(size: int = 64) -> QPixmap:
-    """[v2.43.46] V31 #6: soft round smoke puff for the CPU path."""
-    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+def _smoke_sprite(size: int = 112) -> QPixmap:
+    """[v2.43.49] V38 A: lobed smoke puff for the CPU path.
+
+    The V31 sprite was one smooth radial gradient - it read as a soft
+    flash, not smoke. This sprite sums ~18 offset gaussian lobes with a
+    radial falloff, so the alpha has internal density variation and an
+    irregular, billowing silhouette. Rotated/scaled instances vary it.
+    """
+    import random as _random
+
+    rng = _random.Random(0x5A17E)
+    lobes = []
+    for _ in range(18):
+        ang = rng.uniform(0.0, math.tau)
+        dist = rng.uniform(0.0, 0.30) * size
+        lobes.append((size * 0.5 + math.cos(ang) * dist,
+                      size * 0.5 + math.sin(ang) * dist,
+                      rng.uniform(0.16, 0.34) * size,
+                      rng.uniform(0.5, 1.0)))
+    image = QImage(size, size, QImage.Format.Format_ARGB32)
     image.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    gradient = QRadialGradient(size / 2.0, size / 2.0, size / 2.0)
-    gradient.setColorAt(0.0, QColor(236, 243, 255, 200))
-    gradient.setColorAt(0.45, QColor(200, 214, 235, 90))
-    gradient.setColorAt(1.0, QColor(180, 200, 230, 0))
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QBrush(gradient))
-    painter.drawEllipse(QRectF(0, 0, size, size))
-    painter.end()
+    centre = size * 0.5
+    for y in range(size):
+        vy = (y - centre) / centre
+        for x in range(size):
+            vx = (x - centre) / centre
+            fall = max(0.0, 1.0 - (vx * vx + vy * vy))
+            if fall <= 0.0:
+                continue
+            dens = 0.0
+            for lx, ly, lr, lw in lobes:
+                dx = (x - lx) / lr
+                dy = (y - ly) / lr
+                dens += lw * math.exp(-(dx * dx + dy * dy))
+            dens /= 4.5
+            alpha = int(215 * (min(1.0, dens) ** 1.35) * (fall ** 0.55))
+            if alpha <= 2:
+                continue
+            shade = 0.86 + 0.14 * (1.0 - y / max(1.0, size))
+            image.setPixelColor(x, y, QColor(int(208 * shade),
+                                             int(214 * shade),
+                                             int(228 * shade), alpha))
     return QPixmap.fromImage(image)
 
 
@@ -245,15 +273,21 @@ class P2EffectRenderer:
         self._arc_glow.setPen(QPen(QColor(90, 235, 255, 60), max(4.8, short * 0.0222)))
         self._vortex.setPen(QPen(QColor(177, 74, 255), max(1.3, short * 0.0056)))
 
-    def _ensure_scanline_pattern(self, pitch: float, kick: float = 0.0, seed: float = 0.0) -> None:
+    def _ensure_scanline_pattern(self, pitch: float, kick: float = 0.0,
+                                 seed: float = 0.0, hue: float = 0.53) -> None:
         # [v2.43.46] V31 #3: while a kick is decaying, rebuild a jittered
         # tile (per-row horizontal offset, random dropout, noise grains);
         # otherwise use the static tile.
+        # [v2.43.49] V38 K: the tile colour cycles slowly with hue.
+        hue_bucket = int(hue * 48.0) % 48
         if (abs(pitch - self._scanline_pitch) < 0.01
-                and abs(kick - self._scanline_kick) < 0.02):
+                and abs(kick - self._scanline_kick) < 0.02
+                and hue_bucket == getattr(self, "_scanline_hue_bucket", -1)):
             return
         self._scanline_pitch = pitch
         self._scanline_kick = kick
+        self._scanline_hue_bucket = hue_bucket
+        base_color = QColor.fromHsvF(hue_bucket / 48.0, 0.85, 1.0)
         tile_h = max(2, int(round(pitch)))
         line_h = max(1, int(round(pitch * 0.46)))
         rows = 64 if kick <= 0.02 else 6
@@ -273,7 +307,8 @@ class P2EffectRenderer:
                 offset = int((rng.random() - 0.5) * 14.0 * kick)
                 width = max(8, int(64 * (1.0 - 0.45 * kick * rng.random())))
             painter.fillRect(offset, y + tile_h - line_h, width, line_h,
-                             QColor(38, 220, 255, 80))
+                             QColor(base_color.red(), base_color.green(),
+                                    base_color.blue(), 80))
         if kick > 0.02:
             for _ in range(int(36 * kick)):
                 painter.fillRect(rng.randrange(64), rng.randrange(tile_h * rows),
@@ -290,7 +325,9 @@ class P2EffectRenderer:
         short = max(1.0, min(self._rect.width(), self._rect.height()))
         pitch = max(3.0, short * 0.006)
         kick = min(1.0, self._scan_kick_energy)
-        self._ensure_scanline_pattern(pitch, kick, self._elapsed)
+        # [v2.43.49] V38 K: slow hue cycle, same rate/base as the GPU path.
+        _shue = (0.53 + self._elapsed * 0.015) % 1.0
+        self._ensure_scanline_pattern(pitch, kick, self._elapsed, _shue)
         speed = self._rect.height() * (0.08 + context.snapshot.high * 0.20)
         offset = (self._elapsed * speed) % pitch
         brush = self._scanline_item.brush()
@@ -379,6 +416,13 @@ class P2EffectRenderer:
         self._ring_inner.setVisible(visible)
         if not visible:
             return
+        # [v2.43.49] V38 K: ring hues rotate slowly per beat (0.53 = cyan).
+        _hue = (0.53 + int(context.snapshot.beat_index) * 0.021) % 1.0
+        _short = max(1.0, min(self._rect.width(), self._rect.height()))
+        self._ring.setPen(QPen(QColor.fromHsvF(_hue, 0.85, 1.0),
+                               max(1.6, _short * 0.006)))
+        self._ring_inner.setPen(QPen(QColor.fromHsvF((_hue + 0.5) % 1.0, 0.85, 1.0),
+                                     max(1.2, _short * 0.004)))
         pulse = max(context.snapshot.beat, context.snapshot.drop_intensity)
         radius = min(self._rect.width(), self._rect.height()) * (0.20 + pulse * 0.16)
         self._ring.setRect(QRectF(self._rect.center().x() - radius,
@@ -399,6 +443,14 @@ class P2EffectRenderer:
         self._arc_glow.setVisible(visible)
         if not visible:
             return
+        # [v2.43.49] V38 K: arc drifts between blue-white and violet.
+        _ahue = (0.53 + 0.10 * math.sin(self._elapsed * 0.8)
+                 + self._arc_energy * 0.05) % 1.0
+        _acol = QColor.fromHsvF(_ahue, 0.72, 1.0)
+        _short2 = max(1.0, min(self._rect.width(), self._rect.height()))
+        self._arc.setPen(QPen(_acol, max(1.4, _short2 * 0.0074)))
+        _gcol = QColor(_acol.red(), _acol.green(), _acol.blue(), 90)
+        self._arc_glow.setPen(QPen(_gcol, max(3.0, _short2 * 0.0222)))
         if self._arc_energy > 0.02:
             path = QPainterPath()
             points = 18
@@ -551,55 +603,73 @@ class P2EffectRenderer:
         amount = min(1.5, strength)
         w = max(1.0, self._rect.width()); h = max(1.0, self._rect.height())
         import random as _random
+        # [v2.43.49] V38 A: denser, larger, longer-lived puffs with sway
+        # and rotation; peak opacity raised so the smoke body is visible
+        # (was a faint 0.10 flash-like veil).
         if kick_event and mode in ("burst", "both"):
-            count = int(3 + 5 * min(1.0, amount))
+            count = int(5 + 7 * min(1.0, amount))
             for _ in range(count):
                 if len(self._smoke_particles) >= len(self._smoke_items):
                     break
                 self._smoke_particles.append({
                     "x": _random.random() * w,
-                    "y": h * (0.92 + 0.06 * _random.random()),
-                    "vx": (_random.random() - 0.5) * 0.10 * w,
-                    "vy": (0.16 + 0.22 * _random.random()) * h,
+                    "y": h * (0.94 + 0.06 * _random.random()),
+                    "vx": (_random.random() - 0.5) * 0.08 * w,
+                    "vy": (0.22 + 0.30 * _random.random()) * h,
                     "age": 0.0,
-                    "life": 1.1 + 0.9 * _random.random(),
-                    "size": 0.10 + 0.08 * _random.random(),
-                    "grow": 0.20 + 0.16 * _random.random(),
-                    "peak": 0.10 * min(1.0, amount),
+                    "life": 1.4 + 1.0 * _random.random(),
+                    "size": 0.16 + 0.14 * _random.random(),
+                    "grow": 0.35 + 0.25 * _random.random(),
+                    "peak": 0.30 * min(1.0, amount),
+                    "seed": _random.random() * 20.0,
+                    "rot": _random.uniform(0.0, 360.0),
+                    "rot_speed": _random.uniform(-9.0, 9.0),
                     "drift": False,
                 })
         for particle in self._smoke_particles:
             particle["age"] += dt
             if not particle["drift"]:
-                particle["x"] += particle["vx"] * dt
+                particle["x"] += particle["vx"] * dt \
+                    + math.sin(particle["age"] * 2.0 + particle["seed"]) * w * 0.018 * dt
                 particle["y"] -= particle["vy"] * dt
         self._smoke_particles = [p for p in self._smoke_particles
                                  if p["age"] < p["life"]]
         drift = [p for p in self._smoke_particles if p["drift"]]
-        while mode in ("drift", "both") and len(drift) < 5:
+        while mode in ("drift", "both") and len(drift) < 6:
             index = len(drift)
             drift.append({
                 "x": w * (0.15 + 0.7 * ((index * 0.37 + self._elapsed * 0.03) % 1.0)),
                 "y": h * (0.15 + 0.7 * ((index * 0.53 + self._elapsed * 0.02) % 1.0)),
                 "vx": 0.0, "vy": 0.0, "age": 0.0, "life": 1e9,
-                "size": 0.28 + 0.10 * index, "grow": 0.0,
-                "peak": 0.05 * min(1.0, amount), "drift": True,
+                "size": 0.40 + 0.10 * index, "grow": 0.0,
+                "peak": 0.16 * min(1.0, amount),
+                "seed": index * 2.7, "rot": index * 47.0,
+                "rot_speed": 3.0 if index % 2 else -2.5,
+                "drift": True,
             })
         self._smoke_particles = [p for p in self._smoke_particles if not p["drift"]]
         if mode in ("drift", "both"):
             self._smoke_particles += drift
         for item, particle in zip(self._smoke_items, self._smoke_particles):
             progress = min(1.0, particle["age"] / max(0.001, particle["life"]))
-            fade = 1.0 - progress if not particle["drift"] else 1.0
+            if particle["drift"]:
+                fade = 1.0
+            else:
+                # [v2.43.49] quick 30ms fade-in (a full-life sine made
+                # the spawn frame nearly invisible), quadratic fade-out.
+                fade_in = min(1.0, particle["age"] / 0.03)
+                fade = fade_in * (1.0 - progress * progress)
             size = (particle["size"] + particle["grow"] * progress) * min(w, h)
             if particle["drift"]:
-                x = particle["x"] + math.sin(self._elapsed * 0.10 + particle["size"]) * w * 0.06
-                y = particle["y"] + math.cos(self._elapsed * 0.08 + particle["size"]) * h * 0.05
+                x = particle["x"] + math.sin(self._elapsed * 0.10 + particle["seed"]) * w * 0.06
+                y = particle["y"] + math.cos(self._elapsed * 0.08 + particle["seed"]) * h * 0.05
             else:
                 x, y = particle["x"], particle["y"]
             item.setPos(self._rect.left() + x - size / 2.0,
                         self._rect.top() + y - size / 2.0)
             item.setScale(size / max(1.0, float(self._smoke_sprite.width())))
+            item.setRotation(particle.get("rot", 0.0)
+                             + self._elapsed * particle.get("rot_speed", 0.0))
             item.setOpacity(max(0.0, particle["peak"] * fade))
             item.show()
         for item in self._smoke_items[len(self._smoke_particles):]:

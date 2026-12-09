@@ -2,7 +2,7 @@
 
 Runs only when a real OpenGL context can be created (not offscreen):
 skips with a reason otherwise. Checks that every shader program links
-with an empty gl_error, then renders each of the 40 effects through the
+with an empty gl_error, then renders each of the 39 effects through the
 actual GPU pipeline and measures the readback difference per effect.
 
 The window is a frameless tool window with WA_ShowWithoutActivating so
@@ -45,6 +45,17 @@ def _photo() -> QImage:
     painter.fillRect(image.rect(), QColor(60, 70, 90))
     painter.fillRect(20, 20, 120, 90, QColor(200, 120, 60))
     painter.fillRect(150, 60, 140, 100, QColor(60, 140, 200))
+    painter.end()
+    return image
+
+
+def _photo_alt() -> QImage:
+    """[v2.43.49] V38 G: a clearly different second image (echo ghost source)."""
+    image = QImage(SIZE[0], 180, QImage.Format.Format_ARGB32_Premultiplied)
+    painter = QPainter(image)
+    painter.fillRect(image.rect(), QColor(190, 170, 60))
+    painter.fillRect(20, 20, 120, 90, QColor(40, 60, 200))
+    painter.fillRect(150, 60, 140, 100, QColor(60, 200, 120))
     painter.end()
     return image
 
@@ -95,28 +106,37 @@ def _changed(before: QImage, after: QImage, threshold: int = 6) -> int:
 @unittest.skipIf(os.environ.get("QT_QPA_PLATFORM") == "offscreen",
                  "offscreen: real OpenGL readback unavailable")
 class RealGlReadbackTests(unittest.TestCase):
+    # [v2.43.49] V38 Q: a FRESH view per test. The class-shared view let
+    # the previous test's FBO residue (motion_echo history / bloom
+    # ping-pong state from test_all_39_effects) leak into the silence
+    # baseline, making test_line_ripple_fades_in_silence unstable
+    # (ratio 0.0018 alone vs 0.074 after the full-effect test on the
+    # author's xcb/llvmpipe stack). Per-test isolation cuts that coupling.
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
-        cls.view = ShaderEffectView()
-        cls.view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        cls.view.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
-        cls.view.resize(*SIZE)
-        cls.view.move(40, 40)
-        cls.view.set_image(_photo())
-        cls.view.show()
-        cls.app.processEvents()
-        for _ in range(3):
-            cls.app.processEvents()
-            cls.view.grabFramebuffer()
-        if not cls.view.gl_ready:
-            cls.view.close()
-            raise unittest.SkipTest(
-                "real OpenGL context unavailable: " + (cls.view.gl_error or "gl_ready False"))
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.view.close()
+    def setUp(self):
+        self.view = ShaderEffectView()
+        self.view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.view.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self.view.resize(*SIZE)
+        self.view.move(40, 40)
+        self.view.set_image(_photo())
+        self.view.show()
+        self.app.processEvents()
+        for _ in range(3):
+            self.app.processEvents()
+            self.view.grabFramebuffer()
+        if not self.view.gl_ready:
+            self.view.close()
+            raise unittest.SkipTest(
+                "real OpenGL context unavailable: " + (self.view.gl_error or "gl_ready False"))
+
+    def tearDown(self):
+        self.view.close()
+        self.view.deleteLater()
+        self.app.processEvents()
 
     def test_shaders_compile_without_errors(self):
         self.assertTrue(self.view.gl_ready)
@@ -127,7 +147,7 @@ class RealGlReadbackTests(unittest.TestCase):
         for name in ("displace", "extract", "blur", "composite", "echo", "particles"):
             self.assertIn(name, self.view._programs)
 
-    def test_all_40_effects_produce_gpu_readback_difference(self):
+    def test_all_39_effects_produce_gpu_readback_difference(self):
         adapter = GpuFxAdapter()
         events = (
             MusicEvent(MusicEventKind.KICK, strength=1.0),
@@ -143,6 +163,33 @@ class RealGlReadbackTests(unittest.TestCase):
             baseline = self.view.grabFramebuffer()
         results = {}
         for key in (spec.key for spec in EFFECT_SPECS):
+            if key == "motion_echo":
+                # [v2.43.49] V38 G: the echo ghost is the PREVIOUS image
+                # fading out - identical consecutive frames show no
+                # difference by design. Measure across an image switch:
+                # no-echo baseline of image B vs echo frames after A->B.
+                self.view.set_image(_photo_alt())
+                adapter.reset()
+                for frame in range(2):
+                    params = adapter.update(_context((), 6), (), 16)
+                    self.view.set_frame_params(params)
+                    baseline_b = self.view.grabFramebuffer()
+                adapter.reset()
+                self.view.set_image(_photo())
+                for frame in range(3):
+                    params = adapter.update(
+                        _context((key,), 6), events if frame == 0 else (), 16)
+                    self.view.set_frame_params(params)
+                    self.view.grabFramebuffer()
+                self.view.set_image(_photo_alt())
+                for frame in range(3):
+                    params = adapter.update(
+                        _context((key,), 7), events if frame == 0 else (), 16)
+                    self.view.set_frame_params(params)
+                    frame_image = self.view.grabFramebuffer()
+                self.view.set_image(_photo())
+                results[key] = _changed(baseline_b, frame_image)
+                continue
             adapter.reset()
             for frame in range(4):
                 params = adapter.update(
@@ -152,7 +199,7 @@ class RealGlReadbackTests(unittest.TestCase):
                 frame_image = self.view.grabFramebuffer()
             results[key] = _changed(baseline, frame_image)
         print(f"\n[GL readback changed px per effect] {results}")
-        self.assertEqual(len(results), 40)
+        self.assertEqual(len(results), 39)   # [v2.43.49] V38 D: kaleidoscope removed
         for key, count in results.items():
             self.assertGreater(count, 20, f"{key}: {count}")
 
@@ -162,7 +209,7 @@ class RealGlReadbackTests(unittest.TestCase):
         # be under 5% of the loud average.
         adapter = GpuFxAdapter()
         adapter.reset()
-        for _ in range(2):
+        for _ in range(3):
             params = adapter.update(_context((), 6), (), 16)
             self.view.set_frame_params(params)
             baseline = self.view.grabFramebuffer()

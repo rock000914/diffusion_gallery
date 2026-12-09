@@ -361,7 +361,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.48"
+APP_VERSION  = "v2.43.49"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -6939,6 +6939,7 @@ class FullViewer(QDialog):
         # 開いた時のウィンドウ状態を記録（全画面解除時に戻す）
         self._pre_fullscreen_maximized = False  # 全画面前が最大化だったか
         self._normal_size = None                # 通常ウィンドウサイズ（画像に合わせる）
+        self._pre_minimize_geometry = None      # [v2.43.49] V38 O: 復元位置の保存
         self._immersive_prev_mode = None        # 没入前の fit モード（解除時に復元）
         self._prefetch: dict = {}               # {path: _PixmapLoader} 隣接画像の先読み
         self._slideshow_overlay_cache: OrderedDict[tuple, QPixmap] = OrderedDict()
@@ -7178,6 +7179,19 @@ class FullViewer(QDialog):
         self._fx_next_btn = tbtn("▶")
         self._fx_name_lbl = QLabel("")
         self._fx_name_lbl.setStyleSheet(f"color:{PAL['fg1']};")
+        self._fx_name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # [v2.43.49] V38 M/N: effect dropdown (all effects) + fixed-width
+        # name display, so the prev/next buttons never shift position.
+        self._fx_combo = QComboBox()
+        for _fx_spec in EFFECT_SPECS:
+            self._fx_combo.addItem(_fx_spec.label, _fx_spec.key)
+        _fx_fm = self._fx_combo.fontMetrics()
+        _fx_max_w = max(_fx_fm.horizontalAdvance(_s.label)
+                        for _s in EFFECT_SPECS)
+        self._fx_combo.setFixedWidth(_fx_max_w + 44)
+        self._fx_name_lbl.setFixedWidth(
+            _fx_max_w + _fx_fm.horizontalAdvance("（解析中…）") + 10)
+        self._fx_combo.currentIndexChanged.connect(self._on_fx_combo_changed)
         self._fx_prev_btn.clicked.connect(lambda: self._cycle_fx_view(-1))
         self._fx_next_btn.clicked.connect(lambda: self._cycle_fx_view(1))
         self._sync_fx_view_controls()
@@ -7212,6 +7226,7 @@ class FullViewer(QDialog):
         # ── DEBUG: エフェクト鑑賞モード（削除予定）──
         tb.addWidget(self._fx_view_btn)
         tb.addWidget(self._fx_prev_btn)
+        tb.addWidget(self._fx_combo)
         tb.addWidget(self._fx_name_lbl)
         tb.addWidget(self._fx_next_btn)
         # ── DEBUG ここまで ──
@@ -7500,6 +7515,28 @@ class FullViewer(QDialog):
             self._fs_btn.setText(T("全画面"))
             self._hide_timer.stop()
             QTimer.singleShot(30, self._apply_view)
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        # [v2.43.49] V38 O: restoring from minimize must return to the
+        # exact pre-minimize screen/position. Windows/Qt taskbar-restore
+        # paths can otherwise land the window on the primary screen.
+        if e.type() != QEvent.Type.WindowStateChange:
+            return
+        if self.isMinimized():
+            self._pre_minimize_geometry = self.normalGeometry()
+        elif (self._pre_minimize_geometry is not None
+                and not self.isFullScreen()):
+            _geo = self._pre_minimize_geometry
+            self._pre_minimize_geometry = None
+            QTimer.singleShot(
+                0, lambda g=_geo: self._restore_pre_minimize_geometry(g))
+
+    def _restore_pre_minimize_geometry(self, geo):
+        if self.isMinimized() or self.isMaximized() or self.isFullScreen():
+            return
+        if self.geometry() != geo:
+            self.setGeometry(geo)
 
     def nativeEvent(self, event_type, message):
         if self._restoring_maximized:
@@ -8263,10 +8300,23 @@ class FullViewer(QDialog):
         self._fx_prev_btn.setVisible(visible)
         self._fx_next_btn.setVisible(visible)
         self._fx_name_lbl.setVisible(visible)
-        label = self._fx_view_label()
-        self._fx_name_lbl.setText(label)
-        self._fx_name_lbl.setMinimumWidth(
-            self._fx_name_lbl.fontMetrics().horizontalAdvance(label) + 8 if visible else 0)
+        self._fx_combo.setVisible(visible)
+        # [v2.43.49] V38 M: the dropdown follows button cycling.
+        if visible and self._fx_combo.currentIndex() != self._fx_view_index:
+            self._fx_combo.blockSignals(True)
+            self._fx_combo.setCurrentIndex(self._fx_view_index)
+            self._fx_combo.blockSignals(False)
+        # [v2.43.49] V38 N: name label width is fixed (set at creation);
+        # only the text changes, so neighbouring buttons never move.
+        self._fx_name_lbl.setText(self._fx_view_label())
+
+    def _on_fx_combo_changed(self, index):
+        if (not self._fx_view_mode or index < 0
+                or index == self._fx_view_index):
+            return
+        self._fx_view_index = index
+        self._sync_fx_view_controls()
+        self._sync_hmv_source_visibility()
 
     def _fx_view_analysis_pending(self):
         current = self._bgm_queue[self._bgm_idx] if self._bgm_queue else ""
@@ -13904,11 +13954,13 @@ class SettingsDialog(QDialog):
     def __init__(self, parent, cfg: dict, enabled_exts: list, loop_mode: str):
         super().__init__(parent)
         self.setWindowTitle(T("⚙ 環境設定"))
-        self.setMinimumSize(720, 480)
+        # [v2.43.49] V38 L: taller initial size so the main items are
+        # visible at a glance without scrolling the tabs.
+        self.setMinimumSize(720, 560)
         screen = self.screen() or QApplication.primaryScreen()
         sg = screen.availableGeometry()
         self.resize(max(720, min(1200, int(sg.width() * 0.75))),
-                    max(480, min(820, int(sg.height() * 0.80))))
+                    max(600, min(1040, int(sg.height() * 0.92))))
         self._cfg = dict(cfg)
         self._result_exts = list(enabled_exts)
         self._result_loop = loop_mode
@@ -17410,6 +17462,20 @@ class MainWindow(QMainWindow):
         """
         super().changeEvent(e)
         if e.type() == QEvent.Type.WindowStateChange:
+            # [v2.43.49] V38 O: keep the pre-minimize screen/position.
+            if self.isMinimized():
+                self._pre_minimize_geometry = self.normalGeometry()
+            elif (getattr(self, "_pre_minimize_geometry", None) is not None
+                    and not self.isFullScreen()):
+                _geo = self._pre_minimize_geometry
+                self._pre_minimize_geometry = None
+
+                def _apply_pre_minimize(g=_geo):
+                    if (not self.isMinimized() and not self.isMaximized()
+                            and self.geometry() != g):
+                        self.setGeometry(g)
+
+                QTimer.singleShot(0, _apply_pre_minimize)
             if not self.isMaximized():
                 # 復元直後はまだリサイズ中のため少し遅らせてから幅を確認
                 QTimer.singleShot(200, self._reread_panel_widths)

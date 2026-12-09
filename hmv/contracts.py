@@ -220,7 +220,7 @@ EFFECT_SPECS: tuple[EffectSpec, ...] = (
     EffectSpec("smoke", "ss_reactive_smoke", "スモーク", "p1", False),
     EffectSpec("moving_light", "ss_reactive_moving_light", "ムービングライト", "p2", False),
     EffectSpec("laser_curtain", "ss_reactive_laser_curtain", "レーザーカーテン", "p2", False),
-    EffectSpec("kaleidoscope", "ss_reactive_kaleidoscope", "万華鏡", "p2", False),
+    # [v2.43.49] V38 D: kaleidoscope removed (40 -> 39 effects).
     EffectSpec("flare_burst", "ss_reactive_flare_burst", "レンズフレアバースト", "p2", False),
     EffectSpec("liquid_metal", "ss_reactive_liquid_metal", "リキッドメタル", "p2", False),
     EffectSpec("pixel_sort", "ss_reactive_pixel_sort", "ピクセルソート", "p2", False),

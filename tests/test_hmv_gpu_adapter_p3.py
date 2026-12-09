@@ -47,7 +47,7 @@ class GpuFxAdapterPhase3Tests(unittest.TestCase):
 
     def test_phase3_keys_are_in_app_facing_set(self):
         # Phase 3B + V24: all 23 effects are app-facing GPU keys now.
-        self.assertEqual(len(GPU_EFFECT_KEYS), 40)   # [v2.43.46] V31+V32 final set
+        self.assertEqual(len(GPU_EFFECT_KEYS), 39)   # [v2.43.49] V38 D: kaleidoscope removed (40 -> 39)
         self.assertEqual(len(PHASE3_EFFECT_KEYS), 3)
         for key in PHASE3_EFFECT_KEYS:
             self.assertIn(key, GPU_EFFECT_KEYS)

@@ -29,7 +29,7 @@ ALL_KEYS = [s.key for s in EFFECT_SPECS]
 
 class RotationTests(unittest.TestCase):
     def test_count_is_23_with_spotlight(self):
-        self.assertEqual(len(EFFECT_SPECS), 40)   # [v2.43.46] V31+V32 final set
+        self.assertEqual(len(EFFECT_SPECS), 39)   # [v2.43.49] V38 D: kaleidoscope removed (40 -> 39)
         keys = [s.key for s in EFFECT_SPECS]
         self.assertIn("spotlight_laser", keys)
         self.assertEqual(len(keys), len(set(keys)))

@@ -35,7 +35,8 @@ from hmv.rotation import DjRotation, SECTION_POOLS
 W, H = 480, 360
 PRESENTATION = QRectF(40, 30, 400, 300)
 NEW_KEYS = (
-    "moving_light", "laser_curtain", "kaleidoscope", "flare_burst",
+    # [v2.43.49] V38 D: kaleidoscope removed from the final set (15 -> 14).
+    "moving_light", "laser_curtain", "flare_burst",
     "liquid_metal", "pixel_sort", "color_liquid", "motion_echo",
     "confetti", "spark_shower", "wireframe_space", "plasma_burst",
     "audio_ring", "time_stop", "beat_shock",
@@ -51,6 +52,17 @@ def _photo_pixmap() -> QPixmap:
             painter.fillRect(x, y, 8, 1, QColor(shade, shade // 2 + 40, min(255, shade + 40)))
     painter.fillRect(20, 15, 60, 45, QColor(200, 120, 60))
     painter.fillRect(90, 55, 50, 35, QColor(60, 140, 200))
+    painter.end()
+    return QPixmap.fromImage(image)
+
+
+def _photo_pixmap_alt() -> QPixmap:
+    """[v2.43.49] V38 G: a clearly different second image for echo tests."""
+    image = QImage(160, 100, QImage.Format.Format_ARGB32_Premultiplied)
+    painter = QPainter(image)
+    painter.fillRect(image.rect(), QColor(35, 40, 70))
+    painter.fillRect(10, 10, 60, 40, QColor(230, 190, 60))
+    painter.fillRect(90, 45, 55, 45, QColor(60, 200, 160))
     painter.end()
     return QPixmap.fromImage(image)
 
@@ -159,6 +171,26 @@ class NewEffectTests(_App):
                 MusicEvent(MusicEventKind.ONSET, strength=1.0),
                 MusicEvent(MusicEventKind.DROP, strength=1.0),
             )
+            if key == "motion_echo":
+                # [v2.43.49] V38 G: echo now shows the PREVIOUS image
+                # after a switch (full-size normal-alpha ghost), not a
+                # same-frame trail. Compare against the no-effect render
+                # of the NEW image: the ghost must be visible over it.
+                for frame in range(3):
+                    layer.update(_context((key,), _loud()), (), 16)
+                layer.set_source_pixmap(_photo_pixmap_alt(), PRESENTATION)
+                for frame in range(3):
+                    layer.update(_context((key,), _loud()), (), 16)
+                after = _render(scene)
+                scene2 = QGraphicsScene(0, 0, W, H)
+                layer2 = HmvEffectLayer(scene2)
+                layer2.set_source_pixmap(_photo_pixmap_alt(), PRESENTATION)
+                layer2.reset()
+                self.addCleanup(scene2.clear)
+                self.addCleanup(layer2.dispose)
+                layer2.update(_context((), _loud()), (), 16)
+                results[key] = _changed(_render(scene2), after)
+                continue
             for frame in range(6):
                 layer.update(_context((key,), _loud(beat_index=5 + frame // 2)),
                              events if frame == 0 else (), 16)
@@ -187,6 +219,148 @@ class NewEffectTests(_App):
         print(f"\n[V32 #2 GPU params set] {results}")
         for key, differs in results.items():
             self.assertTrue(differs, key)
+
+
+def _region_mean(image: QImage, x0: int, y0: int, x1: int, y1: int) -> float:
+    total = 0.0
+    count = 0
+    img = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    for y in range(max(0, y0), min(img.height(), y1)):
+        for x in range(max(0, x0), min(img.width(), x1)):
+            c = QColor(img.pixel(x, y))
+            total += (c.red() + c.green() + c.blue()) / 3.0
+            count += 1
+    return total / max(1, count)
+
+
+def _region_changed(first: QImage, second: QImage, x0: int, y0: int,
+                    x1: int, y1: int, threshold: int = 18) -> int:
+    a = first.convertToFormat(QImage.Format.Format_RGBA8888)
+    b = second.convertToFormat(QImage.Format.Format_RGBA8888)
+    count = 0
+    for y in range(max(0, y0), min(a.height(), y1)):
+        for x in range(max(0, x0), min(a.width(), x1)):
+            ca = QColor(a.pixel(x, y))
+            cb = QColor(b.pixel(x, y))
+            if (abs(ca.red() - cb.red()) + abs(ca.green() - cb.green())
+                    + abs(ca.blue() - cb.blue())) >= threshold:
+                count += 1
+    return count
+
+
+def _brightest(image: QImage, x0: int, y0: int, x1: int, y1: int):
+    img = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    best = (-1, 0, 0)
+    for y in range(max(0, y0), min(img.height(), y1)):
+        for x in range(max(0, x0), min(img.width(), x1)):
+            c = QColor(img.pixel(x, y))
+            lum = c.red() + c.green() + c.blue()
+            if lum > best[0]:
+                best = (lum, x, y)
+    return best[1], best[2]
+
+
+class V38EffectTests(_App):
+    def _layer(self, scene, pixmap=None):
+        layer = HmvEffectLayer(scene)
+        layer.set_source_pixmap(pixmap or _photo_pixmap(), PRESENTATION)
+        layer.reset()
+        self.addCleanup(scene.clear)
+        self.addCleanup(layer.dispose)
+        return layer
+
+    def test_spectrum_bars_reflection_and_silence(self):
+        # [v2.43.49] V38 Part 1: loud bars + floor reflection appear;
+        # in silence the bars and reflection are gone.
+        scene = QGraphicsScene(0, 0, W, H)
+        layer = self._layer(scene)
+        layer.update(_context((), _loud()), (), 16)
+        base = _render(scene)
+        for _ in range(8):
+            layer.update(_context(("spectrum",), _loud()), (), 16)
+        loud_img = _render(scene)
+        self.assertEqual(layer._spectrum_item.BAR_COUNT, 64)
+        loud_changed = _changed(base, loud_img)
+        # Reflection band: below the baseline inside the fitted rect
+        # (presentation 40,30,400x300; baseline at 70% -> y=240..320).
+        # The reflection is DARKENED colour, so over a bright photo the
+        # band mean can drop - count changed pixels in the band instead.
+        band_loud = _region_changed(base, loud_img, 60, 250, 420, 320)
+        refl_loud = _region_mean(loud_img, 60, 250, 420, 320)
+        quiet = AudioSnapshot(playing=True)
+        for _ in range(120):
+            layer.update(_context(("spectrum",), quiet), (), 16)
+        quiet_img = _render(scene)
+        band_quiet = _region_changed(base, quiet_img, 60, 250, 420, 320)
+        print(f"\n[V38 spectrum] changed={loud_changed} band_loud={band_loud} "
+              f"band_quiet={band_quiet} refl_loud_mean={refl_loud:.1f} "
+              f"levels_max={max(layer._spectrum_item.levels):.3f}")
+        self.assertGreater(loud_changed, 3000)
+        self.assertGreater(band_loud, 1500)
+        self.assertLess(band_quiet, 400)
+        self.assertLess(max(layer._spectrum_item.levels), 0.02)
+
+    def test_time_stop_freezes_then_resumes(self):
+        # [v2.43.49] V38 I: while held, the layer clock (line phase)
+        # stands still; after the hold it advances again.
+        scene = QGraphicsScene(0, 0, W, H)
+        layer = self._layer(scene)
+        ctx = _context(("line_ripple", "time_stop"), _loud())
+        layer.update(ctx, (), 16)
+        self.assertIsNotNone(getattr(layer, "_tstop_held", None))
+        phase1 = layer._line_ripple_item.phase
+        for _ in range(5):
+            layer.update(ctx, (), 16)
+        phase2 = layer._line_ripple_item.phase
+        self.assertEqual(phase1, phase2)          # frozen solid
+        self.assertIsNotNone(layer._tstop_held)
+        for _ in range(80):                        # outlast the hold
+            layer.update(ctx, (), 16)
+        self.assertGreater(layer._line_ripple_item.phase, phase2)
+        print(f"\n[V38 time_stop] frozen phase={phase2:.3f} resumed="
+              f"{layer._line_ripple_item.phase:.3f}")
+
+    def test_spark_shower_falls_warm(self):
+        # [v2.43.49] V38 J: sparks spawn in the top band moving DOWN
+        # with strong gravity and warm colours (vs ambient drift).
+        scene = QGraphicsScene(0, 0, W, H)
+        layer = self._layer(scene)
+        layer._spawn_particles(1.0, True, kind="spark")
+        sparks = [p for p in layer._particles if p.kind == "spark"]
+        self.assertTrue(sparks)
+        minimum = min(layer._fitted.width(), layer._fitted.height())
+        for p in sparks:
+            self.assertGreater(p.vy, minimum * 0.3)
+            self.assertGreater(p.gravity, minimum * 0.4)
+            self.assertLess(p.y, layer._fitted.top() + layer._fitted.height() * 0.35)
+            col = p.item._color
+            self.assertGreaterEqual(col.red(), 240)
+            self.assertLess(col.blue(), 210)
+        print(f"\n[V38 spark] count={len(sparks)} vy0={sparks[0].vy:.1f} "
+              f"g={sparks[0].gravity:.1f}")
+
+    def test_moving_light_fixture_stays_put(self):
+        # [v2.43.49] V38 B: the lamp head is fixed; only the beam moves.
+        dark = QImage(160, 100, QImage.Format.Format_ARGB32_Premultiplied)
+        painter = QPainter(dark)
+        painter.fillRect(dark.rect(), QColor(25, 28, 38))
+        painter.fillRect(120, 70, 35, 25, QColor(180, 180, 180))
+        painter.end()
+        scene = QGraphicsScene(0, 0, W, H)
+        layer = self._layer(scene, QPixmap.fromImage(dark))
+        for _ in range(30):
+            layer.update(_context(("moving_light",), _loud()), (), 16)
+        first = _render(scene)
+        for _ in range(60):
+            layer.update(_context(("moving_light",), _loud()), (), 16)
+        second = _render(scene)
+        x1, y1 = _brightest(first, 40, 30, 220, 150)
+        x2, y2 = _brightest(second, 40, 30, 220, 150)
+        moved = _changed(first, second)
+        print(f"\n[V38 moving_light] brightest ({x1},{y1})->({x2},{y2}) "
+              f"frame_diff={moved}")
+        self.assertLessEqual(abs(x1 - x2) + abs(y1 - y2), 12)
+        self.assertGreater(moved, 300)   # the beam itself swept
 
 
 class DjModeTests(unittest.TestCase):

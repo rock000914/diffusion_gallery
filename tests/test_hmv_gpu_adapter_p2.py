@@ -44,7 +44,7 @@ class GpuFxAdapterPhase2Tests(unittest.TestCase):
     def test_phase2_keys_are_in_app_facing_set(self):
         # Phase 2B integration: the Phase 2A graphic effects are now
         # accepted by the app path decision.
-        self.assertEqual(len(GPU_EFFECT_KEYS), 40)   # [v2.43.46] V31+V32 final set
+        self.assertEqual(len(GPU_EFFECT_KEYS), 39)   # [v2.43.49] V38 D: kaleidoscope removed (40 -> 39)
         self.assertEqual(len(PHASE2_EFFECT_KEYS), 8)
         for key in PHASE2_EFFECT_KEYS:
             self.assertIn(key, GPU_EFFECT_KEYS)

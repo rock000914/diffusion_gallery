@@ -114,6 +114,13 @@ class FxViewMode11Tests(unittest.TestCase):
     def test_manual_navigation_works_and_every_effect_is_isolated(self):
         self.viewer._fx_view_btn.setChecked(True)
         self.viewer._next()
+        # [v2.43.49] image load completion is async; pump until shown
+        # (same pattern as test_mode_freezes... above). Without this the
+        # assert races the loader when another fx test ran before it.
+        for _ in range(100):
+            self.app.processEvents()
+            if self.viewer._cur_path == self.paths[1]:
+                break
         self.assertEqual(self.viewer._cur_path, self.paths[1])
         for index, spec in enumerate(pv.EFFECT_SPECS):
             self.viewer._fx_view_index = index
@@ -129,6 +136,54 @@ class FxViewMode11Tests(unittest.TestCase):
         self.assertEqual(self.viewer._fx_view_index, 0)
         self.viewer._fx_prev_btn.click()
         self.assertEqual(self.viewer._fx_view_index, len(pv.EFFECT_SPECS) - 1)
+
+    def test_fx_combo_selects_effect_and_buttons_stay_in_sync(self):
+        # [v2.43.49] V38 M: dropdown over all effects, immediate switch,
+        # buttons remain and the dropdown follows button cycling.
+        self.viewer._fx_view_btn.setChecked(True)
+        combo = self.viewer._fx_combo
+        self.assertEqual(combo.count(), len(pv.EFFECT_SPECS))
+        self.assertTrue(combo.isVisible())
+        combo.setCurrentIndex(5)
+        self.app.processEvents()
+        self.assertEqual(self.viewer._fx_view_index, 5)
+        self.assertEqual(self.viewer._fx_view_effect_key(),
+                         pv.EFFECT_SPECS[5].key)
+        self.assertEqual(self.viewer._fx_name_lbl.text(),
+                         self.viewer._fx_view_label())
+        self.viewer._fx_next_btn.click()
+        self.assertEqual(self.viewer._fx_view_index, 6)
+        self.assertEqual(combo.currentIndex(), 6)
+        self.viewer._fx_prev_btn.click()
+        self.viewer._fx_prev_btn.click()
+        self.assertEqual(self.viewer._fx_view_index, 4)
+        self.assertEqual(combo.currentIndex(), 4)
+
+    def test_fx_name_label_and_combo_widths_are_fixed(self):
+        # [v2.43.49] V38 N: name/combo widths never change with the
+        # selected effect name, so neighbouring buttons do not move.
+        self.viewer._fx_view_btn.setChecked(True)
+        self.app.processEvents()
+        name_w = self.viewer._fx_name_lbl.width()
+        combo_w = self.viewer._fx_combo.width()
+        self.assertGreater(name_w, 0)
+        longest = max(range(len(pv.EFFECT_SPECS)),
+                      key=lambda i: len(pv.EFFECT_SPECS[i].label))
+        for index in (0, longest, len(pv.EFFECT_SPECS) - 1, 3):
+            self.viewer._fx_view_index = index
+            self.viewer._sync_fx_view_controls()
+            self.app.processEvents()
+            self.assertEqual(self.viewer._fx_name_lbl.width(), name_w)
+            self.assertEqual(self.viewer._fx_combo.width(), combo_w)
+
+    def test_settings_dialog_initial_height(self):
+        # [v2.43.49] V38 L: taller initial size (was capped at 480/820).
+        dialog = pv.SettingsDialog(self.parent, self.config, [".png"], "loop")
+        try:
+            self.assertGreaterEqual(dialog.height(), 600)
+            self.assertGreaterEqual(dialog.width(), 720)
+        finally:
+            dialog.close()
 
     def test_pool_row_visibility_preserves_checks(self):
         self.config.update({"ss_anim_type": "fade", "ss_anim_pool": ["slide_lr"]})
