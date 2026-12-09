@@ -364,7 +364,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.50"
+APP_VERSION  = "v2.43.51"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -1540,14 +1540,15 @@ def _build_app_icon() -> QIcon:
 # ⚠ 削除禁止: キャッシュフォーマットバージョン管理（v1.86実装）
 # RAWX ヘッダーに bytesPerLine を追加したため旧キャッシュは破損画像になる。
 # バージョンスタンプが変わっていれば既存キャッシュを自動削除する。
-_CACHE_FORMAT_VERSION = "2"  # フォーマット変更時にインクリメント
+_CACHE_FORMAT_VERSION = "3"  # フォーマット変更時にインクリメント ([v2.43.51] WebP化)
 _CACHE_VER_FILE = CACHE_DIR / ".fmt_version"
 try:
     if not _CACHE_VER_FILE.exists() or _CACHE_VER_FILE.read_text().strip() != _CACHE_FORMAT_VERSION:
         import shutil as _shutil
-        for _f in CACHE_DIR.glob("*.raw"):
-            try: _f.unlink()
-            except Exception: pass
+        for _pat in ("*.raw", "*.webp"):
+            for _f in CACHE_DIR.glob(_pat):
+                try: _f.unlink()
+                except Exception: pass
         _CACHE_VER_FILE.write_text(_CACHE_FORMAT_VERSION)
 except Exception:
     pass
@@ -3681,6 +3682,7 @@ def _extract_comfy_nodes(nodes: dict) -> dict | None:
                 if model:
                     break
     loras = []
+    lora_weights: dict = {}
     width = height = ""
     for node in nodes.values():
         if not isinstance(node, dict):
@@ -3691,6 +3693,12 @@ def _extract_comfy_nodes(nodes: dict) -> dict | None:
             name = _comfy_lora_name(inputs.get("lora_name"))
             if name and name not in loras:
                 loras.append(name)
+                # [v2.43.51] V41 #2.4: Comfy strength when present.
+                try:
+                    _w = float(inputs.get("strength_model"))
+                    lora_weights[name] = _w
+                except (TypeError, ValueError):
+                    pass
         if not width and inputs.get("width") and inputs.get("height"):
             width, height = inputs["width"], inputs["height"]
     if not model and not positive and not negative and not loras:
@@ -3711,7 +3719,8 @@ def _extract_comfy_nodes(nodes: dict) -> dict | None:
     if model:
         params.append(f"Model: {model}")
     return {"prompt": positive, "negative": negative, "param_line": ", ".join(params),
-            "model": model, "loras": loras, "steps": steps, "cfg": cfg,
+            "model": model, "loras": loras, "lora_weights": lora_weights,
+            "steps": steps, "cfg": cfg,
             "sampler": sampler_name, "seed": seed, "width": width, "height": height}
 
 
@@ -3797,6 +3806,7 @@ def _parse_comfy_metadata(raw: str) -> dict | None:
 
 def parse_meta(path: str) -> dict:
     r = {"prompt": "", "negative": "", "param_line": "", "model": "", "loras": [],
+         "lora_weights": {},
          "steps": "", "cfg": "", "sampler": "", "seed": "",
          "width": "", "height": "", "date": "", "raw": "", "mtime": 0, "fsize": 0}
 
@@ -3901,12 +3911,25 @@ def parse_meta(path: str) -> dict:
             [n for n, _ in _RE_LORA.findall(r["prompt"])] +
             [n for n, _ in _RE_LORA.findall(r["param_line"])]
         ))
+        # [v2.43.51] V41 #2.4: keep LoRA weights when the metadata has them.
+        _lora_weights: dict = {}
+        for _n, _w in (_RE_LORA.findall(r["prompt"])
+                       + _RE_LORA.findall(r["param_line"])):
+            _name = _n.strip()
+            if _name and _name not in _lora_weights and _w:
+                try:
+                    _lora_weights[_name] = float(_w)
+                except (TypeError, ValueError):
+                    pass
         if comfy:
             r["model"] = r["model"] or comfy["model"]
             r["loras"] = list(dict.fromkeys(r["loras"] + comfy["loras"]))
+            for _n, _w in (comfy.get("lora_weights") or {}).items():
+                _lora_weights.setdefault(_n, _w)
             for key in ("steps", "cfg", "sampler", "seed"):
                 if not r.get(key) and comfy.get(key):
                     r[key] = str(comfy[key])
+        r["lora_weights"] = _lora_weights
     except Exception as e:
         r["raw"] += f"{Te('␜n[パラメータ解析エラー: ')}{e}]"
     return r
@@ -4041,7 +4064,61 @@ def _fv_cache_key(path: str, rot: int, token: str | None = None) -> str:
 def _cache_key(path: str, size: int, token: str | None = None) -> Path:
     token = token or _file_cache_token(path, refresh=True)
     h = hashlib.md5(f"{path}:{size}:{token}".encode()).hexdigest()
-    return CACHE_DIR / f"{h}.raw"
+    # [v2.43.51] V41 #4: WebP (quality 80) is the primary on-disk format;
+    # the RAWX sibling is only written when WebP encode is unavailable.
+    return CACHE_DIR / f"{h}.webp"
+
+
+def _raw_cache_key(ck: Path) -> Path:
+    return ck.with_suffix(".raw")
+
+
+_WEBP_OK: bool | None = None
+
+
+def _webp_supported() -> bool:
+    """Pillow WebP エンコード可否（初回のみ実測してキャッシュ）。"""
+    global _WEBP_OK
+    if _WEBP_OK is None:
+        try:
+            import io as _io
+            buf = _io.BytesIO()
+            Image.new("RGB", (1, 1), (0, 0, 0)).save(
+                buf, format="WEBP", quality=80, method=4)
+            _WEBP_OK = len(buf.getvalue()) > 0
+        except Exception:
+            _WEBP_OK = False
+    return _WEBP_OK
+
+
+def _qimage_to_pil(qi: QImage):
+    fmt = (QImage.Format.Format_RGBA8888 if qi.hasAlphaChannel()
+           else QImage.Format.Format_RGB888)
+    src = qi.convertToFormat(fmt)
+    mode = "RGBA" if fmt == QImage.Format.Format_RGBA8888 else "RGB"
+    return Image.frombytes(mode, (src.width(), src.height()),
+                           bytes(src.constBits()))
+
+
+def _decode_webp_bytes(data: bytes):
+    """WebPバイト列をQImageへ。失敗時 None。
+
+    Qt's native WebP plugin is faster than the Pillow round-trip;
+    Pillow remains the fallback when the plugin is unavailable.
+    """
+    try:
+        img = QImage.fromData(data)
+        if not img.isNull():
+            return img
+    except Exception:
+        pass
+    try:
+        import io as _io
+        with Image.open(_io.BytesIO(data)) as pil:
+            pil.load()
+            return pil_to_qimage(pil.copy())
+    except Exception:
+        return None
 
 def load_thumb_image(path: str, size: int, pixel_ratio: float = 1.0) -> QImage | None:
     pixel_ratio = max(1.0, float(pixel_ratio))
@@ -4059,24 +4136,35 @@ def load_thumb_image(path: str, size: int, pixel_ratio: float = 1.0) -> QImage |
         return None
     ck = _cache_key(path, pixel_size, token)
     qi = None
+    # [v2.43.51] V41 #4: WebP first, RAWX sibling as legacy fallback.
     try:
-        with ck.open("rb") as cache:
-            raw = cache.read(11 + (pixel_size * 4 + 3) * pixel_size + 1)
-        if len(raw) >= 11 and raw[:4] == b"RAWX":
-            w = int.from_bytes(raw[4:6], "little")
-            h = int.from_bytes(raw[6:8], "little")
-            ch = raw[8]
-            bpl = int.from_bytes(raw[9:11], "little")
-            if (0 < w <= pixel_size and 0 < h <= pixel_size and ch in (3, 4)
-                    and w * ch <= bpl <= w * ch + 3 and len(raw) == 11 + bpl * h):
-                fmt = QImage.Format.Format_RGB888 if ch == 3 else QImage.Format.Format_RGBA8888
-                image = QImage(raw[11:], w, h, bpl, fmt).copy()
-                image.setDevicePixelRatio(pixel_ratio)
-                if not image.isNull():
-                    qi = image
-                    _record_load("thumb_disk", t0)
+        data = ck.read_bytes()
     except OSError:
-        pass
+        data = b""
+    if data:
+        image = _decode_webp_bytes(data)
+        if image is not None and not image.isNull():
+            qi = image
+            _record_load("thumb_disk", t0)
+    if qi is None:
+        try:
+            with _raw_cache_key(ck).open("rb") as cache:
+                raw = cache.read(11 + (pixel_size * 4 + 3) * pixel_size + 1)
+            if len(raw) >= 11 and raw[:4] == b"RAWX":
+                w = int.from_bytes(raw[4:6], "little")
+                h = int.from_bytes(raw[6:8], "little")
+                ch = raw[8]
+                bpl = int.from_bytes(raw[9:11], "little")
+                if (0 < w <= pixel_size and 0 < h <= pixel_size and ch in (3, 4)
+                        and w * ch <= bpl <= w * ch + 3 and len(raw) == 11 + bpl * h):
+                    fmt = QImage.Format.Format_RGB888 if ch == 3 else QImage.Format.Format_RGBA8888
+                    image = QImage(raw[11:], w, h, bpl, fmt).copy()
+                    image.setDevicePixelRatio(pixel_ratio)
+                    if not image.isNull():
+                        qi = image
+                        _record_load("thumb_disk", t0)
+        except OSError:
+            pass
 
     try:
         if qi is None:
@@ -4106,17 +4194,37 @@ def load_thumb_image(path: str, size: int, pixel_ratio: float = 1.0) -> QImage |
                 qi = qi.scaled(pixel_size, pixel_size, Qt.AspectRatioMode.KeepAspectRatio,
                                Qt.TransformationMode.SmoothTransformation)
 
-            ch = 4 if qi.hasAlphaChannel() else 3
-            header = (b"RAWX" + qi.width().to_bytes(2, "little")
-                      + qi.height().to_bytes(2, "little") + bytes([ch])
-                      + qi.bytesPerLine().to_bytes(2, "little"))
-            cache = QSaveFile(str(ck))
-            if cache.open(QIODevice.OpenModeFlag.WriteOnly):
-                payload = header + bytes(qi.constBits())
-                if cache.write(payload) == len(payload):
-                    cache.commit()
-                else:
-                    cache.cancelWriting()
+            # [v2.43.51] V41 #4: WebP (quality=80, method=4, alpha kept);
+            # RAWX fallback only when WebP encoding is unavailable.
+            written = False
+            if _webp_supported():
+                try:
+                    import io as _io
+                    buf = _io.BytesIO()
+                    _qimage_to_pil(qi).save(buf, format="WEBP",
+                                            quality=80, method=4)
+                    payload = buf.getvalue()
+                    cache = QSaveFile(str(ck))
+                    if cache.open(QIODevice.OpenModeFlag.WriteOnly):
+                        if cache.write(payload) == len(payload):
+                            cache.commit()
+                            written = True
+                        else:
+                            cache.cancelWriting()
+                except Exception:
+                    written = False
+            if not written:
+                ch = 4 if qi.hasAlphaChannel() else 3
+                header = (b"RAWX" + qi.width().to_bytes(2, "little")
+                          + qi.height().to_bytes(2, "little") + bytes([ch])
+                          + qi.bytesPerLine().to_bytes(2, "little"))
+                cache = QSaveFile(str(_raw_cache_key(ck)))
+                if cache.open(QIODevice.OpenModeFlag.WriteOnly):
+                    payload = header + bytes(qi.constBits())
+                    if cache.write(payload) == len(payload):
+                        cache.commit()
+                    else:
+                        cache.cancelWriting()
             _record_load("thumb_decode", t0)
 
         qi.setDevicePixelRatio(pixel_ratio)
@@ -4229,8 +4337,8 @@ def as_pixmap(value):
 def clear_cache():
     with _mem_lock:
         _mem.clear()
-    # 現行形式 *.raw と、v1.x 期の旧形式 *.pkl（2026-03-28 以降まったく書かれていない残骸）を一緒に消す
-    for pat in ("*.raw", "*.pkl"):
+    # 現行形式 *.webp（+フォールバック *.raw）と旧形式 *.pkl を一緒に消す
+    for pat in ("*.webp", "*.raw", "*.pkl"):
         for f in CACHE_DIR.glob(pat):
             try: f.unlink()
             except Exception: pass
@@ -4287,6 +4395,95 @@ def avg_hash(path: str, size: int = 8) -> int | None:
 
 def hamming(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
+
+
+def _ahash_bands(ah: int, threshold: int) -> list[tuple[int, int]]:
+    """[v2.43.51] V41 #1.1: split the 64-bit hash into (threshold+1)
+    contiguous bands. By the pigeonhole principle, any pair within the
+    Hamming threshold shares at least one identical band, so banding
+    guarantees candidate pairs are never missed at a byte boundary."""
+    bands = max(1, int(threshold) + 1)
+    out = []
+    for i in range(bands):
+        lo = i * 64 // bands
+        hi = (i + 1) * 64 // bands
+        width = hi - lo
+        out.append((i, (ah >> lo) & ((1 << width) - 1)))
+    return out
+
+
+def _dup_keep_path(paths, stats=None, meta=None) -> str:
+    """[v2.43.51] V41 #1.3: the keeper of a duplicate group - largest
+    file size, then highest resolution, then name order."""
+    stats = stats or {}
+    meta = meta or {}
+    best = None
+    best_key = None
+    for p in paths:
+        size = 0
+        try:
+            size = int(stats.get(p, (0, 0, 0))[2] or 0)
+        except Exception:
+            size = 0
+        if not size:
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                size = 0
+        pixels = 0
+        m = meta.get(p) or {}
+        try:
+            pixels = int(m.get("width", 0) or 0) * int(m.get("height", 0) or 0)
+        except Exception:
+            pixels = 0
+        if not pixels:
+            try:
+                with Image.open(p) as img:
+                    pixels = img.width * img.height
+            except Exception:
+                pixels = 0
+        key = (-size, -pixels, p)
+        if best_key is None or key < best_key:
+            best_key = key
+            best = p
+    return best or (sorted(paths)[0] if paths else "")
+
+
+def _dup_folder_fingerprint(folder: str, paths) -> tuple:
+    """[v2.43.51] V41 #1.6: result-cache identity beyond the file count
+    (folder + count + size/mtime sums catch same-count replacements)."""
+    total_size = 0
+    total_mtime_ns = 0
+    for p in paths:
+        try:
+            st = os.stat(p)
+            total_size += st.st_size
+            total_mtime_ns += st.st_mtime_ns
+        except OSError:
+            pass
+    return (folder or "", len(paths), total_size, total_mtime_ns)
+
+
+def _avg_hash_cached(path: str, meta_entry=None):
+    """[v2.43.51] V41 #1.4: avg_hash via the meta cache (keyed by file
+    size + mtime_ns identity); computes and stores on a miss."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    ent = meta_entry if meta_entry is not None else META.peek(path)
+    if ent:
+        ah = ent.get("ahash")
+        if (ah is not None and ent.get("ahash_size") == st.st_size
+                and ent.get("ahash_mtime_ns") == st.st_mtime_ns):
+            return int(ah)
+    ah = avg_hash(path)
+    if ah is not None:
+        try:
+            META.set_avg_hash(path, int(ah), st.st_size, st.st_mtime_ns)
+        except Exception:
+            pass
+    return ah
 
 def file_sha256(path: str, chunk_size: int = 1024 * 1024) -> str | None:
     try:
@@ -4627,6 +4824,18 @@ class MetaCache:
         LoRA分析ワーカー等が meta_snap を作成する際にはこれを使う。"""
         with self._lock:
             return dict(self._d)
+
+    def set_avg_hash(self, p: str, ah: int, size: int, mtime_ns: int) -> None:
+        """[v2.43.51] V41 #1.4: store a perceptual hash with the file
+        identity (size + mtime_ns) it was computed from."""
+        with self._lock:
+            ent = self._d.get(p)
+            if ent is None:
+                ent = {"mtime": mtime_ns / 1e9}
+                self._d[p] = ent
+            ent["ahash"] = int(ah)
+            ent["ahash_size"] = int(size)
+            ent["ahash_mtime_ns"] = int(mtime_ns)
 
     def has(self, p: str) -> bool:
         """キャッシュにエントリが存在するか確認する（I/O なし）。"""
@@ -5505,12 +5714,16 @@ class DuplicateDetectWorker(QThread):
             for digest, dup_paths in digest_map.items():
                 if len(dup_paths) < 2:
                     continue
-                dup_paths = sorted(dup_paths)
+                # [v2.43.51] V41 #1.3: keeper first (largest size, then
+                # resolution, then name), the rest name-sorted.
+                keep = _dup_keep_path(dup_paths, self._stats, self._meta)
+                dup_paths = [keep] + sorted(p for p in dup_paths if p != keep)
                 groups.append({
                     "id": gid,
                     "mode": T("完全一致"),
                     "label": digest[:12],
                     "paths": dup_paths,
+                    "keep": keep,
                 })
                 gid += 1
                 consumed.update(dup_paths)
@@ -5519,49 +5732,74 @@ class DuplicateDetectWorker(QThread):
 
         self.progress.emit(T("重複画像: 類似画像を検出中..."))
         remaining = [p for p in existing if p not in consumed]
-        buckets: dict[tuple[int, int, int], list[tuple[str, int]]] = {}
+        # [v2.43.51] V41 #1.1/#1.4/#1.2: cached avg_hash + banding
+        # (pigeonhole: pairs within threshold always share a band) +
+        # union-find connected components (chained similarities group).
+        hashes: dict[str, int] = {}
         for idx, p in enumerate(remaining, 1):
             if self._cancelled:
                 return
-            ah = avg_hash(p)
-            if ah is None:
-                continue
-            w, h = self._dims(p)
-            key = (max(1, w // 64), max(1, h // 64), ah >> 56)
-            buckets.setdefault(key, []).append((p, ah))
+            ah = _avg_hash_cached(p, self._meta.get(p))
+            if ah is not None:
+                hashes[p] = ah
             if idx % 300 == 0:
                 self.progress.emit(f"{Te('重複画像: 類似ハッシュ計算中... ')}{idx}/{len(remaining)}")
 
-        visited = set()
-        for items in buckets.values():
+        parent: dict[str, str] = {p: p for p in hashes}
+
+        def _find(x: str) -> str:
+            root = x
+            while parent[root] != root:
+                root = parent[root]
+            while parent[x] != root:
+                parent[x], x = root, parent[x]
+            return root
+
+        def _union(a: str, b: str) -> None:
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        band_index: dict[tuple[int, int], list[str]] = {}
+        for p, ah in hashes.items():
+            for band in _ahash_bands(ah, self._threshold):
+                band_index.setdefault(band, []).append(p)
+        compared: set[tuple[str, str]] = set()
+        for plist in band_index.values():
             if self._cancelled:
                 return
-            n = len(items)
-            if n < 2:
+            if len(plist) < 2:
                 continue
-            for i in range(n):
-                p, ah = items[i]
-                if p in visited:
-                    continue
-                grp = [p]
-                for j in range(i + 1, n):
-                    q, bh = items[j]
-                    if q in visited:
+            for i in range(len(plist)):
+                a = plist[i]
+                ha = hashes[a]
+                for j in range(i + 1, len(plist)):
+                    b = plist[j]
+                    key = (a, b) if a < b else (b, a)
+                    if key in compared:
                         continue
-                    if hamming(ah, bh) <= self._threshold:
-                        grp.append(q)
-                if len(grp) > 1:
-                    grp = sorted(grp)
-                    groups.append({
-                        "id": gid,
-                        "mode": T("類似"),
-                        "label": f"Δ<={self._threshold}",
-                        "paths": grp,
-                    })
-                    gid += 1
-                    visited.update(grp)
-                    summary["similar_groups"] += 1
-                    summary["duplicate_files"] += len(grp) - 1
+                    compared.add(key)
+                    if hamming(ha, hashes[b]) <= self._threshold:
+                        _union(a, b)
+
+        components: dict[str, list[str]] = {}
+        for p in hashes:
+            components.setdefault(_find(p), []).append(p)
+        for comp in components.values():
+            if len(comp) < 2:
+                continue
+            keep = _dup_keep_path(comp, self._stats, self._meta)
+            grp = [keep] + sorted(p for p in comp if p != keep)
+            groups.append({
+                "id": gid,
+                "mode": T("類似"),
+                "label": f"Δ<={self._threshold}",
+                "paths": grp,
+                "keep": keep,
+            })
+            gid += 1
+            summary["similar_groups"] += 1
+            summary["duplicate_files"] += len(grp) - 1
 
         groups.sort(key=lambda g: (g["mode"] != T("完全一致"), -len(g["paths"]), g["paths"][0].lower()))
         self.progress.emit(f"{Te('重複画像: ')}{len(groups)}{Te('グループを検出')}")
@@ -5572,7 +5810,7 @@ class SimilarFindWorker(QThread):
     progress = Signal(int, int, str)
     finished = Signal(list, str)
 
-    def __init__(self, base_path: str, paths: list[str], threshold: int = 8, parent=None):
+    def __init__(self, base_path: str, paths: list[str], threshold: int = 5, parent=None):
         super().__init__(parent)
         self._base = base_path
         self._paths = list(paths)
@@ -5583,7 +5821,7 @@ class SimilarFindWorker(QThread):
         self._cancelled = True
 
     def run(self):
-        base_h = avg_hash(self._base)
+        base_h = _avg_hash_cached(self._base)
         if base_h is None or self._cancelled:
             self.finished.emit([self._base], self._base)
             return
@@ -5594,7 +5832,7 @@ class SimilarFindWorker(QThread):
             if self._cancelled:
                 return
             if p != self._base:
-                h = avg_hash(p)
+                h = _avg_hash_cached(p)
                 if h is not None and hamming(base_h, h) <= self._threshold:
                     results.append(p)
             if idx % 200 == 0 or idx == total:
@@ -12330,11 +12568,174 @@ class FullViewer(QDialog):
 # ══════════════════════════════════════════════════════════════════════════════
 #  LoRA分析ウィンドウ
 # ══════════════════════════════════════════════════════════════════════════════
+def _lora_norm_key(name: str) -> str:
+    return name.lower().replace(" ", "").replace("_", "").replace("-", "")
+
+
+def _lora_ref_parse(entry) -> tuple[str, float | None]:
+    """Parse one metadata LoRA reference into (name, weight|None).
+
+    Handles plain names, ``<lora:name:weight>`` tags and dict entries.
+    """
+    if isinstance(entry, dict):
+        name = str(entry.get("name") or entry.get("lora_name") or "").strip()
+        w = entry.get("weight", entry.get("strength"))
+        try:
+            return name, (float(w) if w is not None else None)
+        except (TypeError, ValueError):
+            return name, None
+    s = str(entry).strip()
+    m = _RE_LORA_FULL.match(s)
+    if m:
+        name = m.group(1).strip()
+        wtxt = (m.group(2) or "").strip()
+        if wtxt:
+            try:
+                return name, float(wtxt)
+            except ValueError:
+                return name, None
+        return name, None
+    return s, None
+
+
+class _LoraAggregateCancelled(Exception):
+    pass
+
+
+def _lora_aggregate(lora_paths, meta_snap, lora_root: str = "", is_cancelled=None):
+    """[v2.43.51] V41 #2: path-keyed LoRA usage aggregation.
+
+    Returns (usage, unmatched):
+      usage: {fpath: {"count": int, "weight_sum": float, "weight_n": int,
+                      "last_date": str, "latest_img": str}}
+      unmatched: [(ref_display, count, last_date), ...] sorted by count desc
+
+    Matching rules (safe against false attribution):
+      1. subfolder-qualified references match by relative path suffix;
+      2. exact normalized-stem match (ambiguous same-stem files in
+         different folders stay unmatched rather than guessed);
+      3. partial (substring) match only when both names are >= 4 chars,
+         longest candidate stem wins; ties stay unmatched.
+    """
+    files = [str(p) for p in lora_paths]
+    root_norm = str(lora_root or "").replace("\\", "/").rstrip("/")
+    stems: dict[str, str] = {}
+    by_norm: dict[str, list[str]] = {}
+    rel_norm: dict[str, str] = {}
+    for fp in files:
+        stem = os.path.splitext(os.path.basename(fp))[0]
+        stems[fp] = stem
+        by_norm.setdefault(_lora_norm_key(stem), []).append(fp)
+        rel = fp.replace("\\", "/")
+        if root_norm and rel.lower().startswith(root_norm.lower() + "/"):
+            rel = rel[len(root_norm) + 1:]
+        rel_norm[fp] = rel.lower()
+
+    usage: dict[str, dict] = {
+        fp: {"count": 0, "weight_sum": 0.0, "weight_n": 0,
+             "last_date": "", "latest_img": ""}
+        for fp in files
+    }
+    unmatched: dict[str, list] = {}   # display -> [count, last_date]
+    match_cache: dict[str, str | None] = {}
+
+    def _match(ref_name: str):
+        if ref_name in match_cache:
+            return match_cache[ref_name]
+        result = None
+        ref_path = ref_name.replace("\\", "/").strip().lower()
+        # 1) subfolder-qualified exact path suffix (extension optional)
+        if "/" in ref_path:
+            hits = [fp for fp in files
+                    if rel_norm[fp] == ref_path
+                    or rel_norm[fp].endswith("/" + ref_path)
+                    or os.path.splitext(rel_norm[fp])[0] == ref_path
+                    or os.path.splitext(rel_norm[fp])[0].endswith("/" + ref_path)]
+            if len(hits) == 1:
+                result = hits[0]
+            match_cache[ref_name] = result
+            return result
+        ref_stem = ref_path.rsplit("/", 1)[-1]
+        ref_stem = os.path.splitext(ref_stem)[0]
+        rk = _lora_norm_key(ref_stem)
+        # 2) exact normalized stem (unique only)
+        exact = by_norm.get(rk) or []
+        if len(exact) == 1:
+            result = exact[0]
+        elif len(exact) > 1:
+            result = None          # ambiguous same-name files
+        # 3) partial, longest stem wins, both sides >= 4 chars
+        elif len(rk) >= 4:
+            best_len = -1
+            best: list[str] = []
+            for sn, fps in by_norm.items():
+                if is_cancelled is not None and is_cancelled():
+                    raise _LoraAggregateCancelled
+                if len(sn) < 4:
+                    continue
+                if rk in sn or sn in rk:
+                    if len(sn) > best_len:
+                        best_len = len(sn)
+                        best = list(fps)
+                    elif len(sn) == best_len:
+                        best.extend(fps)
+            if len(best) == 1:
+                result = best[0]
+        match_cache[ref_name] = result
+        return result
+
+    for img_path, m in (meta_snap or {}).items():
+        if is_cancelled is not None and is_cancelled():
+            return None, None
+        if not isinstance(m, dict):
+            continue
+        weights_map = m.get("lora_weights") or {}
+        date = str(m.get("date", "") or "")
+        for entry in m.get("loras", []) or []:
+            if is_cancelled is not None and is_cancelled():
+                return None, None
+            ref_name, weight = _lora_ref_parse(entry)
+            if not ref_name:
+                continue
+            if weight is None:
+                wv = weights_map.get(ref_name)
+                if wv is not None:
+                    try:
+                        weight = float(wv)
+                    except (TypeError, ValueError):
+                        weight = None
+            try:
+                matched = _match(ref_name)
+            except _LoraAggregateCancelled:
+                return None, None
+            if matched is None:
+                slot = unmatched.setdefault(ref_name, [0, ""])
+                slot[0] += 1
+                if date and date > slot[1]:
+                    slot[1] = date
+                continue
+            u = usage[matched]
+            u["count"] += 1
+            if weight is not None:
+                u["weight_sum"] += weight
+                u["weight_n"] += 1
+            if date and date > u["last_date"]:
+                u["last_date"] = date
+                u["latest_img"] = str(img_path)
+
+    unmatched_list = sorted(
+        ((name, cnt, ld) for name, (cnt, ld) in unmatched.items()),
+        key=lambda t: (-t[1], t[0].lower()))
+    return usage, unmatched_list
+
+
 class LoraTableModel(QAbstractTableModel):
-    """チェックボックス列(0) + サムネ列(1) + LoRA情報列(2〜7) の8列モデル。
+    """チェックボックス列(0) + サムネ列(1) + LoRA情報列(2〜9) の10列モデル。
     col 0: チェック  col 1: サムネ  col 2: LoRA名  col 3: 使用枚数
-    col 4: 使用率   col 5: 作成日  col 6: 最終使用日  col 7: ファイルパス
-    row タプル: (display, fpath, cnt, rate, ld, sn, cdate)
+    col 4: 使用率   col 5: 平均重み  col 6: サイズ
+    col 7: 作成日   col 8: 最終使用日  col 9: ファイルパス
+    row タプル: (display, fpath, cnt, rate, ld, sn, cdate, fsize, avg_weight, latest_img)
+    [v2.43.51] V41 #2.4/#2.6: 平均重み・サイズ列を追加。
     """
     THUMB_H   = 120
     COL_CHK   = 0
@@ -12342,15 +12743,17 @@ class LoraTableModel(QAbstractTableModel):
     COL_NAME  = 2
     COL_CNT   = 3
     COL_RATE  = 4
-    COL_CDATE = 5   # 作成日（ダウンロード日）
-    COL_DATE  = 6   # 最終使用日
-    COL_PATH  = 7
+    COL_WEIGHT = 5  # 平均重み（メタに重みが無い形式では "—"）
+    COL_SIZE  = 6   # ファイルサイズ
+    COL_CDATE = 7   # 作成日（ダウンロード日）
+    COL_DATE  = 8   # 最終使用日
+    COL_PATH  = 9
     # ソート方向
     SORT_ASC  = 1
     SORT_DESC = 2
-    # ソート可能列（数値で指定: COL_CNT=3, COL_RATE=4, COL_CDATE=5, COL_DATE=6）
-    _SORTABLE = {3, 4, 5, 6}
-    _BASE_COLS = ["", "", T("LoRA名"), T("使用枚数"), T("使用率"), T("作成日"), T("最終使用日"), T("ファイルパス")]
+    # ソート可能列（数値で指定: COL_CNT=3, COL_RATE=4, COL_CDATE=7, COL_DATE=8）
+    _SORTABLE = {3, 4, 5, 6, 7, 8}
+    _BASE_COLS = ["", "", T("LoRA名"), T("使用枚数"), T("使用率"), T("平均重み"), T("サイズ"), T("作成日"), T("最終使用日"), T("ファイルパス")]
 
     def __init__(self, data=None, parent=None):
         super().__init__(parent)
@@ -12404,6 +12807,11 @@ class LoraTableModel(QAbstractTableModel):
             if col == self.COL_NAME:  return display
             if col == self.COL_CNT:   return str(cnt)
             if col == self.COL_RATE:  return f"{rate:.1f}%"
+            if col == self.COL_WEIGHT:
+                avgw = row[8] if len(row) > 8 else None
+                return f"{avgw:.2f}" if avgw is not None else "—"
+            if col == self.COL_SIZE:
+                return human_file_size(row[7]) if len(row) > 7 else "—"
             if col == self.COL_CDATE: return cdate
             if col == self.COL_DATE:  return ld
             if col == self.COL_PATH:  return fpath
@@ -12481,6 +12889,10 @@ class LoraTableModel(QAbstractTableModel):
             self._data.sort(key=lambda r: r[2], reverse=rev)
         elif col == self.COL_RATE:
             self._data.sort(key=lambda r: r[3], reverse=rev)
+        elif col == self.COL_WEIGHT:
+            self._data.sort(key=lambda r: (r[8] if len(r) > 8 and r[8] is not None else -1.0), reverse=rev)
+        elif col == self.COL_SIZE:
+            self._data.sort(key=lambda r: (r[7] if len(r) > 7 else 0), reverse=rev)
         elif col == self.COL_CDATE:
             self._data.sort(key=lambda r: (r[6] if len(r) > 6 else ""), reverse=rev)
         elif col == self.COL_DATE:
@@ -12499,7 +12911,7 @@ class LoraTableModel(QAbstractTableModel):
 
 
 class LoraStatsWindow(QDialog):
-    _results_ready = Signal(list, int, int, int)  # (results, total_lora, total_imgs, generation)
+    _results_ready = Signal(list, int, int, int, list)  # (results, total_lora, total_imgs, generation, missing)
     _thumb_loaded  = Signal(str, object, int)      # (fpath, PIL.Image, generation) → UIで変換
 
     def __init__(self, parent, lora_folder: str):
@@ -12513,6 +12925,7 @@ class LoraStatsWindow(QDialog):
         )
         self._lora_folder = lora_folder
         self._all_data: list = []
+        self._missing_data: list = []   # [v2.43.51] V41 #2.5 不在LoRA一覧
         self._thumb_executor = None
         # [v2.05 FIX] T3: スレッド参照保持
         self._analysis_thread = None
@@ -12568,9 +12981,13 @@ class LoraStatsWindow(QDialog):
             f"background:#3a1a1a;color:{PAL['red']};border:1px solid {PAL['red']};"
             f"border-radius:4px;padding:2px 10px;")
         self._del_checked_btn.clicked.connect(self._delete_checked)
+        # [v2.43.51] V41 #2.6: checked-files total size next to delete.
+        self._checked_size_lbl = QLabel("")
+        self._checked_size_lbl.setStyleSheet(f"color:{PAL['fg2']};")
         fl.addWidget(self._search_edit); fl.addWidget(self._unused_cb); fl.addStretch()
         fl.addWidget(QLabel(T("※列ヘッダーをクリックでソート")))
-        fl.addWidget(self._check_all_cb); fl.addWidget(self._del_checked_btn)
+        fl.addWidget(self._check_all_cb); fl.addWidget(self._checked_size_lbl)
+        fl.addWidget(self._del_checked_btn)
         root.addWidget(fbar)
 
         # ── テーブル ──────────────────────────────────────────────────────
@@ -12609,6 +13026,8 @@ class LoraStatsWindow(QDialog):
         hh.setSectionResizeMode(LoraTableModel.COL_NAME,  QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(LoraTableModel.COL_CNT,   QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(LoraTableModel.COL_RATE,  QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(LoraTableModel.COL_WEIGHT, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(LoraTableModel.COL_SIZE,  QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(LoraTableModel.COL_CDATE, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(LoraTableModel.COL_DATE,  QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(LoraTableModel.COL_PATH,  QHeaderView.ResizeMode.Stretch)
@@ -12621,7 +13040,23 @@ class LoraStatsWindow(QDialog):
         self._table.verticalHeader().setDefaultSectionSize(LoraTableModel.THUMB_H)
         self._table.doubleClicked.connect(self._on_double_click)
         self._table.selectionModel().selectionChanged.connect(self._on_select)
-        root.addWidget(self._table, 1)
+        self._model.dataChanged.connect(
+            lambda *_a: self._update_checked_size())
+        # [v2.43.51] V41 #2.5: missing-LoRA section as a second tab.
+        self._missing_model = QStandardItemModel(self)
+        self._missing_model.setHorizontalHeaderLabels(
+            [T("LoRA名（参照のみ・フォルダに不在）"), T("参照回数"), T("最終使用日")])
+        self._missing_table = QTableView()
+        self._missing_table.setModel(self._missing_model)
+        self._missing_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self._missing_table.setShowGrid(False)
+        self._missing_table.verticalHeader().hide()
+        _tabs = QTabWidget()
+        _tabs.addTab(self._table, T("LoRA一覧"))
+        _tabs.addTab(self._missing_table, T("不在LoRA"))
+        self._tabs = _tabs
+        root.addWidget(_tabs, 1)
 
         def _fix_columns():
             self._table.setColumnWidth(LoraTableModel.COL_CHK,   28)
@@ -12678,59 +13113,78 @@ class LoraStatsWindow(QDialog):
     def _worker(self, generation: int):
         if not self._analysis_is_current(generation): return
         lora_exts = {".safetensors",".ckpt",".pt",".bin",".pth"}
-        lora_files = {}
+        lora_files: list[str] = []
         for root_d, _, fns in os.walk(self._lora_folder):
             for fn in fns:
                 if not self._analysis_is_current(generation): return
                 if os.path.splitext(fn.lower())[1] in lora_exts:
-                    stem = os.path.splitext(fn)[0]
-                    sn = stem.lower().replace(" ","").replace("_","").replace("-","")
-                    lora_files[sn] = (stem, os.path.join(root_d, fn))
+                    lora_files.append(os.path.join(root_d, fn))
 
         meta_snap = META.snapshot()
-        usage = {}; last_date = {}
-        for p, m in meta_snap.items():
-            if not self._analysis_is_current(generation): return
-            for ln in m.get("loras", []):
-                if not self._analysis_is_current(generation): return
-                k = ln.lower().replace(" ","").replace("_","").replace("-","")
-                matched = None
-                if k in lora_files: matched = k
-                else:
-                    for sn in lora_files:
-                        if not self._analysis_is_current(generation): return
-                        if k in sn or sn in k: matched = sn; break
-                if matched:
-                    usage[matched] = usage.get(matched, 0) + 1
-                    d = m.get("date","")
-                    if d and (matched not in last_date or d > last_date[matched]):
-                        last_date[matched] = d
+        # [v2.43.51] V41 #2: path-keyed aggregation (same-name files in
+        # different subfolders stay distinct; safe matching rules).
+        usage, missing = _lora_aggregate(
+            lora_files, meta_snap, lora_root=self._lora_folder,
+            is_cancelled=lambda: not self._analysis_is_current(generation))
+        if usage is None:
+            return
 
         total = max(1, len(meta_snap))
+        # display distinction for same-stem files in different folders
+        stem_counter: dict[str, int] = {}
+        for fp in lora_files:
+            stem = os.path.splitext(os.path.basename(fp))[0]
+            stem_counter[stem] = stem_counter.get(stem, 0) + 1
         results = []
-        for sn, (display, fpath) in lora_files.items():
+        for fpath in lora_files:
             if not self._analysis_is_current(generation): return
-            cnt = usage.get(sn, 0)
+            stem = os.path.splitext(os.path.basename(fpath))[0]
+            if stem_counter.get(stem, 0) > 1:
+                rel_dir = os.path.relpath(os.path.dirname(fpath),
+                                          self._lora_folder)
+                display = (f"{rel_dir}/{stem}" if rel_dir not in (".", "")
+                           else stem)
+            else:
+                display = stem
+            u = usage.get(fpath) or {}
+            cnt = u.get("count", 0)
             rate = cnt / total * 100
-            ld = last_date.get(sn, "—")
+            ld = u.get("last_date") or "—"
             try:
                 cdate = datetime.fromtimestamp(os.path.getctime(fpath)).strftime('%Y-%m-%d')
             except Exception:
                 cdate = "—"
-            results.append((display, fpath, cnt, rate, ld, sn, cdate))
+            try:
+                fsize = os.path.getsize(fpath)
+            except OSError:
+                fsize = 0
+            avg_weight = (u["weight_sum"] / u["weight_n"]
+                          if u.get("weight_n") else None)
+            results.append((display, fpath, cnt, rate, ld,
+                            _lora_norm_key(stem), cdate, fsize,
+                            avg_weight, u.get("latest_img", "")))
 
-        self._results_ready.emit(results, len(lora_files), total, generation)
+        self._results_ready.emit(results, len(lora_files), total, generation,
+                                 missing or [])
 
-    @Slot(list, int, int, int)
+    @Slot(list, int, int, int, list)
     def _apply_results(self, results: list, total_lora: int, total_imgs: int,
-                       generation: int):
+                       generation: int, missing: list):
         if generation != self._analysis_generation or self._analysis_cancelled:
             return
         self._reload_btn.setEnabled(True)
         self._all_data = results
+        self._total_imgs = total_imgs
         unused = sum(1 for r in results if r[2] == 0)
+        # [v2.43.51] V41 #2.3: make the aggregation scope explicit.
         self._status_lbl.setText(
-            f"LoRA {total_lora}{Te('件  /  画像 ')}{total_imgs}{Te('枚でスキャン完了  ')}"f"{Te('(未使用 ')}{unused}{Te('件)')}")
+            f"LoRA {total_lora}{Te('件  /  対象：キャッシュ済み画像 ')}{total_imgs}{Te('枚でスキャン完了  ')}"f"{Te('(未使用 ')}{unused}{Te('件)')}")
+        self._missing_data = list(missing or [])
+        self._missing_model.setRowCount(0)
+        for name, cnt, ld in self._missing_data:
+            self._missing_model.appendRow([
+                QStandardItem(str(name)), QStandardItem(str(cnt)),
+                QStandardItem(str(ld or "—"))])
         self._refresh()
         # データ確定後に列幅・行高を再適用してサムネ列が潰れないようにする
         def _fix():
@@ -12779,7 +13233,13 @@ class LoraStatsWindow(QDialog):
                 fpath = row[1]
                 preview = self._find_preview(fpath)
                 if not preview:
-                    continue
+                    # [v2.43.51] V41 #2.7: fall back to the latest image
+                    # that used this LoRA as its thumbnail source.
+                    latest = row[9] if len(row) > 9 else ""
+                    if latest and os.path.isfile(latest):
+                        preview = latest
+                    else:
+                        continue
                 try:
                     pil_img = Image.open(preview).convert("RGBA")
                     pil_img.thumbnail((w, h), Image.LANCZOS)
@@ -12842,14 +13302,22 @@ class LoraStatsWindow(QDialog):
             data.sort(key=lambda r: r[2], reverse=rev)
         elif col == self._model.COL_RATE:
             data.sort(key=lambda r: r[3], reverse=rev)
+        elif col == self._model.COL_WEIGHT:
+            data.sort(key=lambda r: (r[8] if len(r) > 8 and r[8] is not None else -1.0), reverse=rev)
+        elif col == self._model.COL_SIZE:
+            data.sort(key=lambda r: (r[7] if len(r) > 7 else 0), reverse=rev)
         elif col == self._model.COL_CDATE:
             data.sort(key=lambda r: (r[6] if len(r) > 6 else ""), reverse=rev)
         elif col == self._model.COL_DATE:
             data.sort(key=lambda r: (r[4] or ""), reverse=rev)
         self._model.set_data(data)
+        self._update_checked_size()
         unused = sum(1 for r in self._all_data if r[2] == 0)
+        # [v2.43.51] V41 #2.3: keep the aggregation scope visible.
+        _scope = (f"{Te('  |  対象：キャッシュ済み画像 ')}{getattr(self, '_total_imgs', 0)}{Te('枚')}"
+                  if getattr(self, "_total_imgs", 0) else "")
         self._status_lbl.setText(
-            f"{Te('表示 ')}{len(self._model._data)}{Te('件  |  未使用 ')}{unused}{Te('件 / 全')}{len(self._all_data)}{Te('件')}")
+            f"{Te('表示 ')}{len(self._model._data)}{Te('件  |  未使用 ')}{unused}{Te('件 / 全')}{len(self._all_data)}{Te('件')}{_scope}")
         self._check_all_cb.blockSignals(True)
         self._check_all_cb.setChecked(False)
         self._check_all_cb.blockSignals(False)
@@ -12965,7 +13433,10 @@ class LoraStatsWindow(QDialog):
         msg.setWindowTitle(T("削除の確認"))
         msg.setIcon(QMessageBox.Icon.Warning)
         msg.setText(
-            f"{Te('以下の ')}{len(all_files)}{Te(' ファイルを完全に削除します。␜n')}"f"{Te('この操作は取り消せません。␜n␜n')}{names}")
+            f"{Te('以下の ')}{len(all_files)}{Te(' ファイルを完全に削除します。␜n')}"
+            # [v2.43.51] V41 #2.3: aggregation covers cached images only.
+            f"{Te('注意: 集計対象はキャッシュ済み画像のみです。未走査の画像では使われている可能性があります。␜n')}"
+            f"{Te('この操作は取り消せません。␜n␜n')}{names}")
         msg.setStandardButtons(
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         msg.setDefaultButton(QMessageBox.StandardButton.No)
@@ -13001,9 +13472,20 @@ class LoraStatsWindow(QDialog):
             return
         self._delete_rows(rows)
 
+    def _update_checked_size(self):
+        # [v2.43.51] V41 #2.6: total size of checked LoRA files.
+        try:
+            rows = self._model.get_checked_rows()
+            total = sum(int(r[7]) for r in rows if len(r) > 7)
+            self._checked_size_lbl.setText(
+                f"{Te('選択合計: ')}{human_file_size(total)}" if rows else "")
+        except Exception:
+            pass
+
     def _on_check_all(self, state):
         self._model.check_all(state == Qt.CheckState.Checked.value or
                               state == Qt.CheckState.Checked)
+        self._update_checked_size()
 
     # ────────────────────────────────────────────────────────────────────
     #  その他アクション
@@ -13021,10 +13503,12 @@ class LoraStatsWindow(QDialog):
         try:
             with open(fp, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
-                w.writerow([T("LoRA名"),T("使用枚数"),T("使用率(%)"),T("作成日"),T("最終使用日"),T("ファイルパス")])
+                w.writerow([T("LoRA名"),T("使用枚数"),T("使用率(%)"),T("平均重み"),T("サイズ"),T("作成日"),T("最終使用日"),T("ファイルパス")])
                 for r in sorted(self._all_data, key=lambda x: -x[2]):
                     cdate = r[6] if len(r) > 6 else "—"
-                    w.writerow([r[0], r[2], f"{r[3]:.2f}", cdate, r[4], r[1]])
+                    avgw = f"{r[8]:.2f}" if len(r) > 8 and r[8] is not None else ""
+                    fsize = human_file_size(r[7]) if len(r) > 7 else ""
+                    w.writerow([r[0], r[2], f"{r[3]:.2f}", avgw, fsize, cdate, r[4], r[1]])
             QMessageBox.information(self, T("完了"), f"{Te('CSVを出力しました:␜n')}{fp}")
         except Exception as ex:
             QMessageBox.critical(self, T("エラー"), str(ex))
@@ -14040,8 +14524,8 @@ class SettingsDialog(QDialog):
         lang_note = QLabel(T("アプリを再起動すると新しい言語で表示されます"))
         lang_note.setWordWrap(True)
         lang_note.setStyleSheet(f"color:{PAL['fg3']};")
-        l0.addWidget(lang_note); l0.addStretch()
-        tabs.insertTab(0, t0, T("言語"))
+        l0.addWidget(lang_note)
+        # [v2.43.51] V41 #3: tabs are assembled at the end of _build_ui.
 
         # ── タブ1: FullViewer
         t1 = QWidget(); l1 = QVBoxLayout(t1)
@@ -14179,7 +14663,6 @@ class SettingsDialog(QDialog):
         fg.addRow(T("エフェクト品質:"), self._fx_quality)
         l1.addWidget(grp1b)
         l1.addStretch()
-        tabs.addTab(t1, "FullViewer")
 
         # ── タブ2: 拡張子
         t2 = QWidget(); l2 = QVBoxLayout(t2)
@@ -14194,8 +14677,8 @@ class SettingsDialog(QDialog):
         all_btn = QPushButton(T("すべて選択")); all_btn.clicked.connect(lambda: [cb.setChecked(True) for cb in self._ext_cbs.values()])
         none_btn = QPushButton(T("すべて解除")); none_btn.clicked.connect(lambda: [cb.setChecked(False) for cb in self._ext_cbs.values()])
         btn_row = QHBoxLayout(); btn_row.addWidget(all_btn); btn_row.addWidget(none_btn); btn_row.addStretch()
+        self._ext_btn_row = btn_row
         l2.addWidget(grp2); l2.addLayout(btn_row); l2.addStretch()
-        tabs.addTab(t2, T("拡張子"))
 
         # ── タブ3: LoRA
         t3 = QWidget(); l3 = QFormLayout(t3)
@@ -14205,7 +14688,6 @@ class SettingsDialog(QDialog):
         browse_btn.clicked.connect(self._browse_lora)
         lora_row = QHBoxLayout(); lora_row.addWidget(self._lora_edit,1); lora_row.addWidget(browse_btn)
         l3.addRow(T("LoRAフォルダ:"), lora_row)
-        tabs.addTab(t3, "LoRA")
 
         # ── タブ4: ロゴ
         t4 = QWidget(); l4 = QFormLayout(t4)
@@ -14221,14 +14703,31 @@ class SettingsDialog(QDialog):
         logo_note.setWordWrap(True)
         logo_note.setStyleSheet(f"color:{PAL['fg3']};")
         l4.addRow(logo_note)
-        tabs.addTab(t4, T("ロゴ"))
+        # [v2.43.51] V41 #3.2: tag->logo editor integrated into ロゴ tab.
+        l4.addRow(self._build_tag_logo_editor())
 
-        # ── タブ5: キャッシュ
+        # ── キャッシュ ([v2.43.51] V41 #3.3: 保存先+使用量をここへ。
+        # クリアボタンはツール側に一本化したため置かない)
         t5 = QWidget(); l5 = QVBoxLayout(t5)
-        clear_btn = QPushButton(T("🗑 サムネキャッシュをクリア"))
-        clear_btn.clicked.connect(self._clear_cache)
-        l5.addWidget(clear_btn); l5.addStretch()
-        tabs.addTab(t5, T("キャッシュ"))
+        cache_grp = QGroupBox(T("サムネイルキャッシュ保存先"))
+        cache_form = QFormLayout(cache_grp)
+        self._thumb_cache_dir_edit = QLineEdit(
+            str(self._cfg.get("thumb_cache_dir", "") or ""))
+        self._thumb_cache_dir_edit.setPlaceholderText(
+            T("空欄 = 既定（LOCALAPPDATA）"))
+        thumb_browse_btn = QPushButton(T("参照..."))
+        thumb_browse_btn.clicked.connect(self._browse_thumb_cache_dir)
+        thumb_row = QHBoxLayout()
+        thumb_row.addWidget(self._thumb_cache_dir_edit, 1)
+        thumb_row.addWidget(thumb_browse_btn)
+        cache_form.addRow(T("保存先:"), thumb_row)
+        l5.addWidget(cache_grp)
+        self._thumb_cache_usage_lbl = QLabel("")
+        self._thumb_cache_usage_lbl.setWordWrap(True)
+        self._thumb_cache_usage_lbl.setStyleSheet(f"color:{PAL['fg3']};")
+        l5.addWidget(self._thumb_cache_usage_lbl)
+        self._refresh_thumb_cache_usage()
+        l5.addStretch()
 
         # ── タブ6: スライドショー音楽 (v2.29)
         t6 = QWidget(); l6 = QVBoxLayout(t6)
@@ -14237,7 +14736,6 @@ class SettingsDialog(QDialog):
             warn = QLabel(T("⚠ PySide6.QtMultimedia が無いため音楽再生は無効です"))
             warn.setStyleSheet(f"color:{PAL['red']};")
             l6.addWidget(warn); l6.addStretch()
-            tabs.addTab(t6, T("🎵 HMV"))
         else:
             # [v2.43.31] 音声解析スタック未導入の案内（ソース起動時のみ）
             _missing_audio = audio_missing_packages()
@@ -14427,15 +14925,50 @@ class SettingsDialog(QDialog):
             music_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             music_scroll.setWidget(t6)
             self._music_tab_widget = music_scroll
-            tabs.addTab(music_scroll, T("🎵 HMV"))
 
-        for index, widget in enumerate((self._music_tab_widget, t1, t3, t2, t4, t5, t0)):
-            current = tabs.indexOf(widget)
-            if current < 0:
-                continue
-            text = tabs.tabText(current)
-            tabs.removeTab(current)
-            tabs.insertTab(index, widget, text)
+        # ══ [v2.43.51] V41 #3: 6タブ再編（置き場所のみ。設定キー・保存形式は不変）
+        panel_grp = QGroupBox(T("パネル幅"))
+        pf = QFormLayout(panel_grp)
+        self._pane_left_spin = QSpinBox(); self._pane_left_spin.setRange(80, 600)
+        try:
+            _pl = int(self._cfg.get("pane_left", 190) or 190)
+        except (TypeError, ValueError):
+            _pl = 190
+        self._pane_left_spin.setValue(max(80, min(600, _pl)))
+        self._pane_right_spin = QSpinBox(); self._pane_right_spin.setRange(80, 800)
+        try:
+            _pr = int(self._cfg.get("pane_right", 380) or 380)
+        except (TypeError, ValueError):
+            _pr = 380
+        self._pane_right_spin.setValue(max(80, min(800, _pr)))
+        pf.addRow(T("左パネル幅 (px):"), self._pane_left_spin)
+        pf.addRow(T("右パネル幅 (px):"), self._pane_right_spin)
+        l0.addWidget(panel_grp)
+        l0.addWidget(grp1)
+        l0.addWidget(grp2)
+        # move the ext bulk-button row out of the old t2 layout
+        _ext_row = QHBoxLayout()
+        while self._ext_btn_row.count():
+            _ext_row.addItem(self._ext_btn_row.takeAt(0))
+        l0.addLayout(_ext_row)
+        l0.addStretch()
+        tabs.addTab(t0, T("一般"))
+
+        effects_page = QWidget(); _el = QVBoxLayout(effects_page)
+        _el.addWidget(grp1b)
+        if "reactive_grp" in locals():
+            _el.addWidget(reactive_grp)
+        _el.addStretch()
+        effects_scroll = QScrollArea()
+        effects_scroll.setWidgetResizable(True)
+        effects_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        effects_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        effects_scroll.setWidget(effects_page)
+        tabs.addTab(effects_scroll, T("エフェクト"))
+        tabs.addTab(self._music_tab_widget, T("🎵 音楽・音声"))
+        tabs.addTab(t3, "LoRA")
+        tabs.addTab(t4, T("ロゴ"))
+        tabs.addTab(t5, T("キャッシュ"))
 
         root.addWidget(tabs)
 
@@ -14450,6 +14983,126 @@ class SettingsDialog(QDialog):
     def _browse_lora(self):
         p = QFileDialog.getExistingDirectory(self, T("LoRAフォルダを選択"))
         if p: self._lora_edit.setText(p)
+
+    # [v2.43.51] V41 #3.2/#3.3: tag->logo editor + thumb cache location,
+    # integrated into the ロゴ / キャッシュ tabs (was independent dialogs).
+    def _build_tag_logo_editor(self):
+        box = QWidget(self)
+        vl = QVBoxLayout(box)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(4)
+        desc = QLabel(
+            T("プロンプトに指定したタグが含まれる画像に自動でロゴを適用します。\n"
+              "手動でロゴを設定済みの画像には自動適用されません。"))
+        desc.setWordWrap(True)
+        vl.addWidget(desc)
+        table = QTableWidget(0, 2)
+        self._tag_logo_table = table
+        table.setHorizontalHeaderLabels([T("タグ（部分一致）"), T("ロゴ画像パス")])
+        table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
+        vl.addWidget(table, 1)
+
+        def _refresh():
+            table.setRowCount(0)
+            for tag, logo in OVERLAY.tag_to_logo.items():
+                r = table.rowCount(); table.insertRow(r)
+                table.setItem(r, 0, QTableWidgetItem(tag))
+                table.setItem(r, 1, QTableWidgetItem(logo))
+        _refresh()
+
+        def _add():
+            tag, ok = QInputDialog.getText(self, T("タグ追加"), T("タグ名（部分一致）:"))
+            if not ok or not tag.strip():
+                return
+            logo, _ = QFileDialog.getOpenFileName(
+                self, T("ロゴ画像を選択"), "", T("画像ファイル (*.png *.PNG *.jpg *.jpeg *.webp)"))
+            if not logo:
+                return
+            try:
+                logo = import_logo_as_webp(logo, tag.strip())
+            except Exception:
+                import traceback
+                _ErrorDialog.show_error(T("ロゴ登録エラー"), traceback.format_exc(), self)
+                return
+            OVERLAY.tag_to_logo[tag.strip()] = logo
+            OVERLAY.save(); _refresh()
+
+        def _del():
+            rows = sorted({i.row() for i in table.selectedItems()}, reverse=True)
+            for r in rows:
+                item = table.item(r, 0)
+                if item:
+                    OVERLAY.tag_to_logo.pop(item.text(), None)
+            OVERLAY.save(); _refresh()
+
+        btn_row = QHBoxLayout()
+        add_btn = QPushButton(T("➕ 追加"))
+        del_btn = QPushButton(T("🗑 削除"))
+        add_btn.clicked.connect(_add)
+        del_btn.clicked.connect(_del)
+        btn_row.addWidget(add_btn); btn_row.addWidget(del_btn); btn_row.addStretch()
+        vl.addLayout(btn_row)
+        return box
+
+    def _save_tag_logo_table(self):
+        table = getattr(self, "_tag_logo_table", None)
+        if table is None:
+            return
+        new_map = {}
+        for r in range(table.rowCount()):
+            tag_item = table.item(r, 0)
+            logo_item = table.item(r, 1)
+            tag = (tag_item.text().strip() if tag_item else "")
+            logo = (logo_item.text().strip() if logo_item else "")
+            if tag and logo:
+                try:
+                    new_map[tag] = import_logo_as_webp(logo, tag)
+                except Exception:
+                    new_map[tag] = logo
+        OVERLAY.tag_to_logo = new_map
+        OVERLAY.save()
+
+    def _browse_thumb_cache_dir(self):
+        current = self._thumb_cache_dir_edit.text().strip() or str(CACHE_DIR)
+        p = QFileDialog.getExistingDirectory(
+            self, T("サムネイルキャッシュ保存先を選択"), current)
+        if p:
+            self._thumb_cache_dir_edit.setText(p)
+
+    def _refresh_thumb_cache_usage(self):
+        webp_n = webp_sz = raw_n = raw_sz = pkl_n = pkl_sz = 0
+        try:
+            for e in CACHE_DIR.iterdir():
+                try:
+                    sz = e.stat().st_size
+                except OSError:
+                    continue
+                if e.name.endswith(".webp"):
+                    webp_n += 1; webp_sz += sz
+                elif e.name.endswith(".raw"):
+                    raw_n += 1; raw_sz += sz
+                elif e.name.endswith(".pkl"):
+                    pkl_n += 1; pkl_sz += sz
+        except OSError as ex:
+            self._thumb_cache_usage_lbl.setText(
+                f"{Te('キャッシュフォルダを読めません: ')}{ex}")
+            return
+        default_dir = APP_DIR / "thumbs"
+        where = T("既定（LOCALAPPDATA）") if CACHE_DIR == default_dir \
+            else T("settings.json の `thumb_cache_dir` 指定")
+        total_n = webp_n + raw_n + pkl_n
+        total_sz = webp_sz + raw_sz + pkl_sz
+        self._thumb_cache_usage_lbl.setText(
+            f"{Te('保存先: ')}{CACHE_DIR}（{where}）\n"
+            f"{Te('計 ')}{total_n:,}{Te('件 / ')}{total_sz / 1073741824:.2f}GB\n"
+            f"{Te('現行形式 .webp: ')}{webp_n:,}{Te('件 / ')}{webp_sz / 1073741824:.2f}GB"
+            + (f"\n{Te('旧形式 .raw: ')}{raw_n:,}{Te('件 / ')}{raw_sz / 1048576:,.0f}MB" if raw_n else "")
+            + (f"\n{Te('旧形式 .pkl: ')}{pkl_n:,}{Te('件 / ')}{pkl_sz / 1048576:,.0f}MB" if pkl_n else ""))
 
     def _browse_logo_folder(self):
         p = QFileDialog.getExistingDirectory(self, T("ロゴ保存先を選択"))
@@ -14638,6 +15291,17 @@ class SettingsDialog(QDialog):
                 self._ss_voice_edit.text().strip())
             self._cfg["ss_voice_enabled"]  = bool(self._ss_voice_enabled.isChecked())
             self._cfg["ss_voice_speed"]    = float(self._ss_voice_speed.value())
+        # [v2.43.51] V41 #3: panel widths / thumb cache dir / tag logos.
+        if hasattr(self, "_pane_left_spin"):
+            self._cfg["pane_left"] = int(self._pane_left_spin.value())
+            self._cfg["pane_right"] = int(self._pane_right_spin.value())
+        if hasattr(self, "_thumb_cache_dir_edit"):
+            _tcd = self._thumb_cache_dir_edit.text().strip()
+            if _tcd:
+                self._cfg["thumb_cache_dir"] = _tcd
+            else:
+                self._cfg.pop("thumb_cache_dir", None)
+        self._save_tag_logo_table()
         if hasattr(self, "_ss_anim_enabled"):
             self._cfg["ss_anim_enabled"] = bool(self._ss_anim_enabled.isChecked())
             self._cfg["ss_anim_type"]    = str(self._ss_anim_type.currentData())
@@ -15866,6 +16530,8 @@ class MainWindow(QMainWindow):
         fm.addAction(T("◀ 前のフォルダ"), self._go_prev_folder, QKeySequence("Ctrl+Left"))
         fm.addAction(T("▶ 次のフォルダ"), self._go_next_folder, QKeySequence("Ctrl+Right"))
         fm.addSeparator()
+        # [v2.43.51] V41 #5: 環境設定 lives in ファイル (設定 menu abolished).
+        fm.addAction(T("⚙ 環境設定..."), self._open_settings, QKeySequence("Ctrl+,"))
         fm.addAction(T("終了"), self.close, QKeySequence("Alt+F4"))
 
         # 表示
@@ -15896,8 +16562,11 @@ class MainWindow(QMainWindow):
         self._toggle_ruler_action.setCheckable(True)
         self._toggle_ruler_action.setChecked(self._cfg.get("scroll_ruler_visible", True))
         self._toggle_ruler_action.toggled.connect(self._set_scroll_ruler_visible)
-        vm.addAction(T("☑ 全選択"),     self._select_all,   QKeySequence("Ctrl+A"))
-        vm.addAction(T("🔍 類似画像検索"), self._find_similar)
+        # [v2.43.51] V41 #5: 全選択は編集メニュー、類似画像検索はツールへ移動。
+
+        # 編集（新設）
+        em = mb.addMenu(T("編集(&E)"))
+        em.addAction(T("☑ 全選択"), self._select_all, QKeySequence("Ctrl+A"))
 
         # 並び替え（ツールバーの _sort_cb / _sort_dir_btn と双方向同期）
         sortm = mb.addMenu(T("並び替え(&R)"))
@@ -15920,27 +16589,20 @@ class MainWindow(QMainWindow):
             _a.triggered.connect(lambda _c=False, rev=_rev: self._select_sort_dir(rev))
             self._dir_acts[_rev] = _a
 
-        # ツール
+        # ツール（[v2.43.51] V41 #3/#5: 実行アクションのみ。設定は環境設定へ）
         tm = mb.addMenu(T("ツール(&T)"))
         tm.addAction(T("🔍 重複画像を検出"), self._open_duplicate_detector)
         tm.addAction(T("📊 LoRA 使用率分析"), self._open_lora_stats)
-        tm.addAction(T("📐 パネル幅の設定"), self._open_pane_dialog)
+        tm.addAction(T("🔍 類似画像検索"), self._find_similar)
         tm.addSeparator()
-        tm.addAction(T("🖼 全サムネイルを一括生成"), self._prebuild_all_thumbs)
-        tm.addAction(T("🗑 メタキャッシュを初期化"), self._clear_meta_cache)
-        tm.addSeparator()
-        tm.addAction(T("🧹 サムネキャッシュを整理（古い順に上限まで）"),
+        tm.addAction(T("🖼 サムネイルを圧縮生成"), self._prebuild_all_thumbs)
+        tm.addAction(T("🧹 サムネイルキャッシュを減らす（古い順に削除）"),
                      self._prune_thumb_cache)
-        tm.addAction(T("💾 サムネキャッシュの保存先と容量"), self._show_thumb_cache_info)
-        tm.addAction(T("🗑 サムネキャッシュをクリア"),
+        tm.addAction(T("🗑 サムネイルキャッシュを全部削除"),
                      lambda: (clear_cache(), QMessageBox.information(self,T("完了"),T("削除しました"))))
         tm.addSeparator()
-        tm.addAction(T("🎨 ロゴ/タグ連動設定"), self._open_overlay_tag_settings)
+        tm.addAction(T("🗑 メタキャッシュを初期化"), self._clear_meta_cache)
         tm.addAction(T("📊 ロード統計"), self._show_load_stats)
-
-        # 設定
-        sm = mb.addMenu(T("設定(&S)"))
-        sm.addAction(T("⚙ 環境設定..."), self._open_settings, QKeySequence("Ctrl+,"))
 
         # ヘルプ
         hm = mb.addMenu(T("ヘルプ(&H)"))
@@ -16099,7 +16761,7 @@ class MainWindow(QMainWindow):
         self._toolbar_wrap_threshold = 1240
         self._toolbar_seq = 0
 
-        def add_w(w, row=1, stretch=0, order=None):
+        def add_w(w, row=1, stretch=0, order=None, group=None):
             if row == 1:
                 self._toolbar_primary_items.append(w)
             else:
@@ -16109,6 +16771,9 @@ class MainWindow(QMainWindow):
             self._toolbar_seq += 1
             if order is not None:
                 w.setProperty("_toolbar_order", order)
+            # [v2.43.51] V41 #6: purpose groups (place/search/view/panel).
+            w.setProperty("_toolbar_group",
+                          group or ("search" if row == 1 else "view"))
 
         combo_ss = (
             f"QComboBox{{background:{PAL['bg2']};color:{PAL['fg1']};"
@@ -16146,7 +16811,7 @@ class MainWindow(QMainWindow):
             "☰", T("アクティビティログを表示/非表示"),
             checked=bool(self._cfg.get("console_visible", False)))
         self._log_toggle_btn.toggled.connect(self._set_console_visible)
-        add_w(self._log_toggle_btn, row=2, order=8000)
+        add_w(self._log_toggle_btn, row=2, order=8000, group="panel")
 
         # ── 並び替え（WM流：前置ラベルなし、意味は tooltip と表示値に載せる）──
         self._sort_cb = QComboBox(); self._sort_cb.setFixedWidth(96); self._sort_cb.setFixedHeight(30)
@@ -16159,7 +16824,8 @@ class MainWindow(QMainWindow):
                 self._sort_cb.setCurrentIndex(i); break
         self._sort_cb.currentIndexChanged.connect(self._apply_filter)
         self._sort_cb.currentIndexChanged.connect(lambda *_: self._sync_sort_menu())
-        # 並び替えはメニューバーへ移動（ウィジェットは状態保持のみ・非表示）
+        # [v2.43.51] V41 #6: 並び替えを検索・絞り込みグループに表示する
+        # （メニューバーの並び替えとは従来どおり双方向同期）。
 
         self._sort_dir_btn = QPushButton(T("↑昇順"))
         self._sort_dir_btn.setCheckable(True)
@@ -16176,9 +16842,11 @@ class MainWindow(QMainWindow):
         self._sort_dir_btn.clicked.connect(self._toggle_sort_dir)
         self._update_sort_dir_btn()
         self._sync_sort_menu()
+        add_w(self._sort_cb, row=1, order=900, group="search")
+        add_w(self._sort_dir_btn, row=1, order=901, group="search")
 
         # ── タグ検索 ──────────────────────────────────────────────────────
-        add_w(self._make_toolbar_tag_group(), row=1, stretch=2, order=-900)
+        add_w(self._make_toolbar_tag_group(), row=1, stretch=2, order=-900, group="search")
 
         # ── Model フィルタ ────────────────────────────────────────────────
         model_wrap = QWidget()
@@ -16214,7 +16882,7 @@ class MainWindow(QMainWindow):
             f"QPushButton:hover{{color:{PAL['fg1']};}}")
         ml_x.clicked.connect(lambda: self._model_cb.setCurrentIndex(-1))
         model_layout.addWidget(ml_x)
-        add_w(model_wrap, row=1)
+        add_w(model_wrap, row=1, group="search")
 
         # ── Seed検索: 詳細検索パネルへ配置 (v2.10) ────────────────────────
         # ツールバーからは再度非表示のまま、_build_adv_search_popup() が
@@ -16263,7 +16931,7 @@ class MainWindow(QMainWindow):
             self._base_model_cb.addItem(_label, _key)
         self._base_model_cb.setToolTip(T("チェックポイントの系統で絞り込み"))
         self._base_model_cb.currentIndexChanged.connect(lambda: self._filter_timer.start())
-        add_w(self._base_model_cb, row=2)
+        add_w(self._base_model_cb, row=1, group="search")
 
         # ── レーティング ────────────────────────────────────────────────
         self._rating_cb = QComboBox(); self._rating_cb.setFixedWidth(62); self._rating_cb.setFixedHeight(30)
@@ -16272,23 +16940,24 @@ class MainWindow(QMainWindow):
         for v in ["all","★5","★4+","★3+","★2+","★1+",T("未評価")]:
             self._rating_cb.addItem(v)
         self._rating_cb.currentIndexChanged.connect(lambda: self._filter_timer.start())
-        add_w(self._rating_cb, row=1)
+        add_w(self._rating_cb, row=1, group="search")
 
         # ── アドレスバー（編集可能・Enter でフォルダ移動）────────────────
-        add_w(self._make_toolbar_address_group(), row=1, stretch=1, order=-1000)
+        add_w(self._make_toolbar_address_group(), row=1, stretch=1, order=-1000, group="place")
 
         # ── レイアウト選択プルダウン ──────────────────────────────────────
         self._layout_btns = {}  # 互換用に残す（旧ボタン参照があっても落ちないように）
+        # [v2.43.51] V41 #6: display names only (IDs/tooltips unchanged).
         layouts = [
-            ("A", T("小"),   T("右パネル（デフォルト）\nグリッド右にプレビュー＋メタ情報")),
-            ("B", T("左"),   T("左右分割・プレビュー左\n左に大プレビュー、右にグリッド")),
-            ("C", T("右"),   T("左右分割・プレビュー右\n左にグリッド、右に大プレビュー")),
-            ("D", T("上"),   T("上部プレビュー\n上部に大プレビュー、下部にサムネ帯")),
-            ("E", T("全"),   T("全画面\nグリッド全画面")),
+            ("A", T("右パネル"),   T("右パネル（デフォルト）\nグリッド右にプレビュー＋メタ情報")),
+            ("B", T("プレビュー左"),   T("左右分割・プレビュー左\n左に大プレビュー、右にグリッド")),
+            ("C", T("プレビュー右"),   T("左右分割・プレビュー右\n左にグリッド、右に大プレビュー")),
+            ("D", T("プレビュー上"),   T("上部プレビュー\n上部に大プレビュー、下部にサムネ帯")),
+            ("E", T("グリッド全画面"),   T("全画面\nグリッド全画面")),
         ]
         cur_layout = self._cfg.get("layout","A")
         self._layout_combo = QComboBox()
-        self._layout_combo.setFixedWidth(76)
+        self._layout_combo.setFixedWidth(132)
         self._layout_combo.setFixedHeight(30)
         self._layout_combo.setToolTip(T("表示レイアウト切り替え"))
         self._layout_combo.setStyleSheet(combo_ss)
@@ -16304,7 +16973,7 @@ class MainWindow(QMainWindow):
                 break
         self._layout_combo.setToolTip(T("表示レイアウト切り替え"))
         self._layout_combo.currentIndexChanged.connect(self._on_layout_combo_changed)
-        add_w(self._layout_combo, row=2)
+        add_w(self._layout_combo, row=2, group="view")
 
         # 拡張子インジケーター
         self._ext_btn = QPushButton(self._ext_indicator_text())
@@ -16870,41 +17539,67 @@ class MainWindow(QMainWindow):
         if not has_stretchy_widget:
             layout.addStretch(1)
 
+    def _toolbar_fill_row(self, layout, items):
+        """Fill one toolbar row in the given order (None = stretch)."""
+        self._toolbar_layout_clear(layout)
+        for item in items:
+            if item is None:
+                layout.addStretch(1)
+                continue
+            stretch = int(item.property("_toolbar_stretch") or 0)
+            layout.addWidget(item, stretch)
+            item.show()
+
+    def _toolbar_sep(self, name: str):
+        seps = getattr(self, "_tb_seps", None)
+        if seps is None:
+            seps = self._tb_seps = {}
+        if name not in seps:
+            seps[name] = self._vsep()
+        return seps[name]
+
     def _reflow_toolbar(self):
+        # [v2.43.51] V41 #6: purpose groups -
+        #   row1: 場所 (address, stretch) | 検索・絞り込み (search/filter/sort)
+        #   row2: 表示 (layout) ...stretch... パネル (log button, right end)
+        # Narrow widths wrap by whole groups: the search group moves to
+        # row2 as a unit and 表示/パネル go to row3.
         if not hasattr(self, "_toolbar_row1"):
             return
-        narrow = self.width() < getattr(self, "_toolbar_wrap_threshold", 1320)
-        if self._toolbar_narrow is narrow:
+        items = (list(getattr(self, "_toolbar_primary_items", []))
+                 + list(getattr(self, "_toolbar_secondary_items", [])))
+        groups: dict[str, list] = {"place": [], "search": [],
+                                   "view": [], "panel": []}
+        for w in sorted(items, key=self._toolbar_sort_key):
+            g = str(w.property("_toolbar_group") or "view")
+            groups.setdefault(g, []).append(w)
+        avail = self.width()
+        row1_min = sum(w.minimumSizeHint().width() + 6
+                       for w in groups["place"] + groups["search"])
+        narrow = avail > 0 and avail < row1_min
+        if getattr(self, "_toolbar_narrow", None) is narrow:
             return
         self._toolbar_narrow = narrow
-        primary = list(getattr(self, "_toolbar_primary_items", []))
-        secondary = list(getattr(self, "_toolbar_secondary_items", []))
+        sep = self._toolbar_sep("place-search")
         if narrow:
-            # 狭幅時: 全アイテムを表示順に並べ、2つの row へ「連続分割」する。
-            # 各 row の minimumSizeHint 合計が最小になるよう、累積最小幅が全体の
-            # 半分を超える境界で割る。これによりどちらの row も横幅に対して
-            # オーバーフローせず、QLayout が minimum 未満へ圧迫して
-            # 🔍詳細 ボタンが欠けるのを防ぐ。
-            all_items = sorted(primary + secondary, key=self._toolbar_sort_key)
-            mins = [w.minimumSizeHint().width() for w in all_items]
-            total = sum(mins)
-            acc = 0
-            split = len(all_items)
-            for i, m in enumerate(mins):
-                acc += m
-                if acc >= total / 2:
-                    split = i + 1
-                    break
-            self._toolbar_layout_fill(self._toolbar_row1, all_items[:split])
-            self._toolbar_layout_fill(self._toolbar_row2, all_items[split:])
+            self._toolbar_fill_row(self._toolbar_row1, groups["place"])
+            self._toolbar_fill_row(self._toolbar_row2, groups["search"])
+            self._toolbar_fill_row(
+                self._toolbar_row3,
+                groups["view"] + [None] + groups["panel"])
+            self._toolbar_row3_widget.setVisible(True)
+            self._tool_bar.setFixedHeight(132)
         else:
-            self._toolbar_layout_fill(self._toolbar_row1, primary + secondary)
-            self._toolbar_layout_clear(self._toolbar_row2)
-        if hasattr(self, "_toolbar_row2_widget"):
-            self._toolbar_row2_widget.setVisible(narrow)
-        if hasattr(self, "_toolbar_row3_widget"):
+            self._toolbar_fill_row(
+                self._toolbar_row1,
+                groups["place"] + [sep] + groups["search"])
+            self._toolbar_fill_row(
+                self._toolbar_row2,
+                groups["view"] + [None] + groups["panel"])
+            self._toolbar_layout_clear(self._toolbar_row3)
             self._toolbar_row3_widget.setVisible(False)
-        self._tool_bar.setFixedHeight(88 if narrow else 44)
+            self._tool_bar.setFixedHeight(88)
+        self._toolbar_row2_widget.setVisible(True)
 
     def _vsep(self):
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.VLine)
@@ -19204,10 +19899,29 @@ class MainWindow(QMainWindow):
         if not paths:
             self._set_status(T("重複検出する画像がありません"))
             return
+        # [v2.43.51] V41 #1.5: adjustable similarity threshold (0-15,
+        # default 5; shared with 類似画像を探す via the same cfg key).
+        try:
+            _init_thr = int(self._cfg.get("dup_similarity_threshold", 5) or 5)
+        except (TypeError, ValueError):
+            _init_thr = 5
+        _init_thr = max(0, min(15, _init_thr))
+        thr, ok = QInputDialog.getInt(
+            self, T("🔍 重複画像を検出"),
+            T("類似しきい値（ハミング距離 0〜15）:"), _init_thr, 0, 15, 1)
+        if not ok:
+            return
+        self._cfg["dup_similarity_threshold"] = int(thr)
+        try:
+            save_cfg(self._cfg)
+        except Exception:
+            pass
+        # [v2.43.51] V41 #1.6: fingerprint-based result cache.
+        fingerprint = _dup_folder_fingerprint(self._cur_folder or "", paths)
         if (
             self._dup_cached_groups
-            and (self._cur_folder or "") == self._dup_cached_folder
-            and len(paths) == self._dup_cached_count
+            and getattr(self, "_dup_cached_fingerprint", None) == fingerprint
+            and getattr(self, "_dup_cached_threshold", None) == int(thr)
         ):
             self._set_status(
                 f"{Te('前回の重複検出結果を表示: ')}{len(self._dup_cached_groups)}{Te('グループ')}",
@@ -19218,13 +19932,15 @@ class MainWindow(QMainWindow):
                 dict(self._dup_cached_summary),
             )
             return
+        self._dup_pending_fingerprint = fingerprint
+        self._dup_pending_threshold = int(thr)
         self._retire_worker(self._dup_worker)
         meta_snap = META.snapshot()
         self._dup_worker = DuplicateDetectWorker(
             paths,
             stats=dict(self._scan_stats),
             meta_snap=meta_snap,
-            similarity_threshold=5,
+            similarity_threshold=int(thr),
             parent=self,
         )
         worker_ref = self._dup_worker
@@ -19249,6 +19965,10 @@ class MainWindow(QMainWindow):
         self._dup_cached_count = len(self._all_paths)
         self._dup_cached_groups = [dict(g) for g in groups]
         self._dup_cached_summary = dict(summary)
+        self._dup_cached_fingerprint = getattr(
+            self, "_dup_pending_fingerprint", None)
+        self._dup_cached_threshold = getattr(
+            self, "_dup_pending_threshold", None)
         self._show_duplicate_results(groups, summary)
 
     def _show_duplicate_group(self, paths: list, focus_path: str | None = None):
@@ -19273,11 +19993,23 @@ class MainWindow(QMainWindow):
         summary_lbl.setStyleSheet(f"color:{PAL['fg1']};font-weight:bold;")
         vl.addWidget(summary_lbl)
 
-        hint = QLabel(T("各グループの先頭は既定で保持、2件目以降が削除チェック済みです。カードをクリックすると対象グループを選択、ダブルクリックまたはグループ表示ボタンで比較グリッドへ移動します。"))
+        hint = QLabel(T("各グループでは最大ファイルサイズの1枚（同点時は高解像度→名前順）を既定で保持し、それ以外が削除チェック済みです。カードをクリックすると対象グループを選択、ダブルクリックまたはグループ表示ボタンで比較グリッドへ移動します。"))
         hint.setStyleSheet(f"color:{PAL['fg3']};font-size:8pt;")
         vl.addWidget(hint)
 
         group_map = {g["id"]: list(g["paths"]) for g in groups}
+        # [v2.43.51] V41 #1.3: keeper per group (worker-provided; legacy
+        # cached groups fall back to the same rule).
+        _meta_for_keep = None
+        group_keep = {}
+        for g in groups:
+            keep = g.get("keep")
+            if not keep:
+                if _meta_for_keep is None:
+                    _meta_for_keep = META.snapshot()
+                keep = _dup_keep_path(g["paths"], self._scan_stats,
+                                      _meta_for_keep)
+            group_keep[g["id"]] = keep
 
         scroll = QScrollArea(dlg)
         scroll.setWidgetResizable(True)
@@ -19297,11 +20029,12 @@ class MainWindow(QMainWindow):
             if gid is None:
                 return
             paths = group_map.get(gid, [])
-            for idx, path in enumerate(paths):
+            keep = group_keep.get(gid)
+            for path in paths:
                 chk = checkboxes.get(path)
                 if not chk:
                     continue
-                chk.setChecked(False if (keep_first and idx == 0) else checked)
+                chk.setChecked(False if (keep_first and path == keep) else checked)
             _refresh_summary()
 
         def _select_group(gid: int | None):
@@ -19359,12 +20092,12 @@ class MainWindow(QMainWindow):
 
                 row_top = QHBoxLayout()
                 chk = QCheckBox(T("削除"))
-                chk.setChecked(idx != 0)
+                chk.setChecked(path != group_keep.get(gid))
                 chk.toggled.connect(lambda _checked=False: _refresh_summary())
                 checkboxes[path] = chk
                 row_top.addWidget(chk)
                 row_top.addStretch()
-                keep_lbl = QLabel(T("保持") if idx == 0 else "")
+                keep_lbl = QLabel(T("保持") if path == group_keep.get(gid) else "")
                 keep_lbl.setStyleSheet(f"color:{PAL['fg3']};font-size:8pt;")
                 row_top.addWidget(keep_lbl)
                 card_vl.addLayout(row_top)
@@ -19455,10 +20188,11 @@ class MainWindow(QMainWindow):
 
         def _check_except_first():
             for group in groups:
-                for idx, path in enumerate(group["paths"]):
+                keep = group_keep.get(group["id"])
+                for path in group["paths"]:
                     chk = checkboxes.get(path)
                     if chk:
-                        chk.setChecked(idx != 0)
+                        chk.setChecked(path != keep)
             _refresh_summary()
 
         def _clear_checks():
@@ -19488,6 +20222,7 @@ class MainWindow(QMainWindow):
             remain_summary["duplicate_files"] = sum(max(0, len(g.get("paths", [])) - 1) for g in remain_groups)
             self._dup_cached_folder = self._cur_folder or ""
             self._dup_cached_count = len(self._all_paths)
+            self._dup_cached_fingerprint = None   # [v2.43.51] files changed; force rescan next time
             self._dup_cached_groups = [dict(g) for g in remain_groups]
             self._dup_cached_summary = dict(remain_summary)
             dlg.accept()
@@ -19501,7 +20236,7 @@ class MainWindow(QMainWindow):
         btn_row = QHBoxLayout()
         show_btn = QPushButton(T("👀 選択グループをグリッド表示"))
         show_btn.setObjectName("accent")
-        keep_btn = QPushButton(T("☑ 先頭以外を選択"))
+        keep_btn = QPushButton(T("☑ 保持以外を選択"))
         clear_group_btn = QPushButton(T("☐ 選択グループ解除"))
         clear_btn = QPushButton(T("☐ すべて解除"))
         del_btn = QPushButton(T("🗑 チェック項目を削除"))
@@ -19527,7 +20262,16 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     # ══ 類似検索 ══════════════════════════════════════════════════════════
-    def _find_similar(self, threshold: int = 8):
+    def _find_similar(self, threshold=None):
+        # [v2.43.51] V41 #1.5: same shared threshold as duplicate
+        # detection (cfg dup_similarity_threshold, default 5). The
+        # menu action passes triggered(bool), so bool means "unset".
+        if threshold is None or isinstance(threshold, bool):
+            try:
+                threshold = int(self._cfg.get("dup_similarity_threshold", 5) or 5)
+            except (TypeError, ValueError):
+                threshold = 5
+            threshold = max(0, min(15, threshold))
         if not self._sel_path:
             self._set_status(T("画像を選択してから実行してください")); return
         base = self._sel_path
@@ -19591,42 +20335,12 @@ class MainWindow(QMainWindow):
             META.clear()
             self._set_status(T("メタキャッシュをクリアしました"))
 
-    def _show_thumb_cache_info(self):
-        """サムネ cache の実際の置き場と容量を出す（C: 逼迫の所在をユーザーが確認できるように）。"""
-        raw_n = pkl_n = 0
-        raw_sz = pkl_sz = 0
-        try:
-            with os.scandir(CACHE_DIR) as it:
-                for e in it:
-                    if e.is_dir(follow_symlinks=False):
-                        continue
-                    try:
-                        sz = e.stat(follow_symlinks=False).st_size
-                    except OSError:
-                        continue
-                    if e.name.endswith(".raw"):
-                        raw_n += 1; raw_sz += sz
-                    elif e.name.endswith(".pkl"):
-                        pkl_n += 1; pkl_sz += sz
-        except OSError as ex:
-            QMessageBox.warning(self, T("エラー"), f"{Te('キャッシュフォルダを読めません: ')}{ex}")
-            return
-        default_dir = APP_DIR / "thumbs"
-        where = T("既定（LOCALAPPDATA）") if CACHE_DIR == default_dir \
-            else T("settings.json の `thumb_cache_dir` 指定")
-        pkl_note = (f"{Te('␜n旧形式 .pkl: ')}{pkl_n:,}{Te('件 / ')}{pkl_sz/1048576:,.0f}{Te('MB（現行コードは読みません）')}"
-                    if pkl_n else "")
-        QMessageBox.information(
-            self, T("サムネキャッシュ"),
-            f"{Te('保存先: ')}{CACHE_DIR}\n"f"（{where}）\n\n"f"{Te('計 ')}{raw_n + pkl_n:,}{Te('件 / ')}{(raw_sz + pkl_sz)/1073741824:.2f}GB\n"f"{Te('現行形式 .raw: ')}{raw_n:,}{Te('件 / ')}{raw_sz/1073741824:.2f}GB{pkl_note}\n\n"f"{Te('保存先を変える場合は settings.json に絶対パスの `thumb_cache_dir` を指定します。')}"f"{Te('移行時は先に丸ごとコピーし、全件サイズ一致を確認してから元を削除してください')}"f"{Te('（コピー先に `.fmt_version` が無いと起動時の自動消去で全キャッシュが消えます）。')}")
-
     def _prune_thumb_cache(self):
         """サムネイル disk キャッシュを上限サイズまで古い順に整理する。
 
         キャッシュキーが `{path}:{size}` なので、サムネサイズを変えるたびに同じ画像の
         別ファイルが増えて無制限に育つ（実測 134,916ファイル / 14.7GB）。自動では消さない。
-        現行コードが読むのは `*.raw` だけだが、旧形式の `*.pkl`（実測 15,676件 / 1.28GB）が
-        残骸として同じフォルダに積み上がるため、対象に含めてまとめて減らせるようにする。
+        現行形式は `*.webp`（フォールバック `*.raw`）。旧形式の `*.pkl` も含めて減らせる。
         """
         entries = []
         total = 0
@@ -19634,7 +20348,7 @@ class MainWindow(QMainWindow):
         try:
             with os.scandir(CACHE_DIR) as it:
                 for e in it:
-                    if e.name.endswith(".raw"):
+                    if e.name.endswith((".webp", ".raw")):
                         pass
                     elif e.name.endswith(".pkl"):
                         pkl_n += 1
@@ -20380,92 +21094,6 @@ class MainWindow(QMainWindow):
             paths = [self._sel_path] if self._sel_path else []
         self._overlay_invalidate_paths(paths)
 
-    def _open_overlay_tag_settings(self):
-        """タグ→ロゴ紐付け設定ダイアログ（v2.03）"""
-        dlg = QDialog(self)
-        dlg.setWindowTitle(T("🎨 ロゴ/タグ連動設定"))
-        dlg.resize(600, 420)
-        vl = QVBoxLayout(dlg)
-        vl.setContentsMargins(12, 10, 12, 10)
-
-        desc = QLabel(
-            T("プロンプトに指定したタグが含まれる画像に自動でロゴを適用します。\n"
-            "手動でロゴを設定済みの画像には自動適用されません。"))
-        desc.setWordWrap(True)
-        vl.addWidget(desc)
-
-        table = QTableWidget(0, 2)
-        table.setHorizontalHeaderLabels([T("タグ（部分一致）"), T("ロゴ画像パス")])
-        table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
-        vl.addWidget(table, 1)
-
-        def _refresh():
-            table.setRowCount(0)
-            for tag, logo in OVERLAY.tag_to_logo.items():
-                r = table.rowCount(); table.insertRow(r)
-                table.setItem(r, 0, QTableWidgetItem(tag))
-                table.setItem(r, 1, QTableWidgetItem(logo))
-        _refresh()
-
-        btn_row = QHBoxLayout()
-        add_btn   = QPushButton(T("➕ 追加"))
-        del_btn   = QPushButton(T("🗑 削除"))
-        close_btn = QPushButton(T("閉じる")); close_btn.setObjectName("accent")
-
-        def _add():
-            tag, ok = QInputDialog.getText(dlg, T("タグ追加"), T("タグ名（部分一致）:"))
-            if not ok or not tag.strip():
-                return
-            logo, _ = QFileDialog.getOpenFileName(
-                dlg, T("ロゴ画像を選択"), "", T("画像ファイル (*.png *.PNG *.jpg *.jpeg *.webp)"))
-            if not logo:
-                return
-            try:
-                logo = import_logo_as_webp(logo, tag.strip())
-            except Exception:
-                import traceback
-                _ErrorDialog.show_error(T("ロゴ登録エラー"), traceback.format_exc(), dlg)
-                return
-            OVERLAY.tag_to_logo[tag.strip()] = logo
-            OVERLAY.save(); _refresh()
-
-        def _del():
-            rows = sorted({i.row() for i in table.selectedItems()}, reverse=True)
-            for r in rows:
-                item = table.item(r, 0)
-                if item:
-                    OVERLAY.tag_to_logo.pop(item.text(), None)
-            OVERLAY.save(); _refresh()
-
-        def _save_from_table():
-            new_map = {}
-            for r in range(table.rowCount()):
-                tag_item = table.item(r, 0)
-                logo_item = table.item(r, 1)
-                tag = (tag_item.text().strip() if tag_item else "")
-                logo = (logo_item.text().strip() if logo_item else "")
-                if tag and logo:
-                    try:
-                        new_map[tag] = import_logo_as_webp(logo, tag)
-                    except Exception:
-                        new_map[tag] = logo
-            OVERLAY.tag_to_logo = new_map
-            OVERLAY.save()
-
-        add_btn.clicked.connect(_add)
-        del_btn.clicked.connect(_del)
-        close_btn.clicked.connect(lambda: (_save_from_table(), dlg.accept()))
-        dlg.finished.connect(lambda _res: _save_from_table())
-        btn_row.addWidget(add_btn); btn_row.addWidget(del_btn)
-        btn_row.addStretch(); btn_row.addWidget(close_btn)
-        vl.addLayout(btn_row)
-        dlg.exec()
-
     def _open_settings(self, focus_tab: str = "") -> bool:
         """設定ダイアログを開く。保存されたら True を返す。"""
         old_logo_dir = get_logo_dir()
@@ -20511,6 +21139,21 @@ class MainWindow(QMainWindow):
                 set_ui_language(new_lang)
                 QMessageBox.information(self, T("表示言語"), T("アプリを再起動すると新しい言語で表示されます"))
             save_cfg(self._cfg)
+            # [v2.43.51] V41 #3.1: apply panel widths immediately (the
+            # abolished pane dialog applied on its Apply button).
+            try:
+                _lw = int(self._cfg.get("pane_left", 190) or 190)
+                _rw = int(self._cfg.get("pane_right", 380) or 380)
+                self._left_panel_w = _lw
+                self._right_panel_w = _rw
+                if len(self._splitter.sizes()) == 3:
+                    _cur_l = 0 if getattr(self, "_user_collapsed_left", False) else _lw
+                    _cur_r = 0 if getattr(self, "_user_collapsed_right", False) else _rw
+                    _mid = max(100, self._splitter.width() - _cur_l - _cur_r)
+                    self._set_main_splitter_sizes(
+                        [_cur_l, _mid, _cur_r], [0, 100, 22])
+            except Exception:
+                pass
             # [v2.34.1] 設定変更を実行中のスライドショーへ即時反映
             fv = getattr(self, "_full_viewer", None)
             if fv is not None and fv.isVisible():
@@ -21268,28 +21911,6 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-    def _open_pane_dialog(self):
-        sizes = self._splitter.sizes()
-        left  = sizes[0] if sizes else 190
-        right = sizes[2] if len(sizes)>2 else 320
-
-        dlg = QDialog(self); dlg.setWindowTitle(T("パネル幅の設定"))
-        dlg.setFixedSize(320, 180)
-        fl = QFormLayout(dlg)
-        l_spin = QSpinBox(); l_spin.setRange(80,600); l_spin.setValue(left)
-        r_spin = QSpinBox(); r_spin.setRange(80,800); r_spin.setValue(right)
-        fl.addRow(T("左パネル幅 (px):"), l_spin)
-        fl.addRow(T("右パネル幅 (px):"), r_spin)
-        bf = QHBoxLayout(); bf.addStretch()
-        ok = QPushButton(T("適用")); ok.setObjectName("accent")
-        ok.clicked.connect(lambda: (
-            self._set_main_splitter_sizes([l_spin.value(), 9999, r_spin.value()], [0, 100, 22]),
-            dlg.accept()))
-        bf.addWidget(ok)
-        fl.addRow(bf)
-        dlg.exec()
-
-    # ══ ステータスバー ════════════════════════════════════════════════════
     def _init_console_panel(self):
         """コンソールパネルを _main_container に追加する。"""
         self._console = _ConsolePanel(self)

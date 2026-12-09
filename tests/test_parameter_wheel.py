@@ -227,8 +227,8 @@ class ParameterWheelTests(unittest.TestCase):
                 return QDialog.DialogCode.Rejected
 
             with patch.object(pv.QDialog, "exec", capture_exec):
-                win._open_pane_dialog()
-                exercise("PanelWidthDialog", captured_dialogs[-1])
+                # [v2.43.51] V41 #3: pane-width dialog abolished; the
+                # spins now live in SettingsDialog (exercised above).
                 win._overlay_adjust(str(image_path))
                 exercise("LogoAdjustDialog", captured_dialogs[-1])
         finally:

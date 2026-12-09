@@ -123,6 +123,15 @@ class RealGlReadbackTests(unittest.TestCase):
         self.view.resize(*SIZE)
         self.view.move(40, 40)
         self.view.set_image(_photo())
+        # [v2.43.51] V41 #0: pin full quality for deterministic readback.
+        # Root cause of the full-suite-only silence residual (ratio
+        # 0.079 / silent=1.127): on slower GL stacks the frame-time
+        # QualityGovernor degrades mid-test (Lv2 = 0.75x scene), so the
+        # silent frames render at a reduced internal scale and every
+        # pixel differs from the Lv0 baseline by resampling alone.
+        # Reproduced exactly with set_frame_budget_ms(0.1): silent=1.125,
+        # ratio=0.0780, level=2. Pinning "high" (Lv0) removes it.
+        self.view.set_quality_mode("high")
         self.view.show()
         self.app.processEvents()
         for _ in range(3):
