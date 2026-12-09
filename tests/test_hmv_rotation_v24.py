@@ -20,7 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.argv = ["png_viewer.py"]
 sys.path.insert(0, str(ROOT))
 
-from hmv.contracts import EFFECT_SPECS
+from hmv.contracts import EFFECT_SPECS, effect_category
 from hmv.rotation import (MOD_HI, MOD_LO, ROTATION_MAX, ROTATION_MIN,
                           SAFE_FLASH_MAX, RandomRotation)
 
@@ -48,11 +48,17 @@ class RotationTests(unittest.TestCase):
     def test_count_3_to_5_or_all(self):
         rng = random.Random(7)
         rot = RandomRotation(rng=rng)
-        # 有効数が足りない場合は全部
+        # [v2.43.50] V38 Part5 R: outline/glow share the 発光・輪郭
+        # category, so even a tiny pool shows at most one per category
+        # (one per available category = 2 here), never two of a kind.
         small = ["outline", "glow", "particles"]
-        self.assertEqual(rot.update(0, small), frozenset(small))
-        # 5 個以上有効なら 3〜5 個
+        sel_small = rot.update(0, small)
+        self.assertEqual(len(sel_small), 2)
+        self.assertIn("particles", sel_small)
+        self.assertEqual(len({effect_category(k) for k in sel_small}), 2)
+        # 5 個以上有効なら 3〜5 個（小プールとは別インスタンスで測る）
         enabled = ALL_KEYS[:12]
+        rot = RandomRotation(rng=random.Random(7))
         counts = set()
         for beat in range(0, 256, 4):
             sel = rot.update(beat, enabled)

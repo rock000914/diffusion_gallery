@@ -242,7 +242,10 @@ from hmv.config import (
     effect_context_values, get_effect_setting, normalize_effect_config, set_effect_setting,
 )
 from hmv.contracts import (
+    EFFECT_CATEGORIES,
+    EFFECT_CATEGORY_BY_KEY,
     EFFECT_SPECS,
+    EFFECT_SPEC_BY_KEY,
     AudioSnapshot,
     EffectContext,
     MusicEventKind,
@@ -361,7 +364,7 @@ class _ParameterWheelFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.49"
+APP_VERSION  = "v2.43.50"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -2812,6 +2815,7 @@ HMV_PRESET_DEFAULTS = {
     "ss_audio_random": True,
     "ss_reactive_enabled": False,
     "ss_reactive_intensity": 65,
+    "ss_overall_strength": 100,   # [v2.43.50] V38 Part5 T (0-200%)
     "ss_reactive_edm": True,
     "ss_reactive_outline": True,
     "ss_reactive_zoom": True,
@@ -7183,11 +7187,27 @@ class FullViewer(QDialog):
         # [v2.43.49] V38 M/N: effect dropdown (all effects) + fixed-width
         # name display, so the prev/next buttons never shift position.
         self._fx_combo = QComboBox()
-        for _fx_spec in EFFECT_SPECS:
-            self._fx_combo.addItem(_fx_spec.label, _fx_spec.key)
+        # [v2.43.50] V38 Part5 S: grouped by category headings (shared
+        # contracts.EFFECT_CATEGORIES definition; heading rows are
+        # disabled so they cannot be selected).
+        for _cat_label, _cat_keys in EFFECT_CATEGORIES:
+            _head_row = self._fx_combo.count()
+            self._fx_combo.addItem(_cat_label)
+            _head_item = self._fx_combo.model().item(_head_row)
+            if _head_item is not None:
+                _head_item.setFlags(
+                    _head_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+                _head_item.setEnabled(False)
+                _bold = QFont(_head_item.font())
+                _bold.setBold(True)
+                _head_item.setFont(_bold)
+            for _fx_key in _cat_keys:
+                _fx_spec = EFFECT_SPEC_BY_KEY[_fx_key]
+                self._fx_combo.addItem(_fx_spec.label, _fx_spec.key)
         _fx_fm = self._fx_combo.fontMetrics()
-        _fx_max_w = max(_fx_fm.horizontalAdvance(_s.label)
-                        for _s in EFFECT_SPECS)
+        _fx_max_w = max(
+            [_fx_fm.horizontalAdvance(_s.label) for _s in EFFECT_SPECS]
+            + [_fx_fm.horizontalAdvance(_c) for _c, _ in EFFECT_CATEGORIES])
         self._fx_combo.setFixedWidth(_fx_max_w + 44)
         self._fx_name_lbl.setFixedWidth(
             _fx_max_w + _fx_fm.horizontalAdvance("（解析中…）") + 10)
@@ -8302,19 +8322,37 @@ class FullViewer(QDialog):
         self._fx_name_lbl.setVisible(visible)
         self._fx_combo.setVisible(visible)
         # [v2.43.49] V38 M: the dropdown follows button cycling.
-        if visible and self._fx_combo.currentIndex() != self._fx_view_index:
-            self._fx_combo.blockSignals(True)
-            self._fx_combo.setCurrentIndex(self._fx_view_index)
-            self._fx_combo.blockSignals(False)
+        # [v2.43.50] V38 Part5 S: rows include category headings, so
+        # sync by effect key (findData), not by raw row index.
+        if visible:
+            _row = self._fx_combo.findData(
+                EFFECT_SPECS[self._fx_view_index].key)
+            if _row >= 0 and self._fx_combo.currentIndex() != _row:
+                self._fx_combo.blockSignals(True)
+                self._fx_combo.setCurrentIndex(_row)
+                self._fx_combo.blockSignals(False)
         # [v2.43.49] V38 N: name label width is fixed (set at creation);
         # only the text changes, so neighbouring buttons never move.
         self._fx_name_lbl.setText(self._fx_view_label())
 
     def _on_fx_combo_changed(self, index):
-        if (not self._fx_view_mode or index < 0
-                or index == self._fx_view_index):
+        if not self._fx_view_mode or index < 0:
             return
-        self._fx_view_index = index
+        # [v2.43.50] V38 Part5 S: heading rows carry no key; revert.
+        key = self._fx_combo.itemData(index)
+        if key is None:
+            _row = self._fx_combo.findData(
+                EFFECT_SPECS[self._fx_view_index].key)
+            if _row >= 0:
+                self._fx_combo.blockSignals(True)
+                self._fx_combo.setCurrentIndex(_row)
+                self._fx_combo.blockSignals(False)
+            return
+        _index_by_key = {spec.key: i for i, spec in enumerate(EFFECT_SPECS)}
+        new_index = _index_by_key.get(str(key), self._fx_view_index)
+        if new_index == self._fx_view_index:
+            return
+        self._fx_view_index = new_index
         self._sync_fx_view_controls()
         self._sync_hmv_source_visibility()
 
@@ -9226,6 +9264,14 @@ class FullViewer(QDialog):
             self._hmv_rotation = rotation
         if selected is None:
             candidates = [key for key, is_on in enabled.items() if is_on]
+            # [v2.43.50] V38 Part5 R: the always-on energy_aura occupies
+            # its category slot, so rotation must not add a second
+            # 発光・輪郭 effect alongside it.
+            if bool(config.get("ss_reactive_energy_aura_always", False)):
+                _aura_cat = EFFECT_CATEGORY_BY_KEY.get("energy_aura", "")
+                candidates = [k for k in candidates
+                              if EFFECT_CATEGORY_BY_KEY.get(k) != _aura_cat]
+                candidates.append("energy_aura")
             selected = rotation.update(
                 int(getattr(snapshot, "beat_index", 0) or 0), candidates,
                 section=getattr(snapshot, "section", None),
@@ -9254,6 +9300,12 @@ class FullViewer(QDialog):
             mod = rotation.modulation(key, now_mono, dt=min(0.25, max(1.0 / 240.0, dt_mod or 1.0 / 60.0)))
             strengths[key] = max(0.0, min(200.0, strengths[key] * mod))
         intensity = min(2.0, self._reactive_intensity() * directive.master_intensity)
+        # [v2.43.50] V38 Part5 T: overall strength multiplier (0-200%).
+        try:
+            _overall = float(self._audio_cfg("ss_overall_strength", 100) or 100) / 100.0
+        except (TypeError, ValueError):
+            _overall = 1.0
+        overall_strength = max(0.0, min(2.0, _overall))
         kick_owns_beat = False
         probe = getattr(self, "_beat_has_kick_pulse", None)
         if callable(probe):
@@ -9268,6 +9320,7 @@ class FullViewer(QDialog):
             snapshot=snapshot,
             elapsed_ms=snapshot.position_ms,
             intensity=intensity,
+            overall_strength=overall_strength,
             viewport_width=self._scene_widget.viewport().width(),
             viewport_height=self._scene_widget.viewport().height(),
             device_pixel_ratio=self._scene_widget.devicePixelRatioF(),
@@ -14290,6 +14343,28 @@ class SettingsDialog(QDialog):
                 control = EffectControl(spec, enabled=setting.enabled, strength=setting.strength)
                 self._hmv_setting_controls[spec.key] = control
                 self._hmv_setting_grid.add_control(control)
+            # [v2.43.50] V38 Part5 T: overall strength slider (0-200%).
+            overall_row = QHBoxLayout()
+            overall_row.addWidget(QLabel(T("全体の強さ:")))
+            self._ss_overall_strength = QSlider(Qt.Orientation.Horizontal)
+            self._ss_overall_strength.setRange(0, 200)
+            self._ss_overall_strength.setSingleStep(5)
+            self._ss_overall_strength.setPageStep(10)
+            try:
+                _overall_init = int(self._cfg.get("ss_overall_strength", 100))
+            except (TypeError, ValueError):
+                _overall_init = 100
+            self._ss_overall_strength.setValue(max(0, min(200, _overall_init)))
+            self._ss_overall_value = QLabel(
+                f"{self._ss_overall_strength.value()}%")
+            self._ss_overall_value.setMinimumWidth(44)
+            self._ss_overall_value.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self._ss_overall_strength.valueChanged.connect(
+                lambda v: self._ss_overall_value.setText(f"{v}%"))
+            overall_row.addWidget(self._ss_overall_strength, 1)
+            overall_row.addWidget(self._ss_overall_value)
+            reactive_effects_layout.addLayout(overall_row)
             effects_bulk_row = QHBoxLayout()
             self._hmv_setting_all_on = QPushButton(T("全てON"))
             self._hmv_setting_all_on.clicked.connect(
@@ -14548,6 +14623,9 @@ class SettingsDialog(QDialog):
                 self._cfg["ss_bgm_wavesync"] = bool(self._ss_bgm_wavesync.isChecked())
             self._cfg["ss_reactive_enabled"] = bool(self._ss_reactive_enabled.isChecked())
             self._cfg["ss_reactive_intensity"] = int(self._ss_reactive_intensity.value())
+            if hasattr(self, "_ss_overall_strength"):
+                # [v2.43.50] V38 Part5 T: overall strength (percent).
+                self._cfg["ss_overall_strength"] = int(self._ss_overall_strength.value())
             self._cfg["ss_reactive_edm"] = bool(self._ss_reactive_edm.isChecked())
             if hasattr(self, "_aura_always"):
                 self._cfg["ss_reactive_energy_aura_always"] = bool(self._aura_always.isChecked())

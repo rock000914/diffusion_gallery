@@ -140,11 +140,18 @@ class FxViewMode11Tests(unittest.TestCase):
     def test_fx_combo_selects_effect_and_buttons_stay_in_sync(self):
         # [v2.43.49] V38 M: dropdown over all effects, immediate switch,
         # buttons remain and the dropdown follows button cycling.
+        # [v2.43.50] V38 Part5 S: rows are grouped under category
+        # headings (10 heading rows + 39 effect rows).
         self.viewer._fx_view_btn.setChecked(True)
         combo = self.viewer._fx_combo
-        self.assertEqual(combo.count(), len(pv.EFFECT_SPECS))
+        effect_rows = [i for i in range(combo.count())
+                       if combo.itemData(i) is not None]
+        heading_rows = [i for i in range(combo.count())
+                        if combo.itemData(i) is None]
+        self.assertEqual(len(effect_rows), len(pv.EFFECT_SPECS))
+        self.assertEqual(len(heading_rows), len(pv.EFFECT_CATEGORIES))
         self.assertTrue(combo.isVisible())
-        combo.setCurrentIndex(5)
+        combo.setCurrentIndex(combo.findData(pv.EFFECT_SPECS[5].key))
         self.app.processEvents()
         self.assertEqual(self.viewer._fx_view_index, 5)
         self.assertEqual(self.viewer._fx_view_effect_key(),
@@ -153,11 +160,11 @@ class FxViewMode11Tests(unittest.TestCase):
                          self.viewer._fx_view_label())
         self.viewer._fx_next_btn.click()
         self.assertEqual(self.viewer._fx_view_index, 6)
-        self.assertEqual(combo.currentIndex(), 6)
+        self.assertEqual(combo.currentData(), pv.EFFECT_SPECS[6].key)
         self.viewer._fx_prev_btn.click()
         self.viewer._fx_prev_btn.click()
         self.assertEqual(self.viewer._fx_view_index, 4)
-        self.assertEqual(combo.currentIndex(), 4)
+        self.assertEqual(combo.currentData(), pv.EFFECT_SPECS[4].key)
 
     def test_fx_name_label_and_combo_widths_are_fixed(self):
         # [v2.43.49] V38 N: name/combo widths never change with the
@@ -182,6 +189,24 @@ class FxViewMode11Tests(unittest.TestCase):
         try:
             self.assertGreaterEqual(dialog.height(), 600)
             self.assertGreaterEqual(dialog.width(), 720)
+        finally:
+            dialog.close()
+
+    def test_settings_overall_strength_slider_saves(self):
+        # [v2.43.50] V38 Part5 T: overall-strength slider 0-200%
+        # (default 100%) persisted under ss_overall_strength.
+        dialog = pv.SettingsDialog(self.parent, self.config, [".png"], "loop")
+        try:
+            slider = dialog._ss_overall_strength
+            self.assertEqual(slider.minimum(), 0)
+            self.assertEqual(slider.maximum(), 200)
+            self.assertEqual(slider.value(), 100)
+            self.assertEqual(dialog._ss_overall_value.text(), "100%")
+            slider.setValue(150)
+            self.app.processEvents()
+            self.assertEqual(dialog._ss_overall_value.text(), "150%")
+            dialog._save()
+            self.assertEqual(dialog._cfg["ss_overall_strength"], 150)
         finally:
             dialog.close()
 

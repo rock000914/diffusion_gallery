@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from hmv.contracts import (
+    EFFECT_CATEGORIES,
     EFFECT_SPECS,
     AudioSnapshot,
     EffectContext,
@@ -627,10 +628,15 @@ class HmvEffectTests(unittest.TestCase):
         grid.show()
         self.app.processEvents()
         self.assertEqual(len(grid.controls), len(EFFECT_SPECS))
-        self.assertEqual(grid._layout.rowCount(), (len(EFFECT_SPECS) + 1) // 2)
-        for index, control in enumerate(grid.controls.values()):
+        # [v2.43.50] V38 Part5 S: grouped under category headings -
+        # one heading row per category plus ceil(n/2) control rows.
+        expected_rows = sum(1 + (len(keys) + 1) // 2
+                            for _label, keys in EFFECT_CATEGORIES)
+        self.assertEqual(grid._layout.rowCount(), expected_rows)
+        self.assertEqual(len(grid.headings), len(EFFECT_CATEGORIES))
+        for control in grid.controls.values():
             position = grid._layout.getItemPosition(grid._layout.indexOf(control))
-            self.assertEqual(position, (index // 2, index % 2, 1, 1))
+            self.assertEqual(position[2:], (1, 1))
             self.assertTrue(control._compact)
         before = len(states)
         grid.set_all_enabled(True)

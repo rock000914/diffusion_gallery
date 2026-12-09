@@ -237,12 +237,44 @@ EFFECT_SPECS: tuple[EffectSpec, ...] = (
 EFFECT_SPEC_BY_KEY: Mapping[str, EffectSpec] = MappingProxyType(
     {spec.key: spec for spec in EFFECT_SPECS})
 
+# [v2.43.50] V38 Part5 R: the single category definition shared by the
+# rotation/DJ selection, the settings UI and the FX dropdown. Every
+# effect belongs to exactly one category; rotation shows at most one
+# effect per category at a time.
+EFFECT_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("拡大・パルス", ("kick_pulse", "beat_zoom", "beat_shock")),
+    ("歪み・変形", ("distortion_ripple", "warp_tunnel", "prism_distortion",
+                    "vortex", "liquid_metal", "pixel_sort")),
+    ("色・干渉", ("rgb_glitch", "color_rotation", "color_liquid", "scanline")),
+    ("発光・輪郭", ("outline", "glow", "flash", "beat_flash", "energy_aura",
+                   "flare_burst", "plasma_burst")),
+    ("波形・リング", ("line_ripple", "bass_shockwave", "energy_ring",
+                     "audio_ring", "spectrum")),
+    ("光線", ("laser_sweep", "spotlight_laser", "laser_curtain",
+             "moving_light", "electric_arc")),
+    ("粒子", ("particles", "particle_burst", "confetti", "spark_shower")),
+    ("残像・時間", ("motion_echo", "time_stop")),
+    ("空間・分割", ("screen_split", "wireframe_space")),
+    ("雰囲気", ("smoke",)),
+)
+EFFECT_CATEGORY_BY_KEY: Mapping[str, str] = MappingProxyType(
+    {key: label for label, keys in EFFECT_CATEGORIES for key in keys})
+
+
+def effect_category(key: str) -> str:
+    """Category label for an effect key ('' when uncategorised)."""
+    return EFFECT_CATEGORY_BY_KEY.get(key, "")
+
 
 @dataclass(frozen=True, slots=True)
 class EffectContext:
     snapshot: AudioSnapshot = field(default_factory=AudioSnapshot)
     elapsed_ms: float = 0.0
     intensity: float = 1.0
+    # [v2.43.50] V38 Part5 T: overall strength multiplier (0.0-2.0;
+    # falls back to the ss_overall_strength setting percent / 100 in
+    # the app path). Individual strengths are untouched.
+    overall_strength: float = 1.0
     viewport_width: int = 0
     viewport_height: int = 0
     device_pixel_ratio: float = 1.0
@@ -260,6 +292,8 @@ class EffectContext:
     def __post_init__(self) -> None:
         object.__setattr__(self, "elapsed_ms", max(0.0, float(self.elapsed_ms)))
         object.__setattr__(self, "intensity", _clamp(self.intensity, 0.0, 2.0))
+        object.__setattr__(self, "overall_strength",
+                           _clamp(self.overall_strength, 0.0, 2.0))
         object.__setattr__(self, "viewport_width", max(0, int(self.viewport_width)))
         object.__setattr__(self, "viewport_height", max(0, int(self.viewport_height)))
         object.__setattr__(self, "device_pixel_ratio", _clamp(self.device_pixel_ratio, 0.5, 4.0))
@@ -287,7 +321,10 @@ class EffectContext:
         return _clamp(self.strengths.get(key, default), 0.0, 200.0)
 
     def scaled_strength(self, key: str) -> float:
-        return _clamp(self.intensity * self.strength(key) / 100.0, 0.0, 4.0)
+        # [v2.43.50] V38 Part5 T: final strength = intensity x overall
+        # x the per-effect setting (individual settings unchanged).
+        return _clamp(self.intensity * self.overall_strength
+                      * self.strength(key) / 100.0, 0.0, 4.0)
 
 
 @dataclass(frozen=True, slots=True)

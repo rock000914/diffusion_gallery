@@ -21,6 +21,8 @@ import random
 import time
 import zlib
 
+from hmv.contracts import EFFECT_CATEGORY_BY_KEY
+
 ROTATION_MIN = 3
 ROTATION_MAX = 5
 
@@ -65,23 +67,52 @@ class RandomRotation:
         # ログは保持（監査用）。reset で消さない。
 
     # ---------------- selection ----------------
+    # [v2.43.50] V38 Part5 R: at most one effect per category at a time.
+    # The category of an unknown key falls back to the key itself, so
+    # uncategorised candidates never block each other.
+    @staticmethod
+    def _category_of(key: str) -> str:
+        return EFFECT_CATEGORY_BY_KEY.get(key) or key
+
+    def _sample_capped(self, pool: list[str], k: int) -> frozenset[str]:
+        by_cat: dict[str, list[str]] = {}
+        for key in pool:
+            by_cat.setdefault(self._category_of(key), []).append(key)
+        cats = list(by_cat)
+        k = max(0, min(int(k), len(cats), len(pool)))
+        if k == 0:
+            return frozenset()
+        picked = self._rng.sample(cats, k)
+        return frozenset(self._rng.choice(by_cat[c]) for c in picked)
+
     def _choose(self, candidates: list[str]) -> frozenset[str]:
         pool = sorted(set(candidates))
         n = len(pool)
         if n == 0:
             return frozenset()
-        if n <= ROTATION_MIN:
-            return frozenset(pool)
-        k = self._rng.randint(ROTATION_MIN, min(ROTATION_MAX, n))
-        chosen = frozenset(self._rng.sample(pool, k))
+        n_cats = len({self._category_of(p) for p in pool})
+        k_max = min(ROTATION_MAX, n, n_cats)
+        k_min = min(ROTATION_MIN, k_max)
+        k = self._rng.randint(k_min, k_max) if k_max > k_min else k_max
+        chosen = self._sample_capped(pool, k)
         # 直前とまったく同じ組み合わせは、他に候補がある限り選ばない
         if chosen == self._last and n > k:
-            # 1 要素入れ替えて必ず変える
-            lst = list(chosen)
-            outside = [p for p in pool if p not in chosen]
-            if outside:
-                lst[self._rng.randrange(len(lst))] = self._rng.choice(outside)
-                chosen = frozenset(lst)
+            for _ in range(8):
+                alt = self._sample_capped(pool, k)
+                if alt != chosen:
+                    chosen = alt
+                    break
+            else:
+                # 1 要素入れ替えて必ず変える（カテゴリー上限は維持）
+                lst = list(chosen)
+                used = {self._category_of(p) for p in lst}
+                replaced = lst[self._rng.randrange(len(lst))]
+                outside = [p for p in pool if p not in chosen
+                           and (self._category_of(p) == self._category_of(replaced)
+                                or self._category_of(p) not in used)]
+                if outside:
+                    lst[lst.index(replaced)] = self._rng.choice(outside)
+                    chosen = frozenset(lst)
         return chosen
 
     def update(self, beat_index: int, candidates: list[str],
@@ -226,9 +257,10 @@ class DjRotation(RandomRotation):
         pool = sorted(set(candidates))
         if (str(getattr(self._section, "value", self._section)) == "drop"
                 and self._drop_intensity >= 0.7 and pool):
+            # [v2.43.50] V38 Part5 R: the peak burst also honours the
+            # one-per-category cap (count clamps to the category count).
             count = min(len(pool), max(5, min(7, len(pool))))
-            return frozenset(pool[:count] if len(pool) <= count
-                             else self._rng.sample(pool, count))
+            return self._sample_capped(pool, count)
         return super()._choose(candidates)
 
     def _advance(self, beat_index: int, candidates: list[str]) -> frozenset[str]:

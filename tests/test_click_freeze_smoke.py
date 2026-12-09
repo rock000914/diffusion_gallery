@@ -654,7 +654,11 @@ class ClickFreezeSmokeTests(unittest.TestCase):
         dialog = pv.SettingsDialog(parent, config, [".png"], "loop")
         try:
             self.assertEqual(len(dialog._hmv_setting_grid.controls), len(pv.EFFECT_SPECS))
-            self.assertEqual(dialog._hmv_setting_grid._layout.rowCount(), (len(pv.EFFECT_SPECS) + 1) // 2)
+            # [v2.43.50] V38 Part5 S: grouped under category headings.
+            self.assertEqual(
+                dialog._hmv_setting_grid._layout.rowCount(),
+                sum(1 + (len(keys) + 1) // 2
+                    for _label, keys in pv.EFFECT_CATEGORIES))
             dialog._hmv_setting_all_on.click()
             self.assertTrue(all(
                 control.toggle.isChecked()

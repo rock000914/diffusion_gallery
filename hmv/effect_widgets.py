@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from hmv.contracts import EFFECT_SPECS, EffectSpec
+from hmv.contracts import EFFECT_CATEGORIES, EFFECT_SPECS, EffectSpec, effect_category
 
 
 _SPEC_BY_KEY = {spec.key: spec for spec in EFFECT_SPECS}
@@ -307,12 +307,18 @@ class EffectControl(QWidget):
 
 
 class EffectGrid(QWidget):
-    """縦長を抑えた2列の効果一覧。個別操作は EffectControl のまま利用する。"""
+    """縦長を抑えた2列の効果一覧。個別操作は EffectControl のまま利用する。
+
+    [v2.43.50] V38 Part5 S: controls are grouped under category
+    headings (the shared contracts.EFFECT_CATEGORIES definition), in
+    category order regardless of insertion order.
+    """
 
     def __init__(self, parent: QWidget | None = None, *, columns: int = 2) -> None:
         super().__init__(parent)
         self._columns = max(1, int(columns))
         self._controls: dict[str, EffectControl] = {}
+        self._headings: dict[str, QLabel] = {}
         self._layout = QGridLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setHorizontalSpacing(6)
@@ -324,11 +330,54 @@ class EffectGrid(QWidget):
     def controls(self) -> Mapping[str, EffectControl]:
         return self._controls
 
+    @property
+    def headings(self) -> Mapping[str, QLabel]:
+        """Category label -> heading widget (only categories present)."""
+        return self._headings
+
     def add_control(self, control: EffectControl) -> None:
         control.set_compact(True)
-        index = len(self._controls)
         self._controls[control.spec.key] = control
-        self._layout.addWidget(control, index // self._columns, index % self._columns)
+        self._rebuild_layout()
+
+    def _heading_for(self, category: str) -> QLabel:
+        label = self._headings.get(category)
+        if label is None:
+            label = QLabel(category, self)
+            label.setStyleSheet(
+                "color:#7ddcff; font-size:9pt; font-weight:bold;"
+                " padding: 4px 2px 1px 2px;")
+            self._headings[category] = label
+        return label
+
+    def _rebuild_layout(self) -> None:
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(self)
+        by_category: dict[str, list[EffectControl]] = {}
+        for control in self._controls.values():
+            by_category.setdefault(effect_category(control.spec.key),
+                                   []).append(control)
+        ordered = [label for label, _keys in EFFECT_CATEGORIES
+                   if label in by_category]
+        ordered += [c for c in by_category if c not in ordered]
+        row = 0
+        for category in ordered:
+            if category:
+                self._layout.addWidget(self._heading_for(category),
+                                       row, 0, 1, self._columns)
+                row += 1
+            for index, control in enumerate(by_category[category]):
+                self._layout.addWidget(
+                    control, row + index // self._columns,
+                    index % self._columns)
+            row += (len(by_category[category]) + self._columns - 1) // self._columns
+        # drop headings for categories that are no longer present
+        for category in list(self._headings):
+            if category not in by_category:
+                self._headings.pop(category).deleteLater()
 
     def set_all_enabled(self, enabled: bool, *, emit: bool = False) -> None:
         for control in self._controls.values():
