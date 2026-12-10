@@ -561,27 +561,38 @@ class AudioFeatureAnalyzer:
 
     @staticmethod
     def content_digest(path: str | os.PathLike[str]) -> str:
-        """Size + sampled SHA-256 of the file content (sync-safe identity).
+        """Size + SHA-256 of the file content (sync-safe identity).
 
-        Full files up to 4 MiB are hashed; larger files hash the first,
-        middle and last 1 MiB plus the size, which is enough to notice a
-        replaced or edited track without reading a whole medley from Drive.
+        [v2.43.54] V44 M17: 従来の「先頭/中央/末尾1MiBのみ」サンプリングでは
+        未サンプリング領域だけが異なる別音源に旧キャッシュが誤ヒットし得た。
+        64MiBまでは全体をハッシュし、それより大きいファイルは256KiB間隔で
+        16KiBずつ稠密サンプリング（＋末尾）する。解析自体がファイル全体を
+        読むため、64MiB以下では追加の読み取りコストはほぼ無い。
         """
         file_path = Path(path)
         size = file_path.stat().st_size
         chunk = 1 << 20
         digest = hashlib.sha256()
         digest.update(str(size).encode("ascii"))
+        full_limit = 64 << 20
         with file_path.open("rb") as handle:
-            if size <= chunk * 4:
+            if size <= full_limit:
                 for block in iter(lambda: handle.read(chunk), b""):
                     digest.update(block)
             else:
-                digest.update(handle.read(chunk))
-                handle.seek(size // 2)
-                digest.update(handle.read(chunk))
-                handle.seek(max(0, size - chunk))
-                digest.update(handle.read(chunk))
+                stride = 256 << 10
+                sample = 16 << 10
+                pos = 0
+                while pos < size:
+                    handle.seek(pos)
+                    data = handle.read(min(sample, size - pos))
+                    digest.update(pos.to_bytes(8, "little"))
+                    digest.update(data)
+                    pos += stride
+                tail_at = max(0, size - sample)
+                handle.seek(tail_at)
+                digest.update(tail_at.to_bytes(8, "little"))
+                digest.update(handle.read(sample))
         return digest.hexdigest()
 
     def _cache_path(self, key: str) -> Path:

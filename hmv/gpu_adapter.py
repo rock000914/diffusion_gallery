@@ -176,6 +176,15 @@ class GpuFxAdapter:
         self._frozen = False
         self._context: EffectContext | None = None
         self._arc_energy = 0.0
+        # [v2.43.54] V44 M24: 遅延生成されていた状態も全て初期化する。
+        self._arc_y = 0.5
+        self._arc_angle = 0.0
+        self._outline_echoes: list = []
+        self._line_env = 0.0
+        self._laser_x = 0.5
+        self._laser_last_sweep = -1
+        self._flares: list = []
+        self._echo_last_reset = -10.0
         self._particles: list = []  # [kind, age, life, x, y, vx, vy,
                                     #  gravity, strength, size, color]
         self._rng = random.Random(0x484D56)
@@ -216,14 +225,17 @@ class GpuFxAdapter:
         self._frozen = self._tstop_held is not None
         if not self._frozen:
             self._elapsed += dt
+        # [v2.43.54] V44 M25: 凍結中はエンベロープ減衰・粒子の加齢も止める。
+        # CPU 経路（dt_eff=0 を全体に渡す）と挙動を揃える。
+        dt_eff = 0.0 if self._frozen else dt
         visual_count = sum(active.values())
         guard = 1.0 / (1.0 + 0.10 * max(0, visual_count - 4))
         if visual_count >= 8:
             guard *= 1.0 - 0.18 * context.snapshot.drop_intensity
         guard = _clamp(guard, 0.80, 1.0)
-        strengths = self._process_events(context, event_list, dt, active,
+        strengths = self._process_events(context, event_list, dt_eff, active,
                                          guard)
-        return self._build_params(context, active, guard, strengths, dt)
+        return self._build_params(context, active, guard, strengths, dt_eff)
 
     # ------------------------------------------------------------- events
     def _response(self, key: str) -> float:
@@ -686,7 +698,7 @@ class GpuFxAdapter:
                     self._laser_x = self._rng.uniform(0.08, 0.92)   # 次の位置（拍/小節境界）
                 self._laser_phase = self._laser_x
             else:
-                self._laser_x = self._rng.uniform(0.08, 0.92)
+                # [v2.43.54] V44 M26: BPM未検出/停止時は位置を固定する。
                 self._laser_phase = self._laser_x
             p.laser_phase = self._laser_phase
             p.laser_color = _neon_color(self._laser_phase * 0.8)

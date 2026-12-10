@@ -348,13 +348,23 @@ class P2EffectRenderer:
             return
         self._aura.setPixmap(_aura_pixmap(self._display, QColor(255, 255, 255)))
         self._aura_ready = True
+        # [v2.43.54] V44 M27: 色の量子化キャッシュも無効化する。
+        self._aura_color_hue = -1
 
     def _apply_aura_color(self, context) -> None:
         # [v2.43.40] オーラ色がゆっくり変化（固定色 `_AURA_COLOR` をやめる）。
-        if self._display.isNull():
+        # [v2.43.54] V44 M27: 全画像の再生成（ぼかし含む）を毎フレーム行わず、
+        # 白ベースのα形状をキャッシュして色相を6°刻みに量子化し、変化した
+        # ときだけ安い SourceIn ティントで付け替える。
+        if self._display.isNull() or not self._aura_ready:
             return
-        color = QColor.fromHsv(int((self._elapsed * 30.0) % 360.0), 200, 255)
-        self._aura.setPixmap(_aura_pixmap(self._display, color))
+        hue = int((self._elapsed * 30.0) % 360.0)
+        qhue = (hue // 6) * 6
+        if qhue == getattr(self, "_aura_color_hue", -1):
+            return
+        self._aura_color_hue = qhue
+        color = QColor.fromHsv(qhue, 200, 255)
+        self._aura.setPixmap(_channel_pixmap(self._aura.pixmap(), color))
 
     def set_visuals_suspended(self, suspended: bool) -> None:
         if self._disposed:
@@ -510,17 +520,22 @@ class P2EffectRenderer:
 
     def _update_aura(self, context: EffectContext, strength: float) -> None:
         # [v2.43.40] energy_aura: 色ゆっくり変化 + 常時表示（V25 #6）。
+        # [v2.43.54] V44 M27: 無効・強度0のフレームでは生成も tint もしない。
         on = context.effect_enabled("energy_aura")
-        visible = on and strength > 0.0 and not self._aura.pixmap().isNull()
+        if not on or strength <= 0.0:
+            self._aura.setVisible(False)
+            return
         self._ensure_aura()
-        # 常時表示は _hmv_render_snapshot で enabled+strength を底上げ済み。
-        if visible:
-            pulse = 1.0 + context.snapshot.bass * 0.025 * min(2.0, strength)
-            self._aura.setScale(self._display_scale * pulse)
-            opacity = min(0.75, (0.14 + context.snapshot.bass * 0.45) * strength)
-            self._aura.setOpacity(opacity)
-        self._aura.setVisible(visible)
+        if self._aura.pixmap().isNull():
+            self._aura.setVisible(False)
+            return
         self._apply_aura_color(context)
+        # 常時表示は _hmv_render_snapshot で enabled+strength を底上げ済み。
+        pulse = 1.0 + context.snapshot.bass * 0.025 * min(2.0, strength)
+        self._aura.setScale(self._display_scale * pulse)
+        opacity = min(0.75, (0.14 + context.snapshot.bass * 0.45) * strength)
+        self._aura.setOpacity(opacity)
+        self._aura.setVisible(True)
 
     def _update_spotlight(self, context: EffectContext, strength: float, dt: float) -> None:
         # [v2.43.46] V31 #4: 2-3 cones aiming from an edge source at a drifting

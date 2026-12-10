@@ -403,7 +403,7 @@ class _ReturnKeyFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.53"
+APP_VERSION  = "v2.43.54"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -1408,8 +1408,140 @@ def _atomic_write_json(target: Path, d: dict) -> bool:
                 pass
             raise
     except Exception as e:
-        print(f"{target.name}{Te(' の保存に失敗: ')}{e}")
+        _report_save_error(target.name, str(e))
         return False
+
+
+_SAVE_ERROR: str | None = None
+
+
+def _report_save_error(context: str, detail: str = "") -> None:
+    """[v2.43.54] V44 M1: 保存失敗を利用者にも見える形で知らせる。
+
+    print だけでは pythonw / frozen 環境で届かないため、ステータス表示へも出す
+    （メインウィンドウが存在する場合）。あわせて直近の失敗を記録しておく。
+    """
+    global _SAVE_ERROR
+    _SAVE_ERROR = f"{context}{Te(' の保存に失敗しました')}" + (f": {detail}" if detail else "")
+    print(_SAVE_ERROR)
+    try:
+        app = QApplication.instance()
+        if app is None:
+            return
+        # ワーカースレッドからはGUIに触らない（記録とprintのみ）。
+        if QThread.currentThread() is not app.thread():
+            return
+        mw_cls = globals().get("MainWindow")
+        if mw_cls is None:
+            return
+        for w in app.topLevelWidgets():
+            if isinstance(w, mw_cls) and hasattr(w, "_set_status"):
+                w._set_status(_SAVE_ERROR)
+                break
+    except Exception:
+        pass
+
+
+def _path_key(p) -> str:
+    """[v2.43.54] V44 M10: パス鍵の正規化。
+
+    Windows では大文字小文字と区切り文字（/ と \\）の違いを吸収する。
+    （マップドドライブ文字と UNC パスの同一視までは行わない。）
+    """
+    return os.path.normcase(str(p))
+
+
+def _dict_get_path(d: dict, p):
+    """正確一致→正規化一致の順で引く（移行途中データの混在に耐える）。"""
+    if p in d:
+        return d[p]
+    return d.get(_path_key(p))
+
+
+def _dict_pop_path(d: dict, p):
+    """正規化鍵→生鍵の順で取り出す（移行途中データの混在に耐える）。"""
+    k = _path_key(p)
+    if k in d:
+        return d.pop(k)
+    return d.pop(str(p), None)
+
+
+_CFG_WARNED_KEYS: set = set()
+
+
+def _warn_cfg_once(key, value, default) -> None:
+    """壊れた設定値の警告はキーごとに1回だけ出す（毎フレーム読み取りでも増殖させない）。"""
+    if key in _CFG_WARNED_KEYS:
+        return
+    _CFG_WARNED_KEYS.add(key)
+    print(Te(f"設定値 {key} が壊れています（{value!r}）。既定値 {default} を使用します。"))
+
+
+def _cfg_int(cfg, key, default, lo=None, hi=None) -> int:
+    """[v2.43.54] V44 M3: 設定値の型ガード付き整数読み取り。不正値は既定値。"""
+    v = cfg.get(key, default) if isinstance(cfg, dict) else default
+    try:
+        if isinstance(v, bool):
+            raise TypeError("bool is not int")
+        iv = int(v)
+    except (TypeError, ValueError, OverflowError):
+        _warn_cfg_once(key, v, default)
+        iv = default
+    if lo is not None:
+        iv = max(lo, iv)
+    if hi is not None:
+        iv = min(hi, iv)
+    return iv
+
+
+def _cfg_float(cfg, key, default, lo=None, hi=None) -> float:
+    """[v2.43.54] V44 M3: 設定値の型ガード付き浮動小数点読み取り（NaN拒否）。"""
+    v = cfg.get(key, default) if isinstance(cfg, dict) else default
+    try:
+        if isinstance(v, bool):
+            raise TypeError("bool is not float")
+        fv = float(v)
+        if fv != fv:  # NaN
+            raise ValueError("NaN")
+    except (TypeError, ValueError, OverflowError):
+        _warn_cfg_once(key, v, default)
+        fv = float(default)
+    if lo is not None:
+        fv = max(lo, fv)
+    if hi is not None:
+        fv = min(hi, fv)
+    return fv
+
+
+def _cfg_bool(cfg, key, default=False) -> bool:
+    """[v2.43.54] V44 M3: 設定値の型ガード付き真理値読み取り。"""
+    v = cfg.get(key, default) if isinstance(cfg, dict) else default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    return bool(default)
+
+
+def _sanitize_enabled_exts(value) -> list[str]:
+    """[v2.43.54] V44 M3: enabled_exts を拡張子文字列のリストとして検証する。
+
+    文字列が入っていた場合に文字集合として解釈せず既定値へ落とす。
+    """
+    if not isinstance(value, (list, tuple)):
+        return list(SUPPORTED_EXTS)
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        s = item.strip().lower()
+        if not s:
+            continue
+        if not s.startswith("."):
+            s = "." + s
+        if s not in out:
+            out.append(s)
+    return out or list(SUPPORTED_EXTS)
 
 
 def _resolve_cache_dir() -> Path:
@@ -1581,14 +1713,60 @@ def _build_app_icon() -> QIcon:
 # バージョンスタンプが変わっていれば既存キャッシュを自動削除する。
 _CACHE_FORMAT_VERSION = "3"  # フォーマット変更時にインクリメント ([v2.43.51] WebP化)
 _CACHE_VER_FILE = CACHE_DIR / ".fmt_version"
-try:
-    if not _CACHE_VER_FILE.exists() or _CACHE_VER_FILE.read_text().strip() != _CACHE_FORMAT_VERSION:
-        import shutil as _shutil
-        for _pat in ("*.raw", "*.webp"):
-            for _f in CACHE_DIR.glob(_pat):
+
+# [v2.43.54] V44 H2: サムネイルキャッシュの実ファイル名は MD5 hex 32文字＋
+# 対象拡張子のみ。削除系処理はこのパターンに一致するファイルだけを対象にし、
+# パターン外のユーザー画像（任意フォルダを指定された場合の実画像等）を
+# 絶対に消さない。
+_THUMB_CACHE_FILE_RE = re.compile(r"^[0-9a-f]{32}\.(?:webp|raw|pkl)$", re.IGNORECASE)
+
+
+def _is_thumb_cache_file(name: str) -> bool:
+    """サムネイルキャッシュ実ファイル名（MD5hex + .webp/.raw/.pkl）か。"""
+    return bool(_THUMB_CACHE_FILE_RE.match(name))
+
+
+def _iter_thumb_cache_files(directory) -> list[Path]:
+    """ディレクトリ内のキャッシュパターン一致ファイルだけを列挙する。"""
+    out: list[Path] = []
+    try:
+        with os.scandir(directory) as it:
+            for e in it:
+                if e.is_file() and _is_thumb_cache_file(e.name):
+                    out.append(Path(e.path))
+    except OSError:
+        pass
+    return out
+
+
+def _thumb_cache_foreign_count(directory) -> int:
+    """キャッシュパターンに一致しない .webp/.raw/.pkl の件数（警告用）。"""
+    n = 0
+    try:
+        with os.scandir(directory) as it:
+            for e in it:
+                if (e.is_file() and e.name.lower().endswith((".webp", ".raw", ".pkl"))
+                        and not _is_thumb_cache_file(e.name)):
+                    n += 1
+    except OSError:
+        pass
+    return n
+
+
+def _purge_stale_thumb_cache() -> None:
+    """起動時のキャッシュ形式掃除。パターン一致ファイルだけを消す。"""
+    try:
+        if not _CACHE_VER_FILE.exists() or _CACHE_VER_FILE.read_text().strip() != _CACHE_FORMAT_VERSION:
+            for _f in _iter_thumb_cache_files(CACHE_DIR):
                 try: _f.unlink()
-                except Exception: pass
-        _CACHE_VER_FILE.write_text(_CACHE_FORMAT_VERSION)
+                except OSError: pass
+            _CACHE_VER_FILE.write_text(_CACHE_FORMAT_VERSION)
+    except Exception:
+        pass
+
+
+try:
+    _purge_stale_thumb_cache()
 except Exception:
     pass
 
@@ -2638,7 +2816,7 @@ def save_cfg(d: dict) -> bool:
         lock = _lock_settings()
     except OSError as e:
         _SETTINGS_IO_BLOCKED = True
-        print(f"settings.json{Te(' の保存を中止: ')}{e}")
+        _report_save_error("settings.json", str(e))
         return False
     try:
         baseline = _SETTINGS_BASELINE if d is _SETTINGS_LOADED_CFG else None
@@ -2650,7 +2828,7 @@ def save_cfg(d: dict) -> bool:
         return True
     except OSError as e:
         _SETTINGS_IO_BLOCKED = True
-        print(f"settings.json{Te(' の保存を中止: ')}{e}")
+        _report_save_error("settings.json", str(e))
         return False
     finally:
         lock.unlock()
@@ -2667,6 +2845,7 @@ def _preserve_corrupt_json(path: Path):
 
 
 def load_ratings() -> dict:
+    """[v2.43.54] V44 M9/M10: 値を検証し（整数0〜5のみ採用）、鍵を正規化する。"""
     if not RATINGS_FILE.exists():
         return {}
     try:
@@ -2677,20 +2856,36 @@ def load_ratings() -> dict:
     if not isinstance(raw, dict):
         _preserve_corrupt_json(RATINGS_FILE)
         return {}
-    return raw
+    out = {}
+    for path, value in raw.items():
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        if not 0 <= value <= 5:
+            continue
+        out[_path_key(path)] = value
+    return out
 
 def save_ratings(d: dict):
     _atomic_write_json(RATINGS_FILE, d)
 
 def load_safety_overrides() -> dict:
+    """[v2.43.54] V44 M4/M10: 破損時は保全してから空にし、値の大小を正規化する。"""
+    if not SAFETY_FILE.exists():
+        return {}
     try:
         raw = json.loads(SAFETY_FILE.read_text("utf-8"))
-    except Exception:
+    except (OSError, ValueError, TypeError):
+        _preserve_corrupt_json(SAFETY_FILE)
         return {}
     if not isinstance(raw, dict):
+        _preserve_corrupt_json(SAFETY_FILE)
         return {}
-    return {str(path): value for path, value in raw.items()
-            if value in ("sfw", "nsfw")}
+    out = {}
+    for path, value in raw.items():
+        normalized = str(value).strip().lower()
+        if normalized in ("sfw", "nsfw"):
+            out[_path_key(path)] = normalized
+    return out
 
 def save_safety_overrides(d: dict):
     _atomic_write_json(SAFETY_FILE, d)
@@ -2701,13 +2896,12 @@ def apply_safety_overrides(paths: list[str], value: str):
     global SAFETY_OVERRIDES
     changed = 0
     for path in paths:
-        key = str(path)
+        key = _path_key(path)  # [v2.43.54] V44 M10
         if value == "auto":
-            if key in SAFETY_OVERRIDES:
-                SAFETY_OVERRIDES.pop(key, None)
+            if _dict_pop_path(SAFETY_OVERRIDES, path) is not None:
                 changed += 1
         elif value in ("sfw", "nsfw"):
-            if SAFETY_OVERRIDES.get(key) != value:
+            if _dict_get_path(SAFETY_OVERRIDES, path) != value:
                 SAFETY_OVERRIDES[key] = value
                 changed += 1
     if changed:
@@ -2716,10 +2910,10 @@ def apply_safety_overrides(paths: list[str], value: str):
 
 def rename_safety_override(old_path: str, new_path: str):
     global SAFETY_OVERRIDES
-    old_key, new_key = str(old_path), str(new_path)
-    if old_key == new_key or old_key not in SAFETY_OVERRIDES:
+    values = _dict_pop_path(SAFETY_OVERRIDES, old_path)
+    if values is None:
         return False
-    SAFETY_OVERRIDES[new_key] = SAFETY_OVERRIDES.pop(old_key)
+    SAFETY_OVERRIDES[_path_key(new_path)] = values
     save_safety_overrides(SAFETY_OVERRIDES)
     return True
 
@@ -2727,13 +2921,14 @@ def remove_safety_overrides(paths: list[str]):
     global SAFETY_OVERRIDES
     changed = 0
     for path in paths:
-        if SAFETY_OVERRIDES.pop(str(path), None) is not None:
+        if _dict_pop_path(SAFETY_OVERRIDES, path) is not None:
             changed += 1
     if changed:
         save_safety_overrides(SAFETY_OVERRIDES)
     return changed
 
 def load_quality_cache() -> dict:
+    """[v2.43.54] V44 M9/M10: エントリ型を検証し、鍵を正規化して読み込む。"""
     if not QUALITY_CACHE_FILE.exists():
         return {}
     try:
@@ -2744,7 +2939,16 @@ def load_quality_cache() -> dict:
     if not isinstance(raw, dict):
         _preserve_corrupt_json(QUALITY_CACHE_FILE)
         return {}
-    return raw
+    out = {}
+    for path, value in raw.items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            score = float(value.get("score", 0.0))
+        except (TypeError, ValueError):
+            score = 0.0
+        out[_path_key(path)] = {"score": score, "label": str(value.get("label", "unknown"))}
+    return out
 
 # ── PNG / 画像メタ ──────────────────────────────────────────────────────────
 _RE_NORM      = re.compile(r"[\s_]+")
@@ -2909,7 +3113,7 @@ def infer_image_safety(meta: dict) -> str:
 def image_safety(path: str, meta: dict | None = None,
                  overrides: dict | None = None) -> str:
     overrides = SAFETY_OVERRIDES if overrides is None else overrides
-    override = overrides.get(str(path))
+    override = _dict_get_path(overrides, str(path))
     if override in ("sfw", "nsfw"):
         return override
     return infer_image_safety(meta or {})
@@ -3031,7 +3235,7 @@ def hmv_tag_catalog(paths: list[str], meta_snap: dict, cancelled=None) -> dict[s
     for path in paths:
         if cancelled is not None and cancelled():
             return {category: [] for category in HMV_TAG_CATEGORIES}
-        meta = meta_snap.get(path)
+        meta = _dict_get_path(meta_snap, path)
         if not meta:
             continue
         extracted = hmv_prompt_tags(meta)
@@ -3098,10 +3302,10 @@ def hmv_build_playlist(paths: list[str], meta_snap: dict, selected: list[str],
             return []
         if progress_callback is not None and (index % 64 == 0 or index == total):
             progress_callback(index, total)
-        meta = meta_snap.get(path)
+        meta = _dict_get_path(meta_snap, path)
         extracted = hmv_prompt_tags(meta or {}) if selected or mode != "all" else None
         if mode != "all":
-            override = SAFETY_OVERRIDES.get(path)
+            override = _dict_get_path(SAFETY_OVERRIDES, path)
             safety_by_path[path] = (
                 override if override in ("sfw", "nsfw")
                 else infer_tag_safety(extracted["act"] + extracted["tag"] + extracted["lora"]))
@@ -3980,7 +4184,16 @@ def rebuild_params(pos: str, neg: str, pl: str) -> str:
     return "".join(parts)
 
 def save_png_params(src: str, parameters: str):
-    shutil.copy2(src, src + ".bak")
+    """PNG の parameters テキストを差し替える（iTXt）。
+
+    [v2.43.54] V44 M29:
+    - チャンクが途中で切れている／IENDが無い等、完全な再構築ができない
+      入力では元ファイルを置き換えずに失敗として扱う（従来は切り捨てて
+      上書きしていた）。
+    - 旧 parameters は tEXt / iTXt だけでなく zTXt からも除去する。
+    - .bak は「解析成功後に」作り、置換成功時にだけ消す。失敗時は
+      .bak が残り（元ファイルのコピーのまま）、復旧に使える。
+    """
     with open(src, "rb") as f: raw = f.read()
     if not raw.startswith(b"\x89PNG\r\n\x1a\n"): raise ValueError(T("PNGではありません"))
     def mk(kw, txt):
@@ -3988,34 +4201,55 @@ def save_png_params(src: str, parameters: str):
         c = zlib.crc32(b"iTXt" + d) & 0xFFFFFFFF
         return struct.pack(">I", len(d)) + b"iTXt" + d + struct.pack(">I", c)
     out = [b"\x89PNG\r\n\x1a\n"]; p = 8; ins = False
+    saw_ihdr = False; saw_iend = False; first = True
     while p < len(raw):
-        # [v2.05 FIX] S4: チャンク境界チェック
-        if len(raw) - p < 8: break
+        if saw_iend:
+            break  # IEND 以後の余分なバイトは画像データではない
+        # チャンク境界チェック（壊れていれば置き換えず失敗）
+        if len(raw) - p < 8:
+            raise ValueError(T("途中で切れたPNGチャンクがあります"))
         ln = struct.unpack(">I", raw[p:p+4])[0]; ct = raw[p+4:p+8]
-        if len(raw) - p < 12 + ln: break
+        if ct == b"IHDR" and not first:
+            raise ValueError(T("IHDRが先頭にないPNGです"))
+        if first and ct != b"IHDR":
+            raise ValueError(T("IHDRのないPNGです"))
+        first = False
+        if len(raw) - p < 12 + ln:
+            raise ValueError(T("途中で切れたPNGチャンクがあります"))
         chunk = raw[p:p+12+ln]; p += 12 + ln
-        if ct in (b"tEXt", b"iTXt"):
+        if ct == b"IHDR":
+            saw_ihdr = True
+        if ct in (b"tEXt", b"iTXt", b"zTXt"):
             kw = chunk[8:8+ln].split(b"\x00", 1)[0].decode("latin-1", "replace")
             if kw == "parameters":
                 if not ins: out.append(mk("parameters", parameters)); ins = True
                 continue
         out.append(chunk)
         if ct == b"IHDR" and not ins: out.append(mk("parameters", parameters)); ins = True
-    # アトミック書き込み: 一時ファイルに書いてから os.replace() で入れ替える。
-    # 書き込み中に例外が発生しても元ファイルが破損しない。
-    import tempfile as _tf
-    _dir = os.path.dirname(src) or "."
-    _fd, _tmp = _tf.mkstemp(dir=_dir)
+        if ct == b"IEND":
+            saw_iend = True
+    if not saw_iend or not saw_ihdr:
+        raise ValueError(T("IENDのないPNGです"))
+    # ここから先は再構築可能なことが確定したものだけを書く。
+    shutil.copy2(src, src + ".bak")
     try:
-        with os.fdopen(_fd, "wb") as f:
-            for c in out: f.write(c)
-        os.replace(_tmp, src)
-        # [v2.05 FIX] S4: 成功時に .bak を削除
+        # アトミック書き込み: 一時ファイルに書いてから os.replace() で入れ替える。
+        # 書き込み中に例外が発生しても元ファイルが破損しない。
+        import tempfile as _tf
+        _dir = os.path.dirname(src) or "."
+        _fd, _tmp = _tf.mkstemp(dir=_dir)
+        try:
+            with os.fdopen(_fd, "wb") as f:
+                for c in out: f.write(c)
+            os.replace(_tmp, src)
+        except Exception:
+            try: os.unlink(_tmp)
+            except Exception: pass
+            raise
+        # 成功時に .bak を削除（失敗時は残して復旧可能にしておく）
         try: os.unlink(src + ".bak")
         except OSError: pass
     except Exception:
-        try: os.unlink(_tmp)
-        except Exception: pass
         raise
 
 # ── サムネキャッシュ ──────────────────────────────────────────────────────
@@ -4376,11 +4610,12 @@ def as_pixmap(value):
 def clear_cache():
     with _mem_lock:
         _mem.clear()
-    # 現行形式 *.webp（+フォールバック *.raw）と旧形式 *.pkl を一緒に消す
-    for pat in ("*.webp", "*.raw", "*.pkl"):
-        for f in CACHE_DIR.glob(pat):
-            try: f.unlink()
-            except Exception: pass
+    # [v2.43.54] V44 H2: キャッシュパターン一致ファイルだけを消す。
+    # 現行形式 *.webp（+フォールバック *.raw）と旧形式 *.pkl のうち
+    # MD5名のものだけが対象で、パターン外のファイルは消さない。
+    for f in _iter_thumb_cache_files(CACHE_DIR):
+        try: f.unlink()
+        except Exception: pass
 
 # ── ロード統計 (v2.06 計測) ─────────────────────────────────────────────────
 # category -> [count, total_ms, max_ms]。全ワーカースレッドから更新されるためロックで保護。
@@ -4470,7 +4705,7 @@ def _dup_keep_path(paths, stats=None, meta=None) -> str:
             except OSError:
                 size = 0
         pixels = 0
-        m = meta.get(p) or {}
+        m = _dict_get_path(meta, p) or {}
         try:
             pixels = int(m.get("width", 0) or 0) * int(m.get("height", 0) or 0)
         except Exception:
@@ -4791,7 +5026,38 @@ class MetaCache:
         # [v2.43.53] V43 #3: (size, mtime_ns) -> digest のメモ。
         # 同一セッション内で mtime が変わらない間は再読込しない。
         self._digest_memo: dict[str, tuple[int, int, str]] = {}
+        # [v2.43.54] V44 M8: 定期保存用の汚れ管理。
+        self._dirty_count = 0
+        self._last_save_ts = 0.0
+        self._save_lock = threading.Lock()
         self.load_from_disk()
+
+    @staticmethod
+    def _key(p) -> str:
+        """[v2.43.54] V44 M10: MetaCache キーは正規化パスで統一する。"""
+        return _path_key(p)
+
+    def _note_dirty(self):
+        """[v2.43.54] V44 M8: 新規エントリを数え、区切りごとに裏で保存する。
+
+        強制終了でもそのセッションの解析結果が全損しないようにする。
+        保存は専用スレッドで行い、UI/ワーカースレッドを止めない。
+        fsync はしない（tmp＋replace の原子性で十分。失われても再パースで済む）。
+        """
+        with self._lock:
+            self._dirty_count += 1
+            due = (self._dirty_count >= 500
+                   and time.monotonic() - self._last_save_ts >= 20.0)
+        if due:
+            threading.Thread(target=self._save_async, daemon=True).start()
+
+    def _save_async(self):
+        if not self._save_lock.acquire(blocking=False):
+            return
+        try:
+            self.save_to_disk()
+        finally:
+            self._save_lock.release()
 
     def load_from_disk(self):
         """アプリ起動時にディスクからメタデータを読み込む"""
@@ -4810,7 +5076,9 @@ class MetaCache:
                     data = _stdlib_json.loads(raw.decode("utf-8"))
                 if isinstance(data, dict):
                     with self._lock:
-                        self._d = data
+                        # [v2.43.54] V44 M10: 旧鍵を正規化キーへ移行する。
+                        self._d = {self._key(k): v for k, v in data.items()
+                                   if isinstance(v, dict)}
             except (OSError, ValueError) as e:
                 print(f"{Te('メタキャッシュの読み込みに失敗: ')}{e}")
         if self._LEGACY_CACHE_FILE.exists():
@@ -4824,13 +5092,14 @@ class MetaCache:
                 print(f"{Te('旧メタキャッシュの無効化に失敗: ')}{e}")
 
     def save_to_disk(self):
-        """アプリ終了時にメタデータを永続化する"""
+        """メタデータを永続化する（終了時＋定期保存の両方から呼ばれる）。"""
         with self._lock:
             if len(self._d) > self._MAX_META_ENTRIES:
                 keys = list(self._d.keys())
                 for k in keys[:len(self._d) - self._MAX_META_ENTRIES]:
                     self._d.pop(k, None)
             snapshot = dict(self._d)
+            dirty_taken = getattr(self, "_dirty_count", 0)
         # [v2.05.1 OPT] S2: orjson + アトミック書き込み
         try:
             import orjson as _json_mod
@@ -4850,8 +5119,11 @@ class MetaCache:
                 try: os.unlink(_tmp)
                 except OSError: pass
                 raise
+            with self._lock:
+                self._dirty_count = max(0, getattr(self, "_dirty_count", 0) - dirty_taken)
+                self._last_save_ts = time.monotonic()
         except Exception as e:
-            print(f"{Te('メタキャッシュの保存に失敗: ')}{e}")
+            _report_save_error("meta_cache.json", str(e))
 
     def _content_digest_cached(self, p: str, size: int) -> str | None:
         try:
@@ -4880,21 +5152,22 @@ class MetaCache:
         return self._content_digest_cached(p, size) == expected
 
     def get(self, p: str) -> dict:
+        k = self._key(p)
         while True:
             with self._lock:
-                ent = self._d.get(p)
+                ent = self._d.get(k)
             if ent is not None:
                 if self._entry_valid(p, ent):
                     with self._lock:
-                        return self._d.get(p, ent)
+                        return self._d.get(k, ent)
                 with self._lock:
-                    self._d.pop(p, None)
+                    self._d.pop(k, None)
             with self._lock:
-                event = self._inflight.get(p)
+                event = self._inflight.get(k)
                 owner = event is None
                 if owner:
                     event = threading.Event()
-                    self._inflight[p] = event
+                    self._inflight[k] = event
             if not owner:
                 event.wait()
                 continue
@@ -4903,50 +5176,65 @@ class MetaCache:
                 meta["digest"] = _meta_content_digest(p, meta.get("fsize") or None)
             except Exception:
                 with self._lock:
-                    self._inflight.pop(p, None)
+                    self._inflight.pop(k, None)
                     event.set()
                 raise
+            fresh = False
             with self._lock:
-                if p not in self._d:
+                if k not in self._d:
                     if len(self._d) >= self._MAX_META_ENTRIES:
                         evict_count = self._MAX_META_ENTRIES // 5
                         for old_key in list(self._d)[:evict_count]:
                             del self._d[old_key]
-                    self._d[p] = meta
-                result = self._d[p]
-                self._inflight.pop(p, None)
+                    self._d[k] = meta
+                    fresh = True
+                result = self._d[k]
+                self._inflight.pop(k, None)
                 event.set()
-                return result
+                if fresh:
+                    self._dirty_count += 1
+                    due = (self._dirty_count >= 500
+                           and time.monotonic() - self._last_save_ts >= 20.0)
+                else:
+                    due = False
+            if due:
+                threading.Thread(target=self._save_async, daemon=True).start()
+            return result
 
     def snapshot(self) -> dict:
         """現在のキャッシュ内容のコピーをロックを取得して返す。
         I/O を一切行わないため、ワーカースレッドから安全に呼べる。
-        LoRA分析ワーカー等が meta_snap を作成する際にはこれを使う。"""
+        LoRA分析ワーカー等が meta_snap を作成する際にはこれを使う。
+        キーは正規化パス（[v2.43.54] V44 M10）。参照側は
+        _dict_get_path(snap, path) で正確一致→正規化一致の順に引くこと。"""
         with self._lock:
             return dict(self._d)
 
     def set_avg_hash(self, p: str, ah: int, size: int, mtime_ns: int) -> None:
         """[v2.43.51] V41 #1.4: store a perceptual hash with the file
         identity (size + mtime_ns) it was computed from."""
+        k = self._key(p)
         with self._lock:
-            ent = self._d.get(p)
+            ent = self._d.get(k)
             if ent is None:
                 ent = {"mtime": mtime_ns / 1e9}
-                self._d[p] = ent
+                self._d[k] = ent
             ent["ahash"] = int(ah)
             ent["ahash_size"] = int(size)
             ent["ahash_mtime_ns"] = int(mtime_ns)
+        self._note_dirty()
 
     def has(self, p: str) -> bool:
         """キャッシュにエントリが存在するか確認する（I/O なし）。"""
         with self._lock:
-            return p in self._d
+            return self._key(p) in self._d
 
     def peek(self, p: str) -> dict | None:
         """キャッシュを読み取り専用で参照する（ロック済み・I/O なし）。
         キャッシュミスの場合は None を返す（get() と異なり parse_meta() を呼ばない）。"""
+        k = self._key(p)
         with self._lock:
-            return dict(self._d[p]) if p in self._d else None
+            return dict(self._d[k]) if k in self._d else None
 
     def keys(self) -> list:
         """キャッシュ済みパスの一覧を返す（ロック済み）。"""
@@ -4955,7 +5243,7 @@ class MetaCache:
 
     def invalidate(self, p: str):
         with self._lock:
-            self._d.pop(p, None)
+            self._d.pop(self._key(p), None)
 
     def clear(self):
         with self._lock:
@@ -5042,30 +5330,33 @@ class OverlayManager(QObject):
             if self._SAVE_FILE.exists():
                 data = json.loads(self._SAVE_FILE.read_text("utf-8"))
                 raw_overlay = data.get("overlay_data", {})
+                if not isinstance(raw_overlay, dict):
+                    raw_overlay = {}
                 self.overlay_data = {
-                    path: norm
+                    _path_key(path): norm
                     for path, norm in (
                         (path, self._normalize_entry(info))
                         for path, info in raw_overlay.items()
                     )
                     if norm
                 }
-                self.tag_to_logo  = data.get("tag_to_logo",  {})
+                _tags = data.get("tag_to_logo", {})
+                self.tag_to_logo = _tags if isinstance(_tags, dict) else {}
         except Exception:
             pass
 
     def _schedule_save(self):
         self._save_timer.start()
 
-    def save(self):
+    def save(self) -> bool:
+        """[v2.43.54] V44 M5: tmp＋replace のアトミック書き込みにする。
+
+        失敗は握り潰さず、_atomic_write_json 経由で可視化される（M1）。
+        """
         self._save_timer.stop()
-        try:
-            APP_DIR.mkdir(parents=True, exist_ok=True)
-            self._SAVE_FILE.write_text(
-                json.dumps({"overlay_data": self.overlay_data, "tag_to_logo": self.tag_to_logo},
-                           ensure_ascii=False, indent=2), "utf-8")
-        except Exception:
-            pass
+        return _atomic_write_json(
+            self._SAVE_FILE,
+            {"overlay_data": self.overlay_data, "tag_to_logo": self.tag_to_logo})
 
     def remap_logo_paths(self, path_map: dict[str, str]):
         """移動したロゴファイルの参照先を一括更新する。"""
@@ -5110,17 +5401,17 @@ class OverlayManager(QObject):
         return old_dir, moved
 
     def get(self, path: str) -> dict | None:
-        info = self._normalize_entry(self.overlay_data.get(path))
+        info = self._normalize_entry(_dict_get_path(self.overlay_data, path))
         if info is None:
             return None
-        self.overlay_data[path] = info
+        self.overlay_data[_path_key(path)] = info
         return dict(info)
 
     def set_overlay(self, path: str, logo_path: str,
                     x_rel: float = 0.05, y_rel: float = 0.05, scale: float = 1.0,
                     corner: str = DEFAULT_CORNER,
                     margin_rel: float = DEFAULT_MARGIN_REL):
-        self.overlay_data[path] = self._normalize_entry({
+        self.overlay_data[_path_key(path)] = self._normalize_entry({
             "logo_path": logo_path,
             "x_rel": x_rel,
             "y_rel": y_rel,
@@ -5131,27 +5422,28 @@ class OverlayManager(QObject):
         self.save()
 
     def remove(self, path: str):
-        self.overlay_data.pop(path, None)
+        _dict_pop_path(self.overlay_data, path)
         self.save()
 
     def rename_path(self, old_path: str, new_path: str) -> bool:
-        if old_path not in self.overlay_data:
+        value = _dict_pop_path(self.overlay_data, old_path)
+        if value is None:
             return False
-        self.overlay_data[new_path] = self.overlay_data.pop(old_path)
+        self.overlay_data[_path_key(new_path)] = value
         self.save()
         return True
 
     def auto_apply(self, path: str, tags_str: str):
         """プロンプト文字列からタグを探し、tag_to_logo に一致があれば自動設定する。
         手動設定済みの画像はスキップ。"""
-        if path in self.overlay_data:
+        if _dict_get_path(self.overlay_data, path) is not None:
             return
         if not tags_str or not self.tag_to_logo:
             return
         tags_lower = tags_str.lower()
         for tag, logo in self.tag_to_logo.items():
             if tag.lower() in tags_lower and os.path.isfile(logo):
-                self.overlay_data[path] = self._normalize_entry({
+                self.overlay_data[_path_key(path)] = self._normalize_entry({
                     "logo_path": logo,
                     "x_rel": 0.05,
                     "y_rel": 0.05,
@@ -5240,8 +5532,21 @@ def delete_file(path: str, permanent: bool = False) -> tuple[bool, str]:
 #  Worker スレッド (QThread ベース)
 # ══════════════════════════════════════════════════════════════════════════════
 class ScanWorker(QThread):
-    """フォルダスキャンスレッド。ファイルリストと同時に stat 辞書も返す。"""
+    """フォルダスキャンスレッド。ファイルリストと同時に stat 辞書も返す。
+
+    [v2.43.54] V44 M11 の方針:
+    - ルートが読めない場合は failed シグナルで失敗を伝え、正常な「0枚」
+      として扱わない（呼び出し側は現在の表示を消さない）。
+    - シンボリックリンクは辿る（ファイル・フォルダ両方）。無限ループ防止に
+      実パス（realpath）で訪問済みフォルダを記録する。
+    - アプリ管理フォルダ `.deleted`（削除の受け皿）以下は走査しない。
+    - サブフォルダが読めない場合は warning シグナルで件数を伝え、走査は続行する。
+    """
     finished = Signal(list, dict)  # files, stats_dict {path: (mtime, ctime, size)}
+    failed = Signal(str)
+    warning = Signal(str)
+
+    _EXCLUDED_DIR_NAMES = frozenset({".deleted"})
 
     def __init__(self, root: str, sub: bool, exts: set, parent=None):
         super().__init__(parent)
@@ -5256,46 +5561,67 @@ class ScanWorker(QThread):
         files = []
         stats = {}
         exts = self._exts
-        if self._sub:
-            def _scan(dp: str):
-                if self._cancelled: return
-                try:
-                    with os.scandir(dp) as it:
-                        for entry in it:
-                            if self._cancelled: return
-                            if entry.is_dir(follow_symlinks=False):
-                                _scan(entry.path)
-                            elif entry.name.lower().endswith(exts):  # splitext より高速
-                                if entry.is_file(follow_symlinks=False):
-                                    p = entry.path
-                                    files.append(p)
-                                    try:
-                                        st = entry.stat(follow_symlinks=False)
-                                        stats[p] = (st.st_mtime, st.st_ctime, st.st_size)
-                                        _remember_file_token(p, st)
-                                    except Exception:
-                                        stats[p] = (0, 0, 0)
-                except Exception:
-                    pass
-            _scan(self._root)
-        else:
+        errors: list[str] = []
+        visited_dirs: set[str] = set()
+
+        def _add_file(entry):
+            p = entry.path
+            files.append(p)
             try:
-                with os.scandir(self._root) as it:
-                    for entry in it:
-                        if self._cancelled: break
-                        if entry.name.lower().endswith(exts):  # splitext より高速
-                            if entry.is_file(follow_symlinks=False):
-                                p = entry.path
-                                files.append(p)
-                                try:
-                                    st = entry.stat(follow_symlinks=False)
-                                    stats[p] = (st.st_mtime, st.st_ctime, st.st_size)
-                                    _remember_file_token(p, st)
-                                except Exception:
-                                    stats[p] = (0, 0, 0)
+                st = entry.stat()  # リンク先の実体に対する stat
+                stats[p] = (st.st_mtime, st.st_ctime, st.st_size)
+                _remember_file_token(p, st)
             except Exception:
-                pass
-        if self._cancelled: return
+                stats[p] = (0, 0, 0)
+
+        def _scan(dp: str, is_root: bool):
+            if self._cancelled:
+                return True
+            try:
+                real = os.path.realpath(dp)
+            except OSError:
+                real = dp
+            if real in visited_dirs:
+                return False
+            visited_dirs.add(real)
+            try:
+                it = os.scandir(dp)
+            except OSError as exc:
+                if is_root:
+                    raise
+                errors.append(f"{dp}: {exc}")
+                return False
+            with it:
+                for entry in it:
+                    if self._cancelled:
+                        return True
+                    try:
+                        is_dir = entry.is_dir()  # リンク先フォルダも辿る
+                    except OSError:
+                        is_dir = False
+                    if is_dir:
+                        if self._sub and entry.name not in self._EXCLUDED_DIR_NAMES:
+                            if _scan(entry.path, False):
+                                return True
+                    elif entry.name.lower().endswith(exts):  # splitext より高速
+                        try:
+                            if entry.is_file():  # リンク先ファイルも対象
+                                _add_file(entry)
+                        except OSError:
+                            pass
+            return False
+
+        try:
+            cancelled = _scan(self._root, True)
+        except OSError as exc:
+            if not self._cancelled:
+                self.failed.emit(str(exc))
+            return
+        if cancelled or self._cancelled:
+            return
+        if errors:
+            self.warning.emit(f"{len(errors)} 件のフォルダを読めませんでした: "
+                              + "; ".join(errors[:3]))
         files.sort(key=lambda p: os.path.basename(p).lower())
         if not self._cancelled:
             self.finished.emit(files, stats)
@@ -5329,7 +5655,8 @@ class PreloadWorker(QThread):
         for p in self._files:
             st = self._stats.get(p)
             # キャッシュにあり、かつ mtime が一致していればスキップ
-            if p in snap and st and snap[p].get("mtime") == st[0]:
+            _snap_ent = _dict_get_path(snap, p)
+            if _snap_ent is not None and st and _snap_ent.get("mtime") == st[0]:
                 completed += 1
                 continue
             to_process.append(p)
@@ -5538,7 +5865,7 @@ class FilterWorker(QThread):
             filtered = []
             for p in self._paths:
                 if self._cancelled: return
-                m = self._meta.get(p)
+                m = _dict_get_path(self._meta, p)
                 if m is None:
                     m = META.get(p) if needs_meta else {}
                     if needs_meta:
@@ -5559,7 +5886,7 @@ class FilterWorker(QThread):
                         continue
                 if sq and sq not in str(m.get("seed", "")).strip(): continue
                 if rf != "all":
-                    r = self._ratings.get(p, 0)
+                    r = _dict_get_path(self._ratings, p) or 0
                     if rf == T("未評価") and r != 0: continue
                     elif rf == "★5" and r != 5: continue
                     elif rf == "★4+" and r < 4: continue
@@ -5567,7 +5894,7 @@ class FilterWorker(QThread):
                     elif rf == "★2+" and r < 2: continue
                     elif rf == "★1+" and r < 1: continue
                 if qf != "all":
-                    qinfo = self._quality.get(p, {})
+                    qinfo = _dict_get_path(self._quality, p) or {}
                     qlabel = str(qinfo.get("label", "unknown"))
                     if qlabel != qf:
                         continue
@@ -5592,7 +5919,7 @@ class FilterWorker(QThread):
             def _is(p):
                 if self._cancelled:
                     return 0
-                m = meta.get(p)
+                m = _dict_get_path(meta, p)
                 if m is None:
                     m = META.get(p)
                 try:
@@ -5622,7 +5949,7 @@ class TagCountWorker(QThread):
         counter = Counter()
         for p in self._paths:
             if self._cancelled: return
-            m = self._meta.get(p)
+            m = _dict_get_path(self._meta, p)
             # ⚠ 同期パースによるフリーズを防止。未キャッシュはスキップ。
             if not m:
                 continue
@@ -5685,6 +6012,8 @@ class SlideSourceBuildWorker(QThread):
     """
 
     ready = Signal(list)   # [(path, SlideSource), ...]
+    # [v2.43.54] V44 M16: 例外で脱落したパスを無言で消さず通知する。
+    failed_paths = Signal(list)  # [(path, error_str), ...]
 
     def __init__(self, paths, need_safety: bool, parent=None):
         super().__init__(parent)
@@ -5697,6 +6026,7 @@ class SlideSourceBuildWorker(QThread):
 
     def run(self):
         out = []
+        failures = []
         for path in self._paths:
             if self._cancelled:
                 return
@@ -5704,9 +6034,11 @@ class SlideSourceBuildWorker(QThread):
                 meta = META.peek(path) or {}
                 safety = image_safety(path, meta) if self._need_safety else "unknown"
                 out.append((path, SlideSource(path, metadata=meta, safety=safety)))
-            except Exception:
-                continue
+            except Exception as exc:
+                failures.append((path, f"{type(exc).__name__}: {exc}"))
         if not self._cancelled:
+            if failures:
+                self.failed_paths.emit(failures)
             self.ready.emit(out)
 
 
@@ -5728,7 +6060,7 @@ class ModelListWorker(QThread):
         name2lineage = {}     # モデル名 → 系統（resolve 済み＝保存対応も反映）
         for p in self._paths:
             if self._cancelled: return
-            m = self._meta.get(p)
+            m = _dict_get_path(self._meta, p)
             if not m: continue
             if m.get("model"): models.add(m["model"])
             lk = resolve_lineage(m.get("model", ""), m.get("raw", ""), m.get("loras"))
@@ -5761,7 +6093,7 @@ class DuplicateDetectWorker(QThread):
         self._cancelled = True
 
     def _dims(self, path: str) -> tuple[int, int]:
-        m = self._meta.get(path) or {}
+        m = _dict_get_path(self._meta, path) or {}
         try:
             w = int(m.get("width", 0) or 0)
             h = int(m.get("height", 0) or 0)
@@ -5839,7 +6171,7 @@ class DuplicateDetectWorker(QThread):
         for idx, p in enumerate(remaining, 1):
             if self._cancelled:
                 return
-            ah = _avg_hash_cached(p, self._meta.get(p))
+            ah = _avg_hash_cached(p, _dict_get_path(self._meta, p))
             if ah is not None:
                 hashes[p] = ah
             if idx % 300 == 0:
@@ -7365,6 +7697,12 @@ class FullViewer(QDialog):
         self._load_pending_key: tuple[str, int] | None = None
         self._load_pending_seq = -1
         self._retired_image_loaders: list[_PixmapLoader] = []
+        # [v2.43.54] V44 M12: 引退ローダーを逐次掃除する（セッション中に
+        # 無制限に溜まらないようにする。MainWindow の _worker_cleanup_timer と同方式）。
+        self._retired_cleanup_timer = QTimer(self)
+        self._retired_cleanup_timer.setInterval(500)
+        self._retired_cleanup_timer.timeout.connect(self._cleanup_retired_image_loaders)
+        self._retired_cleanup_timer.start()
 
         # 開いた時のウィンドウ状態を記録（全画面解除時に戻す）
         self._pre_fullscreen_maximized = False  # 全画面前が最大化だったか
@@ -8093,6 +8431,50 @@ class FullViewer(QDialog):
             _retain_detached_worker(loader)
         else:
             loader.deleteLater()
+
+    def _cleanup_retired_image_loaders(self):
+        """[v2.43.54] V44 M12: 終了済みの引退ローダーを逐次解放する。"""
+        loaders = getattr(self, "_retired_image_loaders", None)
+        if not loaders:
+            return
+        keep = []
+        for loader in loaders:
+            if loader.isRunning():
+                keep.append(loader)
+            else:
+                loader.deleteLater()
+        self._retired_image_loaders = keep
+
+    def _finish_threads(self, workers, total_timeout_ms=600, disconnect_names=()):
+        """[v2.43.54] V44 M13: 複数スレッドを共通締切でまとめて片付ける。
+
+        全てキャンセル＋切断してから、合計でも total_timeout_ms しか
+        ブロックしない。残りは detached 化して finished で解放する。
+        """
+        uniq = []
+        seen: set[int] = set()
+        for w in workers:
+            if w is None or id(w) in seen:
+                continue
+            seen.add(id(w))
+            uniq.append(w)
+        for w in uniq:
+            try:
+                w.cancel()
+            except Exception:
+                pass
+            if disconnect_names:
+                _disconnect_worker_signals(w, disconnect_names)
+        deadline = time.monotonic() + max(0, total_timeout_ms) / 1000.0
+        for w in uniq:
+            if not w.isRunning():
+                w.deleteLater()
+                continue
+            remaining = max(0, int((deadline - time.monotonic()) * 1000))
+            if remaining > 0 and w.wait(remaining):
+                w.deleteLater()
+            else:
+                _retain_detached_worker(w)
 
     def _cancel_image_requests(self):
         self._image_load_seq += 1
@@ -10088,19 +10470,13 @@ class FullViewer(QDialog):
         [v2.05 FIX] T2: cancel() 後に wait() で確実にスレッド終了。"""
         self._cancel_hmv_playlist()
         worker = getattr(self, "_hmv_slide_source_worker", None)
-        if worker is not None:
-            self._hmv_slide_source_worker = None
-            worker.cancel()
-            if worker.isRunning() and not worker.wait(2000):
-                _retain_detached_worker(worker)
-            else:
-                worker.deleteLater()
-        for worker in list(self._retired_hmv_workers):
-            worker.cancel()
-            if worker.isRunning() and not worker.wait(2000):
-                _retain_detached_worker(worker)
-            else:
-                worker.deleteLater()
+        self._hmv_slide_source_worker = None
+        # [v2.43.54] V44 M13: ローダーごとに wait(2000) する直列処理をやめ、
+        # 共通締切（合計600ms）でまとめて片付ける。残りは detached 化。
+        self._finish_threads(
+            [worker, *list(self._retired_hmv_workers)],
+            total_timeout_ms=600,
+            disconnect_names=("progress", "finished", "failed", "finished_all"))
         self._retired_hmv_workers.clear()
         # [v2.38.1] 閉じる前に送り/アニメ/ビートのタイマーと音声を止める。
         # 後続コールバックが消えた scene へ触れるのと、音声だけ残り続けるのを防ぐ。
@@ -10133,23 +10509,26 @@ class FullViewer(QDialog):
         except Exception:
             pass
         self._image_load_seq += 1
+        _all_loaders = []
         for attr in ("_pix_loader", "_fit_loader"):
             loader = getattr(self, attr, None)
             if loader is not None:
-                self._retire_view_loader(loader)
+                _all_loaders.append(loader)
             setattr(self, attr, None)
-        for loader in self._retired_image_loaders:
-            self._retire_view_loader(loader)
+        _all_loaders.extend(self._retired_image_loaders)
         self._retired_image_loaders.clear()
+        # [v2.43.54] V44 M13: 先読み分も含めて共通締切で片付ける。
+        _all_loaders.extend(list(self._prefetch.values()))
+        self._prefetch.clear()
+        self._finish_threads(
+            _all_loaders, total_timeout_ms=600,
+            disconnect_names=("loaded", "failed", "finished"))
         self._busy_timer.stop()
         # [v2.35] 進行中のスライドアニメを確定させ、オーバーレイ残骸を残さない
         try:
             self._finish_transition()
         except Exception:
             pass
-        for ldr in list(self._prefetch.values()):
-            self._retire_view_loader(ldr)
-        self._prefetch.clear()
         # WA_DeleteOnClose はこのウィンドウだけを破棄する。worker は既存の
         # cancel/wait/deleteLater 経路へ任せ、大型画像・解析結果は先に参照を落とす。
         for attr in ("_slideshow_overlay_cache", "_voice_boost_cache",
@@ -10338,12 +10717,25 @@ class FullViewer(QDialog):
 
     # ── スライドショー音楽 (v2.29) ────────────────────────────────────────
     def _audio_cfg(self, key: str, default):
-        """parent (MainWindow) の _cfg から ss_* を読む。親が壊れている場合の防御。"""
+        """parent (MainWindow) の _cfg から ss_* を読む。親が壊れている場合の防御。
+
+        [v2.43.54] V44 M3: 既定値の型に合わせて検証し、壊れた値は既定値へ落とす
+        （呼び出し側の int()/float() 直呼びを全体で安全にする）。
+        """
         mw = self.parent()
         if mw is None or not hasattr(mw, "_cfg"):
             return default
         try:
-            return mw._cfg.get(key, default)
+            cfg = mw._cfg
+            if not isinstance(cfg, dict):
+                return default
+            if isinstance(default, bool):
+                return _cfg_bool(cfg, key, default)
+            if isinstance(default, int):
+                return _cfg_int(cfg, key, default)
+            if isinstance(default, float):
+                return _cfg_float(cfg, key, default)
+            return cfg.get(key, default)
         except Exception:
             return default
 
@@ -10824,7 +11216,9 @@ class FullViewer(QDialog):
             return
         worker.blockSignals(True)
         worker.cancel()
-        if worker.isRunning() and not worker.wait(2000):
+        # [v2.43.54] V44 M13: closeEvent を含む経路で wait しない
+        # （実行中なら detached 化して finished で解放する）。
+        if worker.isRunning():
             _retain_detached_worker(worker)
         else:
             worker.deleteLater()
@@ -11244,7 +11638,7 @@ class FullViewer(QDialog):
         if not paths:
             return True
         cached = META.snapshot()
-        return all(path in cached for path in paths)
+        return all(_dict_get_path(cached, path) is not None for path in paths)
 
     def _hmv_filter_pending(self) -> bool:
         return self._hmv_startup_filter or self._hmv_playlist_worker is not None or (
@@ -11977,8 +12371,24 @@ class FullViewer(QDialog):
         worker.ready.connect(
             lambda items, flag=need_safety:
             self._on_hmv_slide_sources_ready(items, flag))
+        # [v2.43.54] V44 M16: 失敗パスも保留から外して通知を残す。
+        worker.failed_paths.connect(
+            lambda failures, flag=need_safety:
+            self._on_hmv_slide_sources_failed(failures, flag))
         worker.finished.connect(lambda w=worker: self._release_slide_source_worker(w))
         worker.start()
+
+    def _on_hmv_slide_sources_failed(self, failures, need_safety: bool):
+        """[v2.43.54] V44 M16: 脱落したパスを保留セットから外し（次回同期で
+        再試行可能にする）、件数と理由を利用者向けに残す。"""
+        for path, _err in failures:
+            self._hmv_slide_source_pending.discard((path, bool(need_safety)))
+        _audio_log(
+            f"slide sources failed: {len(failures)} path(s): "
+            + "; ".join(f"{p} ({e})" for p, e in failures[:5]))
+        lbl = getattr(self, "_hmv_status_lbl", None)
+        if lbl is not None and failures:
+            lbl.setText(T("一部の画像をスライド計画に含めませんでした: {0} 件").format(len(failures)))
 
     def _release_slide_source_worker(self, worker):
         if worker is self._hmv_slide_source_worker:
@@ -12766,7 +13176,7 @@ class FullViewer(QDialog):
         for r, lbl in [(0,T("なし")),(1,"★1"),(2,"★★2"),(3,"★★★3"),(4,"★★★★4"),(5,"★★★★★5")]:
             rate_menu.addAction(lbl, lambda _r=r: mw._rate(path, _r) if mw and hasattr(mw, "_rate") else None)
         safety_menu = menu.addMenu(T("SFW / NSFW"))
-        current_override = SAFETY_OVERRIDES.get(path, "auto")
+        current_override = _dict_get_path(SAFETY_OVERRIDES, path) or "auto"
         for value, label in (("auto", T("自動判定")), ("sfw", T("SFW")),
                              ("nsfw", T("NSFW"))):
             safety_menu.addAction(
@@ -13746,11 +14156,12 @@ _bpm_cache_lock = threading.Lock()
 
 
 def _file_content_digest(path: str) -> str | None:
-    """[v2.43.46] V31 #7: sync-safe file identity (size + sampled SHA-256).
+    """[v2.43.46] V31 #7: sync-safe file identity (size + SHA-256).
 
     Google Drive touches mtime on every sync; the BPM cache used to key on
-    it and therefore missed on every launch. Up to 4 MiB is hashed fully;
-    larger files hash the first/middle/last 1 MiB plus the size.
+    it and therefore missed on every launch. [v2.43.54] V44 M17: 64MiBまでは
+    全体ハッシュ、それ以上は256KiB間隔の稠密サンプリング（hmv/audio.py の
+    content_digest と同方式）に変更し、部分変更音源への誤ヒットを防ぐ。
     """
     import hashlib
     try:
@@ -13759,46 +14170,54 @@ def _file_content_digest(path: str) -> str | None:
         digest = hashlib.sha256()
         digest.update(str(size).encode("ascii"))
         with open(path, "rb") as handle:
-            if size <= chunk * 4:
+            if size <= 64 << 20:
                 for block in iter(lambda: handle.read(chunk), b""):
                     digest.update(block)
             else:
-                digest.update(handle.read(chunk))
-                handle.seek(size // 2)
-                digest.update(handle.read(chunk))
-                handle.seek(max(0, size - chunk))
-                digest.update(handle.read(chunk))
+                stride = 256 << 10
+                sample = 16 << 10
+                pos = 0
+                while pos < size:
+                    handle.seek(pos)
+                    digest.update(pos.to_bytes(8, "little"))
+                    digest.update(handle.read(min(sample, size - pos)))
+                    pos += stride
+                tail_at = max(0, size - sample)
+                handle.seek(tail_at)
+                digest.update(tail_at.to_bytes(8, "little"))
+                digest.update(handle.read(sample))
         return digest.hexdigest()
     except OSError:
         return None
 
 def _load_bpm_cache() -> dict:
-    """bpm_cache.json を読み込む。壊れていれば空 dict。"""
+    """bpm_cache.json を読み込む。壊れていれば空 dict。
+
+    [v2.43.54] V44 M7: トップレベルとエントリの型を検証し、壊れたエントリは
+    全体を落とさず捨てる。
+    """
     global _bpm_cache
     if _bpm_cache is not None:
         return _bpm_cache
     try:
         if BPM_CACHE_FILE.exists():
             with open(BPM_CACHE_FILE, encoding="utf-8") as f:
-                _bpm_cache = json.load(f)
+                raw = json.load(f)
         else:
-            _bpm_cache = {}
+            raw = {}
     except Exception:
-        _bpm_cache = {}
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    _bpm_cache = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
     return _bpm_cache
 
 
-def _save_bpm_cache() -> None:
-    """bpm_cache.json に原子的に書き出す（QSaveFile 相当の tmp+rename）。"""
+def _save_bpm_cache() -> bool:
+    """bpm_cache.json に原子的に書き出す（一意tmp＋replace、失敗は可視化）。"""
     if _bpm_cache is None:
-        return
-    try:
-        tmp = BPM_CACHE_FILE.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_bpm_cache, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, BPM_CACHE_FILE)
-    except Exception:
-        pass
+        return False
+    return _atomic_write_json(BPM_CACHE_FILE, dict(_bpm_cache))
 
 
 def detect_bpm_details(path: str, sample_sec: int = 30,
@@ -14053,13 +14472,19 @@ _DETACHED_HMV_WORKERS: set = set()
 
 
 def _disconnect_worker_signals(worker, names) -> None:
+    """[v2.43.54] V44 H1: 名前付きシグナルの接続を全て切断する。
+
+    従来は `worker.receivers(f"{name}()")` で接続有無を判定していたが、
+    receivers() は完全シグネチャ（例: "progress(int)"）を要求するため
+    引数付きシグナルでは常に0を返し、実質no-opだった。引退ワーカーへの
+    配送を確実に止めるため、判定せずに明示的に disconnect する。
+    """
     for name in names:
         signal = getattr(worker, name, None)
         if signal is None:
             continue
         try:
-            if worker.receivers(f"{name}()"):
-                signal.disconnect()
+            signal.disconnect()
         except (RuntimeError, TypeError):
             pass
 
@@ -14086,29 +14511,28 @@ def _release_click_prefetch_worker(loader, owner_ref) -> None:
 
 
 def _load_beat_cache() -> dict:
+    """[v2.43.54] V44 M7: トップレベルとエントリの型を検証する。"""
     global _beat_cache
     if _beat_cache is not None:
         return _beat_cache
     try:
         if BEAT_CACHE_FILE.exists():
             with open(BEAT_CACHE_FILE, encoding="utf-8") as f:
-                _beat_cache = json.load(f)
+                raw = json.load(f)
         else:
-            _beat_cache = {}
+            raw = {}
     except Exception:
-        _beat_cache = {}
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    _beat_cache = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
     return _beat_cache
 
-def _save_beat_cache() -> None:
+def _save_beat_cache() -> bool:
+    """[v2.43.54] V44 M6: 一意tmp＋replace で原子的に書き、失敗を可視化する。"""
     if _beat_cache is None:
-        return
-    try:
-        tmp = BEAT_CACHE_FILE.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_beat_cache, f, ensure_ascii=False)
-        os.replace(tmp, BEAT_CACHE_FILE)
-    except Exception:
-        pass
+        return False
+    return _atomic_write_json(BEAT_CACHE_FILE, dict(_beat_cache))
 
 AUDIO_FEATURE_VERSION = 2
 
@@ -14531,6 +14955,15 @@ class HmvTagDialog(QDialog):
         worker = self._catalog_worker
         self._catalog_worker = None
         if worker is not None:
+            # [v2.43.54] V44 H3: キャンセルだけでなく接続も切る。exec 直後の
+            # deleteLater で破棄済みダイアログへ配送されないようにする。
+            for signal, slot in (
+                    (worker.result_ready, self.set_catalog),
+                    (worker.finished, self._on_catalog_worker_finished)):
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
             worker.cancel()
         super().done(result)
 
@@ -14546,6 +14979,12 @@ class HmvTagDialog(QDialog):
             self._recent_list.addItem(item)
 
     def set_catalog(self, catalog: dict):
+        # [v2.43.54] V44 H3: 生存ガード。done() 後に届いた配送（sender が
+        # 現在のワーカーと一致しない）は取り込まない。直接呼び出し
+        # （sender なし）は従来どおり許可する。
+        sender = self.sender()
+        if sender is not None and sender is not self._catalog_worker:
+            return
         self._catalog = catalog
         self._catalog_ready = True
         self._catalog_keys = {
@@ -14708,6 +15147,43 @@ class AudioSetupDialog(QDialog):
         bar = self._log.verticalScrollBar()
         bar.setValue(bar.maximum())
 
+    # [v2.43.54] V44 M15: インストール中は Esc/× でそのまま閉じない。
+    def _proc_running(self) -> bool:
+        return (self._proc is not None
+                and self._proc.state() != QProcess.ProcessState.NotRunning)
+
+    def _confirm_abort_install(self) -> bool:
+        if not self._proc_running():
+            return True
+        answer = QMessageBox.question(
+            self, T("インストール中"),
+            T("インストールを実行中です。中断して閉じますか？\n"
+              "（パッケージが中途半端な状態になる可能性があります）"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        proc = self._proc
+        proc.terminate()
+        if not proc.waitForFinished(3000):
+            proc.kill()
+            proc.waitForFinished(1000)
+        self._proc = None
+        self._close_btn.setEnabled(True)
+        self._log.appendPlainText(T("インストールを中断しました。"))
+        return True
+
+    def reject(self):
+        if self._proc_running() and not self._confirm_abort_install():
+            return
+        super().reject()
+
+    def closeEvent(self, e):
+        if self._proc_running() and not self._confirm_abort_install():
+            e.ignore()
+            return
+        super().closeEvent(e)
+
 
 class SettingsDialog(QDialog):
     def __init__(self, parent, cfg: dict, enabled_exts: list, loop_mode: str):
@@ -14808,7 +15284,7 @@ class SettingsDialog(QDialog):
         self._ss_anim_ms.setSingleStep(50)
         self._ss_anim_ms.setSuffix(" ms")
         self._ss_anim_ms.setSpecialValueText(T("即時（アニメなし）"))
-        self._ss_anim_ms.setValue(int(self._cfg.get("ss_anim_ms", 350)))
+        self._ss_anim_ms.setValue(_cfg_int(self._cfg, "ss_anim_ms", 350))
         fg.addRow(T("長さ:"), self._ss_anim_ms)
         self._ss_anim_sync_mode = QComboBox()
         for _code, _label in (
@@ -14982,11 +15458,11 @@ class SettingsDialog(QDialog):
             self._ss_bgm_speed = QDoubleSpinBox()
             self._ss_bgm_speed.setRange(0.5, 2.0); self._ss_bgm_speed.setSingleStep(0.05)
             self._ss_bgm_speed.setDecimals(2)
-            self._ss_bgm_speed.setValue(float(self._cfg.get("ss_bgm_speed", 1.0)))
+            self._ss_bgm_speed.setValue(_cfg_float(self._cfg, "ss_bgm_speed", 1.0))
             bgm_form.addRow(T("再生速度:"), self._ss_bgm_speed)
             self._ss_bgm_bpm = QSpinBox()
             self._ss_bgm_bpm.setRange(0, 300)
-            self._ss_bgm_bpm.setValue(int(self._cfg.get("ss_bgm_bpm", 120)))
+            self._ss_bgm_bpm.setValue(_cfg_int(self._cfg, "ss_bgm_bpm", 120))
             self._ss_bgm_bpm.setSpecialValueText(T("無効"))
             # 自動検出ボタン + 結果ラベル (v2.30)
             self._ss_bgm_auto_btn = QPushButton(T("🎵 自動検出"))
@@ -15010,7 +15486,7 @@ class SettingsDialog(QDialog):
             self._ss_bgm_beat = QComboBox()
             for b in (1, 2, 4, 8, 16):
                 self._ss_bgm_beat.addItem(f"{b} {T('拍')}", b)
-            saved_beat = int(self._cfg.get("ss_bgm_beat", 4))
+            saved_beat = _cfg_int(self._cfg, "ss_bgm_beat", 4)
             bi = self._ss_bgm_beat.findData(saved_beat)
             if bi >= 0: self._ss_bgm_beat.setCurrentIndex(bi)
             bgm_form.addRow(T("送り拍数（BPM・波形同期 共通）:"), self._ss_bgm_beat)
@@ -15042,7 +15518,7 @@ class SettingsDialog(QDialog):
             self._ss_reactive_intensity = QSpinBox()
             self._ss_reactive_intensity.setRange(0, 200)
             self._ss_reactive_intensity.setSuffix(" %")
-            self._ss_reactive_intensity.setValue(int(self._cfg.get("ss_reactive_intensity", 65)))
+            self._ss_reactive_intensity.setValue(_cfg_int(self._cfg, "ss_reactive_intensity", 65))
             reactive_form.addRow(T("効果の強さ:"), self._ss_reactive_intensity)
             # [v2.43.38] エフェクトの掛け方（全部同時/順番に切り替え）は撤去。
             # 有効化エフェクトから 3〜5 個を 4/8 拍でランダムローテーションする。
@@ -15071,7 +15547,7 @@ class SettingsDialog(QDialog):
             self._ss_overall_strength.setSingleStep(5)
             self._ss_overall_strength.setPageStep(10)
             try:
-                _overall_init = int(self._cfg.get("ss_overall_strength", 100))
+                _overall_init = _cfg_int(self._cfg, "ss_overall_strength", 100)
             except (TypeError, ValueError):
                 _overall_init = 100
             self._ss_overall_strength.setValue(max(0, min(200, _overall_init)))
@@ -15105,7 +15581,7 @@ class SettingsDialog(QDialog):
             self._ss_reactive_offset_ms.setRange(-250, 250)
             self._ss_reactive_offset_ms.setSingleStep(10)
             self._ss_reactive_offset_ms.setSuffix(" ms")
-            self._ss_reactive_offset_ms.setValue(int(self._cfg.get("ss_reactive_offset_ms", 0)))
+            self._ss_reactive_offset_ms.setValue(_cfg_int(self._cfg, "ss_reactive_offset_ms", 0))
             reactive_form.addRow(T("同期オフセット:"), self._ss_reactive_offset_ms)
             reactive_note = QLabel(T("各効果のON/OFFと0〜200%の強度を個別に設定できます。スライド切替中は効果の描画を止め、切り替え後に再開します。"))
             reactive_note.setWordWrap(True)
@@ -15128,7 +15604,7 @@ class SettingsDialog(QDialog):
             self._ss_voice_speed = QDoubleSpinBox()
             self._ss_voice_speed.setRange(0.5, 2.0); self._ss_voice_speed.setSingleStep(0.05)
             self._ss_voice_speed.setDecimals(2)
-            self._ss_voice_speed.setValue(float(self._cfg.get("ss_voice_speed", 1.0)))
+            self._ss_voice_speed.setValue(_cfg_float(self._cfg, "ss_voice_speed", 1.0))
             voice_form.addRow(T("再生速度:"), self._ss_voice_speed)
             l6.addWidget(voice_grp)
 
@@ -15153,13 +15629,13 @@ class SettingsDialog(QDialog):
         pf = QFormLayout(panel_grp)
         self._pane_left_spin = QSpinBox(); self._pane_left_spin.setRange(80, 600)
         try:
-            _pl = int(self._cfg.get("pane_left", 190) or 190)
+            _pl = _cfg_int(self._cfg, "pane_left", 190)
         except (TypeError, ValueError):
             _pl = 190
         self._pane_left_spin.setValue(max(80, min(600, _pl)))
         self._pane_right_spin = QSpinBox(); self._pane_right_spin.setRange(80, 800)
         try:
-            _pr = int(self._cfg.get("pane_right", 380) or 380)
+            _pr = _cfg_int(self._cfg, "pane_right", 380)
         except (TypeError, ValueError):
             _pr = 380
         self._pane_right_spin.setValue(max(80, min(800, _pr)))
@@ -15456,7 +15932,8 @@ class SettingsDialog(QDialog):
                 signal.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
-        worker.wait(3000)
+        # [v2.43.54] V44 M14: GUIスレッドで wait(3000) しない。実行中なら
+        # detached 化してfinishedで解放する（ダイアログ破棄後も安全）。
         if worker.isRunning():
             _retain_detached_worker(worker)
         else:
@@ -15467,6 +15944,19 @@ class SettingsDialog(QDialog):
         super().reject()
 
     def _clear_cache(self):
+        # [v2.43.54] V44 H2: 設定ダイアログ側の全削除にも確認を付ける。
+        files = _iter_thumb_cache_files(CACHE_DIR)
+        foreign_n = _thumb_cache_foreign_count(CACHE_DIR)
+        msg = (f"{Te('サムネイルキャッシュ ')}"f"{len(files):,}{Te('件を全部削除します。続行しますか？␜n')}"
+               f"{Te('キャッシュパターン（MD5名 +.webp/.raw/.pkl）に一致するファイルだけが対象です。')}")
+        if foreign_n:
+            msg += (f"{Te('␜nパターン外の .webp/.raw/.pkl が ')}"f"{foreign_n:,}"
+                    f"{Te('件ありますが、削除されません。')}")
+        reply = QMessageBox.question(
+            self, T("確認"), msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
         clear_cache()
         QMessageBox.information(self, T("完了"), T("サムネキャッシュを削除しました"))
 
@@ -16364,6 +16854,25 @@ class MainWindow(QMainWindow):
         self.resize(1400, 900)
 
         self._cfg = load_cfg()
+        # [v2.43.54] V44 M10: favorites の重複を正規化キーで除去（表示・起動時の
+        # 元文字列は保持し、描画/オープンには元の表記を使う）。
+        _favs = self._cfg.get("favorites")
+        if isinstance(_favs, list):
+            _seen: set[str] = set()
+            _dedup: list[str] = []
+            for _f in _favs:
+                if not isinstance(_f, str):
+                    continue
+                _k = _path_key(_f)
+                if _k in _seen:
+                    continue
+                _seen.add(_k)
+                _dedup.append(_f)
+            self._cfg["favorites"] = _dedup
+        _exts = self._cfg.get("enabled_exts")
+        if _exts is not None:
+            # [v2.43.54] V44 M3: 文字集合化を防ぐ。
+            self._cfg["enabled_exts"] = _sanitize_enabled_exts(_exts)
         set_lineage_overrides(self._cfg.get("model_lineage") or {})   # [v2.36] 保存済み系統対応を復元
         _healed = reconcile_lineage_overrides(self._cfg.get("model_lineage") or {})  # [v2.36] 潰れた残骸を起動時に自己修復
         if _healed:
@@ -16387,7 +16896,7 @@ class MainWindow(QMainWindow):
         self._fixed_folder = get_default_image_folder()
         self._cur_folder: str = self._fixed_folder
         self._full_viewer: FullViewer | None = None
-        self._enabled_exts: list = self._cfg.get("enabled_exts", list(SUPPORTED_EXTS))
+        self._enabled_exts: list = _sanitize_enabled_exts(self._cfg.get("enabled_exts", list(SUPPORTED_EXTS)))
         self._loop_mode: str = self._cfg.get("loop_mode","loop")
         self._layout_preview  = None
         self._layout_vsplit   = None
@@ -16419,6 +16928,13 @@ class MainWindow(QMainWindow):
         # ワーカー
         self._scan_worker:    ScanWorker | None = None
         self._quality_ai_worker = None
+        # [v2.43.54] V44 M31: AI評価の状態と速度プロファイルを初期化する
+        # （速度アクションはメニュー構築時に生成される）。
+        self._quality_filter_state = "all"
+        _qprofile = str(self._cfg.get("quality_ai_profile", "auto") or "auto")
+        self._quality_perf_profile = (
+            _qprofile if _qprofile in {"auto", "eco", "standard", "fast", "max"} else "auto")
+        self._quality_speed_actions: dict = {}
         self._similar_worker = None
         self._preload_worker: PreloadWorker | None = None
         self._preload_complete = False
@@ -16528,8 +17044,8 @@ class MainWindow(QMainWindow):
         self._right_panel_widget = self._build_right_panel()
         self._right_panel_widget.setMinimumWidth(0)
 
-        pane_l = self._cfg.get("pane_left", 190)
-        pane_r = self._cfg.get("pane_right", 380)
+        pane_l = _cfg_int(self._cfg, "pane_left", 190)
+        pane_r = _cfg_int(self._cfg, "pane_right", 380)
         splitter.addWidget(self._left_panel_widget)
         splitter.addWidget(center)
         splitter.addWidget(self._right_panel_widget)
@@ -16852,7 +17368,42 @@ class MainWindow(QMainWindow):
         tm.addAction(T("🧹 サムネイルキャッシュを減らす（古い順に削除）"),
                      self._prune_thumb_cache)
         tm.addAction(T("🗑 サムネイルキャッシュを全部削除"),
-                     lambda: (clear_cache(), QMessageBox.information(self,T("完了"),T("削除しました"))))
+                     self._clear_thumb_cache_all)
+        tm.addSeparator()
+        # [v2.43.54] V44 M31: AI画像評価サブメニューを復活させる
+        # （ヘルプ文の手順どおり到達できるようにする）。
+        qm = tm.addMenu(T("AI画像評価"))
+        qm.addAction(T("AI評価を開始"), lambda: self._start_quality_ai_scan(False))
+        qm.addAction(T("AI評価を再判定（キャッシュを使わない）"),
+                     lambda: self._start_quality_ai_scan(True))
+        qm.addSeparator()
+        qm.addAction(T("すべて表示"), lambda: self._set_quality_filter("all"))
+        qm.addAction(T("高だけ表示"), lambda: self._set_quality_filter("high"))
+        qm.addAction(T("中だけ表示"), lambda: self._set_quality_filter("mid"))
+        qm.addAction(T("低だけ表示"), lambda: self._set_quality_filter("low"))
+        qm.addAction(T("未判定だけ表示"), lambda: self._set_quality_filter("unknown"))
+        qm.addSeparator()
+        qm.addAction(T("高を全選択"), lambda: self._select_by_quality("high"))
+        qm.addAction(T("中を全選択"), lambda: self._select_by_quality("mid"))
+        qm.addAction(T("低を全選択"), lambda: self._select_by_quality("low"))
+        qm.addAction(T("未判定を全選択"), lambda: self._select_by_quality("unknown"))
+        qm.addSeparator()
+        qm.addAction(T("低を削除"), lambda: self._delete_by_quality({"low"}))
+        qm.addAction(T("選択中を削除"), self._delete_selected_from_quality)
+        qm.addSeparator()
+        qm.addAction(T("AI評価キャッシュを再読込"), self._reload_quality_cache)
+        speed_menu = qm.addMenu(T("AI速度"))
+        self._quality_speed_actions = {}
+        for _qk, _qlbl in (("auto", T("自動")), ("eco", T("省メモリ")),
+                           ("standard", T("標準")), ("fast", T("高速")), ("max", T("最大"))):
+            _qact = speed_menu.addAction(_qlbl)
+            _qact.setCheckable(True)
+            _qact.triggered.connect(
+                lambda _c=False, k=_qk: self._set_quality_perf_profile(k))
+            self._quality_speed_actions[_qk] = _qact
+        self._refresh_quality_perf_actions()
+        qm.addSeparator()
+        qm.addAction(T("AI評価の内容（ヘルプ）"), self._show_quality_help)
         tm.addSeparator()
         tm.addAction(T("🗑 メタキャッシュを初期化"), self._clear_meta_cache)
         tm.addAction(T("📊 ロード統計"), self._show_load_stats)
@@ -17270,7 +17821,7 @@ class MainWindow(QMainWindow):
         # connect を先に張ってから setValue すると、初期値がラベルにも反映される
         # （従来は hide していたのでラベル空のままでも気づかなかった）
         self._size_slider.valueChanged.connect(self._on_size_change)
-        self._size_slider.setValue(self._cfg.get("thumb_size", 160))
+        self._size_slider.setValue(_cfg_int(self._cfg, "thumb_size", 160))
         self._reflow_toolbar()
 
         # 詳細検索ドロップダウン（_seed_wrap 作成後に構築する必要がある）
@@ -18584,9 +19135,12 @@ class MainWindow(QMainWindow):
             if worker.isRunning():
                 worker.wait(remaining)
             if worker.isRunning():
+                # [v2.43.54] V44 H1: 先に接続を切断（実効化済み）してから
+                # detached 化（finished→解放ラムダ接続）し、最後に blockSignals を
+                # 解く。切断した旧接続が blockSignals(False) で復活することはない。
                 _disconnect_worker_signals(worker, ("progress", "done", "failed", "finished"))
-                worker.blockSignals(False)
                 _retain_detached_worker(worker)
+                worker.blockSignals(False)
             else:
                 worker.deleteLater()
         self._old_workers.clear()
@@ -18657,7 +19211,14 @@ class MainWindow(QMainWindow):
             if lw: self._cfg["pane_left"]  = lw
             if rw: self._cfg["pane_right"] = rw
         except Exception: pass
-        save_cfg(self._cfg)
+        # [v2.43.54] V44 M1: 終了時の保存失敗も利用者に知らせる（ステータス＋警告）。
+        if not save_cfg(self._cfg):
+            try:
+                QMessageBox.warning(
+                    self, T("設定の保存に失敗"),
+                    T("設定を保存できませんでした。次回起動時に設定が巻き戻る可能性があります。"))
+            except Exception:
+                pass
         e.accept()
 
     # ══ フォルダ操作 ══════════════════════════════════════════════════════
@@ -18751,6 +19312,11 @@ class MainWindow(QMainWindow):
         worker_ref = self._scan_worker
         self._scan_worker.finished.connect(
             lambda files, stats, ref=worker_ref: self._on_scan_done_guarded(files, stats, ref))
+        # [v2.43.54] V44 M11: 読めないフォルダでは一覧を消さず失敗を伝える。
+        self._scan_worker.failed.connect(
+            lambda msg, ref=worker_ref: self._on_scan_failed_guarded(msg, ref))
+        self._scan_worker.warning.connect(
+            lambda msg, ref=worker_ref: self._on_scan_warning_guarded(msg, ref))
         self._scan_worker.start()
 
     def _reload_folder(self):
@@ -18762,6 +19328,21 @@ class MainWindow(QMainWindow):
             return
         self._scan_stats = stats
         self._on_scan_done(files)
+
+    def _on_scan_failed_guarded(self, msg: str, worker_ref):
+        """[v2.43.54] V44 M11: ルートが読めない場合は現在の表示を保持し、
+        失敗したことだけを利用者に知らせる（一覧を全消ししない）。"""
+        if worker_ref is not self._scan_worker:
+            return
+        self._notice_lbl.hide()
+        self._set_status(f"{Te('フォルダを読めませんでした（表示は前回のままです）: ')}{msg}")
+        self._log(f"{Te('フォルダ走査失敗: ')}{msg}", _ConsolePanel.LEVEL_WARN)
+
+    def _on_scan_warning_guarded(self, msg: str, worker_ref):
+        """[v2.43.54] V44 M11: 一部フォルダが読めない場合の部分失敗通知。"""
+        if worker_ref is not self._scan_worker:
+            return
+        self._log(f"{Te('走査の一部に失敗: ')}{msg}", _ConsolePanel.LEVEL_WARN)
 
     @Slot(list)
     def _on_scan_done(self, files: list):
@@ -19019,7 +19600,7 @@ class MainWindow(QMainWindow):
             return list(paths)
         meta_snap = META.snapshot()
         allowed = {"sfw", "nsfw"} if mode == "both" else {mode}
-        return [path for path in paths if image_safety(path, meta_snap.get(path)) in allowed]
+        return [path for path in paths if image_safety(path, _dict_get_path(meta_snap, path)) in allowed]
 
     def _on_filter_done_guarded(self, filtered: list, worker_ref):
         if worker_ref is not self._filter_worker:
@@ -19046,11 +19627,11 @@ class MainWindow(QMainWindow):
         self._update_quality_footer()
 
     def _quality_label_for_path(self, path: str) -> str:
-        q = self._quality_cache.get(path, {})
+        q = _dict_get_path(self._quality_cache, path) or {}
         return str(q.get("label", "unknown"))
 
     def _rating_badge_text(self, path: str) -> str:
-        rating = int(self._ratings.get(path, 0) or 0)
+        rating = int(_dict_get_path(self._ratings, path) or 0)
         if rating <= 0:
             return ""
         return "★" * rating
@@ -19249,7 +19830,7 @@ class MainWindow(QMainWindow):
         self._set_status(f"{message} {current}/{total}", pct)
 
     def _on_quality_ai_result(self, path: str, score: float, label: str):
-        self._quality_cache[path] = {"score": float(score), "label": str(label)}
+        self._quality_cache[_path_key(path)] = {"score": float(score), "label": str(label)}
 
     def _on_quality_ai_finished(self, cancelled: bool):
         self._quality_ai_worker = None
@@ -19673,9 +20254,24 @@ class MainWindow(QMainWindow):
         viewer.finished.connect(_on_fv_closed)
         viewer.destroyed.connect(_on_fv_destroyed)
 
+    def _purge_path_stores(self, path: str):
+        """[v2.43.54] V44 M9: ファイル削除時に ratings / quality_cache の
+        パス鍵エントリも掃除する（同じパスへ別ファイルが来たときに
+        旧評価・旧品質を引き継がないように）。"""
+        if _dict_pop_path(self._ratings, path) is not None:
+            save_ratings(self._ratings)
+        quality_cache = load_quality_cache()
+        quality_cache.update(self._quality_cache)
+        if _dict_pop_path(quality_cache, path) is not None:
+            self._quality_cache = quality_cache
+            _atomic_write_json(QUALITY_CACHE_FILE, quality_cache)
+        else:
+            self._quality_cache = quality_cache
+
     def _remove_path(self, path: str):
         """FullViewer削除後の親リスト更新"""
         remove_safety_overrides([path])
+        self._purge_path_stores(path)
         if path in self._all_paths: self._all_paths.remove(path)
         if path in self._filtered:  self._filtered.remove(path)
         if path in self._grid_source_paths: self._grid_source_paths.remove(path)
@@ -19806,7 +20402,7 @@ class MainWindow(QMainWindow):
         for r, lbl in [(0,T("なし")),(1,"★1"),(2,"★★2"),(3,"★★★3"),(4,"★★★★4"),(5,"★★★★★5")]:
             rate_menu.addAction(lbl, lambda _r=r: self._rate(path, _r))
         safety_menu = menu.addMenu(T("SFW / NSFW"))
-        overrides = {SAFETY_OVERRIDES.get(item, "auto") for item in sel}
+        overrides = {(_dict_get_path(SAFETY_OVERRIDES, item) or "auto") for item in sel}
         current_override = next(iter(overrides)) if len(overrides) == 1 else ""
         for value, label in (("auto", T("自動判定")), ("sfw", T("SFW")),
                              ("nsfw", T("NSFW"))):
@@ -19915,7 +20511,7 @@ class MainWindow(QMainWindow):
             viewer._refresh_safety_info()
 
     def _rate(self, path: str, r: int):
-        self._ratings[path] = r
+        self._ratings[_path_key(path)] = r
         save_ratings(self._ratings)
         if self._sel_path == path:
             self._meta_panel.show_meta(path, self._cur_meta, self._ratings)
@@ -19969,6 +20565,7 @@ class MainWindow(QMainWindow):
     def _remove_path_silent(self, path: str):
         """リストからパスを削除するだけ（グリッド更新なし・バッチ向け）"""
         remove_safety_overrides([path])
+        self._purge_path_stores(path)
         if path in self._all_paths: self._all_paths.remove(path)
         if path in self._filtered:  self._filtered.remove(path)
         if path in self._grid_source_paths: self._grid_source_paths.remove(path)
@@ -20196,7 +20793,7 @@ class MainWindow(QMainWindow):
         # [v2.43.51] V41 #1.5: adjustable similarity threshold (0-15,
         # default 5; shared with 類似画像を探す via the same cfg key).
         try:
-            _init_thr = int(self._cfg.get("dup_similarity_threshold", 5) or 5)
+            _init_thr = _cfg_int(self._cfg, "dup_similarity_threshold", 5, lo=0, hi=64)
         except (TypeError, ValueError):
             _init_thr = 5
         _init_thr = max(0, min(15, _init_thr))
@@ -20319,6 +20916,34 @@ class MainWindow(QMainWindow):
         group_frames = {}
         checkboxes = {}
 
+        # [v2.43.54] V44 M30: カードのサムネイルは同期デコードせず非同期で後読み。
+        # プレースホルダ（無地ボタン）→ 届いたらアイコン設定。ボタンが消えたら破棄。
+        # QRunnable は run() 終了で自動削除されるため、配送完了まで参照を保持する
+        # （送信側が消えるとキュー済みコールバックが失われる）。
+        _dup_thumb_size = _cfg_int(self._cfg, "thumb_size", 170)
+        _dup_dpr = self.devicePixelRatioF()
+        _pending_dup_loaders: list = []
+
+        def _load_dup_thumb(btn, path):
+            import shiboken6 as _shiboken
+            loader = ThumbLoader(path, _dup_thumb_size, 0, _dup_dpr)
+            _pending_dup_loaders.append(loader)
+
+            def _on_loaded(_p, img, _gen, _rid, _btn=btn, _loader=loader):
+                try:
+                    if _loader in _pending_dup_loaders:
+                        _pending_dup_loaders.remove(_loader)
+                    if not _shiboken.isValid(_btn):
+                        return
+                    px = QPixmap.fromImage(img) if isinstance(img, QImage) else img
+                    if px is not None and not px.isNull():
+                        _btn.setIcon(QIcon(px))
+                except Exception:
+                    pass
+
+            loader.signals.loaded.connect(_on_loaded)
+            QThreadPool.globalInstance().start(loader, 1)
+
         def _set_group_checks(gid: int | None, checked: bool, keep_first: bool = False):
             if gid is None:
                 return
@@ -20401,15 +21026,10 @@ class MainWindow(QMainWindow):
                 preview_btn.setIconSize(QSize(148, 148))
                 preview_btn.setFixedSize(164, 164)
                 preview_btn.setStyleSheet(f"QToolButton{{padding:6px;border:1px solid {PAL['bg3']};border-radius:8px;background:{PAL['bg0']};color:{PAL['fg1']};}}")
-                # グリッドと同じサムネイルサイズを指定する。そうすると閲覧で作られた
-                # mem/disk キャッシュをそのまま使える（148px 新指定だと全カード分を
-                # UIスレッドでフルデコードすることになる）。
-                px = load_thumb(path, int(self._cfg.get("thumb_size", 170)),
-                                self.devicePixelRatioF())
-                if px is None or px.isNull():
-                    px = load_preview_pixmap(path, 148, 148)
-                if px and not px.isNull():
-                    preview_btn.setIcon(QIcon(px))
+                preview_btn.setToolTip(path)
+                # [v2.43.54] V44 M30: 同期デコードせず後読みする
+                # （グリッドと同じサイズ指定で mem/disk キャッシュを共有）。
+                _load_dup_thumb(preview_btn, path)
                 fsize = self._scan_stats.get(path, (0, 0, 0))[2]
                 if not fsize:
                     try:
@@ -20562,7 +21182,7 @@ class MainWindow(QMainWindow):
         # menu action passes triggered(bool), so bool means "unset".
         if threshold is None or isinstance(threshold, bool):
             try:
-                threshold = int(self._cfg.get("dup_similarity_threshold", 5) or 5)
+                threshold = _cfg_int(self._cfg, "dup_similarity_threshold", 5, lo=0, hi=64)
             except (TypeError, ValueError):
                 threshold = 5
             threshold = max(0, min(15, threshold))
@@ -20629,6 +21249,30 @@ class MainWindow(QMainWindow):
             META.clear()
             self._set_status(T("メタキャッシュをクリアしました"))
 
+    def _clear_thumb_cache_all(self):
+        """[v2.43.54] V44 H2: 全削除には確認を付け、パターン一致分だけ消す。"""
+        files = _iter_thumb_cache_files(CACHE_DIR)
+        foreign_n = _thumb_cache_foreign_count(CACHE_DIR)
+        total_sz = 0
+        for f in files:
+            try:
+                total_sz += f.stat().st_size
+            except OSError:
+                pass
+        msg = (f"{Te('サムネイルキャッシュ ')}"f"{len(files):,}{Te('件 / ')}"
+               f"{total_sz/1048576:,.0f}{Te('MB を全部削除します。続行しますか？␜n')}"
+               f"{Te('キャッシュパターン（MD5名 +.webp/.raw/.pkl）に一致するファイルだけが対象です。')}")
+        if foreign_n:
+            msg += (f"{Te('␜nパターン外の .webp/.raw/.pkl が ')}"f"{foreign_n:,}"
+                    f"{Te('件ありますが、削除されません。')}")
+        reply = QMessageBox.question(
+            self, T("確認"), msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        clear_cache()
+        QMessageBox.information(self, T("完了"), T("削除しました"))
+
     def _prune_thumb_cache(self):
         """サムネイル disk キャッシュを上限サイズまで古い順に整理する。
 
@@ -20639,14 +21283,15 @@ class MainWindow(QMainWindow):
         entries = []
         total = 0
         pkl_n = pkl_sz = 0
+        foreign_n = 0
         try:
             with os.scandir(CACHE_DIR) as it:
                 for e in it:
-                    if e.name.endswith((".webp", ".raw")):
-                        pass
-                    elif e.name.endswith(".pkl"):
-                        pkl_n += 1
-                    else:
+                    # [v2.43.54] V44 H2: キャッシュパターン一致ファイルだけを
+                    # 削除対象にする。パターン外は数えて警告表示のみ。
+                    if not _is_thumb_cache_file(e.name):
+                        if e.name.lower().endswith((".webp", ".raw", ".pkl")):
+                            foreign_n += 1
                         continue
                     try:
                         st = e.stat()
@@ -20654,7 +21299,8 @@ class MainWindow(QMainWindow):
                         continue
                     entries.append((st.st_mtime, st.st_size, e.path))
                     total += st.st_size
-                    if e.name.endswith(".pkl"):
+                    if e.name.lower().endswith(".pkl"):
+                        pkl_n += 1
                         pkl_sz += st.st_size
         except OSError as ex:
             QMessageBox.warning(self, T("エラー"), f"{Te('キャッシュフォルダを読めません: ')}{ex}")
@@ -20663,9 +21309,10 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, T("整理"), T("サムネイルキャッシュはまだありません。"))
             return
         pkl_note = (f"{Te('␜nうち旧形式 .pkl が ')}{pkl_n:,}{Te('件 / ')}{pkl_sz/1048576:,.0f}MB"f"{Te('（現行コードは読まない残骸）')}" if pkl_n else "")
+        foreign_note = (f"{Te('␜nキャッシュパターン外の .webp/.raw/.pkl が ')}{foreign_n:,}{Te('件ありますが、削除対象ではありません。')}" if foreign_n else "")
         limit_mb, ok = QInputDialog.getInt(
             self, T("サムネキャッシュ整理"),
-            f"{Te('現在 ')}{len(entries):,}{Te('ファイル / ')}{total/1048576:,.0f}MB。{pkl_note}\n"f"{Te('保持する上限を MB で指定してください（古いものから削除されます）。')}",
+            f"{Te('現在 ')}{len(entries):,}{Te('ファイル / ')}{total/1048576:,.0f}MB。{pkl_note}{foreign_note}\n"f"{Te('保持する上限を MB で指定してください（古いものから削除されます）。')}",
             2048, 64, 65536, 1)
         if not ok:
             return
@@ -20675,7 +21322,7 @@ class MainWindow(QMainWindow):
             return
         reply = QMessageBox.question(
             self, T("確認"),
-            f"{Te('約 ')}{(total - target)/1048576:,.0f}{Te('MB を削除します。続行しますか？␜n')}"f"{Te('対応するサムネイルは次回表示時に再生成されます（画像本体は消えません）。␜n')}"f"{Te('旧形式 .pkl は再生成されず、そのまま不要になります。')}",
+            f"{Te('約 ')}{(total - target)/1048576:,.0f}{Te('MB を削除します。続行しますか？␜n')}"f"{Te('キャッシュパターン（MD5名 +.webp/.raw/.pkl）に一致するファイルだけを削除します。パターン外のファイルは削除されません。対応するサムネイルは次回表示時に再生成されます（画像本体は消えません）。␜n')}"f"{Te('旧形式 .pkl は再生成されず、そのまま不要になります。')}{foreign_note}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
             return
@@ -21424,6 +22071,20 @@ class MainWindow(QMainWindow):
             self._enabled_exts = dlg._result_exts
             self._loop_mode    = dlg._result_loop
             self._cfg.update(dlg._cfg)
+            # [v2.43.54] V44 M2: 空欄でキー削除（thumb_cache_dir）は update では
+            # 本丸へ伝播しないため、ダイアログ側に無いキーを明示的に落とす。
+            if "thumb_cache_dir" not in dlg._cfg:
+                self._cfg.pop("thumb_cache_dir", None)
+            elif isinstance(dlg._cfg.get("thumb_cache_dir"), str):
+                # [v2.43.54] V44 H2: 保存先にパターン外画像が多数ある場合は警告。
+                _tcd_txt = dlg._cfg["thumb_cache_dir"].strip()
+                if _tcd_txt:
+                    _foreign = _thumb_cache_foreign_count(Path(_tcd_txt))
+                    if _foreign >= 10:
+                        QMessageBox.warning(
+                            self, T("サムネイルキャッシュ保存先"),
+                            f"{Te('指定フォルダにはキャッシュパターン外の .webp/.raw/.pkl が ')}"
+                            f"{_foreign:,}{Te('件あります。キャッシュの削除処理ではそれらは削除されません。')}")
             self._cfg["logo_folder"] = str(get_logo_dir())
             self._cfg["enabled_exts"] = self._enabled_exts
             self._cfg["loop_mode"]    = self._loop_mode
@@ -21432,12 +22093,16 @@ class MainWindow(QMainWindow):
                 # 以降に作られるダイアログは新言語で描かれる。再起動で完全反映。
                 set_ui_language(new_lang)
                 QMessageBox.information(self, T("表示言語"), T("アプリを再起動すると新しい言語で表示されます"))
-            save_cfg(self._cfg)
+            if not save_cfg(self._cfg):
+                # [v2.43.54] V44 M1: 設定保存の失敗を利用者へ知らせる。
+                QMessageBox.warning(
+                    self, T("設定の保存に失敗"),
+                    T("設定を保存できませんでした。ディスク容量やファイルの書き込み権限（settings.json のロック状態）を確認してください。"))
             # [v2.43.51] V41 #3.1: apply panel widths immediately (the
             # abolished pane dialog applied on its Apply button).
             try:
-                _lw = int(self._cfg.get("pane_left", 190) or 190)
-                _rw = int(self._cfg.get("pane_right", 380) or 380)
+                _lw = _cfg_int(self._cfg, "pane_left", 190, lo=0)
+                _rw = _cfg_int(self._cfg, "pane_right", 380, lo=0)
                 self._left_panel_w = _lw
                 self._right_panel_w = _rw
                 if len(self._splitter.sizes()) == 3:
@@ -22415,13 +23080,17 @@ class MainWindow(QMainWindow):
         if self._sel_path: self._open_full(self._sel_path)
 
     def _migrate_path_data(self, old_path: str, new_path: str):
-        if old_path in self._ratings:
-            self._ratings[new_path] = self._ratings.pop(old_path)
+        _rv = _dict_pop_path(self._ratings, old_path)
+        if _rv is not None:
+            self._ratings[_path_key(new_path)] = _rv
             save_ratings(self._ratings)
         quality_cache = load_quality_cache()
         quality_cache.update(self._quality_cache)
-        if old_path in quality_cache:
-            quality_cache[new_path] = quality_cache.pop(old_path)
+        # [v2.43.54] V44 M10: 旧（生パス）鍵と正規化鍵の混在を解消する。
+        quality_cache = {_path_key(k): v for k, v in quality_cache.items()}
+        _qv = _dict_pop_path(quality_cache, old_path)
+        if _qv is not None:
+            quality_cache[_path_key(new_path)] = _qv
             self._quality_cache = quality_cache
             _atomic_write_json(QUALITY_CACHE_FILE, quality_cache)
         else:

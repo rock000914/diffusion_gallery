@@ -987,6 +987,9 @@ class _VjTransformItem(QGraphicsPixmapItem):
         self.phase = 0.0
         self.strength = 0.0
         self.segments = 6
+        # [v2.43.54] V44 M28: psort 結果キャッシュ（source＋量子化strength）。
+        self._psort_cache_key = None
+        self._psort_cache_image = None
         self.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
@@ -1028,6 +1031,16 @@ class _VjTransformItem(QGraphicsPixmapItem):
             # 4-row bands sharing one sorted row, bright runs are longer
             # (cap 170) and shifted further (x1.7), so the sort direction
             # reads at a glance instead of fine grain.
+            # [v2.43.54] V44 M28: 結果は (source, strength) のみに依存する。
+            # strength を 1/50 刻みに量子化してキャッシュし、入力が同じ間は
+            # 再計算しない（毎フレームのPython全画素処理をやめる）。
+            q_strength = int(round(self.strength * 50))
+            cache_key = (source.cacheKey(), q_strength, width, height)
+            if cache_key == self._psort_cache_key and self._psort_cache_image is not None:
+                painter.drawImage(target, self._psort_cache_image)
+                painter.restore()
+                return
+            eff_strength = q_strength / 50.0
             image = source.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
             stride = image.bytesPerLine()
             buffer = bytearray(image.bits())
@@ -1048,7 +1061,7 @@ class _VjTransformItem(QGraphicsPixmapItem):
                             if l2 <= threshold:
                                 break
                             run += 1
-                        shift = int(run * 1.7 * self.strength)
+                        shift = int(run * 1.7 * eff_strength)
                         if shift:
                             segment = bytes(row[x * 4:(x + run) * 4])
                             end = min(width, x + run + shift)
@@ -1058,8 +1071,11 @@ class _VjTransformItem(QGraphicsPixmapItem):
                         x += 1
                 for yy in range(by, min(height, by + band)):
                     buffer[yy * stride:yy * stride + row_bytes] = row
-            painter.drawImage(target, QImage(bytes(buffer), width, height, stride,
-                                             QImage.Format.Format_RGBA8888))
+            result_image = QImage(bytes(buffer), width, height, stride,
+                                  QImage.Format.Format_RGBA8888).copy()
+            self._psort_cache_key = cache_key
+            self._psort_cache_image = result_image
+            painter.drawImage(target, result_image)
         elif self.mode == "colorliq":
             # [v2.43.49] V38 F: the tint alone read as "no change". Now
             # horizontal bands actually warp sideways (liquid flow) and
@@ -1788,6 +1804,9 @@ class HmvEffectLayer:
                         item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
                         item.setZValue(9.5)
                         self._scene.addItem(item)
+                        # [v2.43.54] V44 M23: 生成物を管理下に置き、dispose で
+                        # シーンから確実に取り除く（reset では隠してプールへ戻す）。
+                        self._items.append(item)
                     item.setPixmap(self._outline_pixmaps[0])
                     item.setPos(self._outline_item.pos())
                     item.setScale(self._outline_item.scale())
@@ -2131,8 +2150,8 @@ class HmvEffectLayer:
                 if _key != getattr(self, "_laser_last_sweep", -1):
                     self._laser_last_sweep = _key
                     self._laser_phase = self._rng.uniform(0.08, 0.92)
-            else:
-                self._laser_phase = self._rng.uniform(0.08, 0.92)
+            # [v2.43.54] V44 M26: BPM未検出/停止時は位置を固定する
+            # （毎フレーム乱数で跳ばない。境界でのみ変える仕様に統一）。
         self._laser_item.phase = self._laser_phase
         opacity = (self._response("laser_sweep")
                    * (0.35 + snapshot.energy * 0.45 + self._laser_pulse * 0.35)
@@ -2321,10 +2340,16 @@ class HmvEffectLayer:
         self._distortion_item.hide()
 
     def _hide_all_effects(self) -> None:
-        for item in (self._distortion_item, self._glitch_item, self._tint_item,
-                     self._spectrum_item, self._tunnel_item, self._laser_item,
-                     self._outline_item, self._glow_item, self._flash_item):
-            item.hide()
+        # [v2.43.54] V44 M22/M23: 生成される全エフェクトアイテムを隠す。
+        # （_source_item は _source_visible で別管理のため除外する）
+        for item in self._items:
+            if item is not self._source_item:
+                item.hide()
+        for _s, _it in self._outline_echoes:
+            _it.hide()
+            if _it not in self._outline_echo_pool:
+                self._outline_echo_pool.append(_it)
+        self._outline_echoes = []
 
     def reset(self) -> None:
         if self._disposed:

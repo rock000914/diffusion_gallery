@@ -40,13 +40,15 @@ class PerformanceDirectorTests(unittest.TestCase):
         self.assertIs(director.update(build, (event,), now_ms=1500).section, HmvSection.BUILD_UP)
         self.assertIs(director.update(build, (event,), now_ms=5000).section, HmvSection.DROP)
 
-    def test_pause_reduces_motion_without_losing_section(self):
+    def test_pause_resets_section_and_multipliers(self):
+        # [v2.43.54] V44 M21: 停止中は古い section/倍率を返さず、停止向けの値へ戻す。
         director = PerformanceDirector(min_section_ms=0)
         drop = AudioSnapshot(playing=True, section=HmvSection.DROP, drop_intensity=0.9)
         director.update(drop, now_ms=1000)
         paused = AudioSnapshot(playing=False, section=HmvSection.DROP, drop_intensity=0.0)
         directive = director.update(paused, now_ms=1100)
-        self.assertIs(directive.section, HmvSection.DROP)
+        self.assertIs(directive.section, HmvSection.NORMAL)
+        self.assertEqual(dict(directive.effect_multipliers), {})
         self.assertLessEqual(directive.master_intensity, 0.65)
         self.assertEqual(directive.reason, "paused")
 

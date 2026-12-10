@@ -132,6 +132,11 @@ class ReturnKeyTests(unittest.TestCase):
         # ASCII-only path: QTest.keyClicks cannot synthesise non-Latin text.
         target = Path("C:/Windows/Temp") / "dg_v42_addr_target"
         target.mkdir(parents=True, exist_ok=True)
+        # 起動時単発タイマー(300ms)の初回 _load_folder を先に排出する
+        # （実行中環境の遅延でテスト途中に発火すると記録が混ざるため）。
+        import time as _time
+        _time.sleep(0.35)
+        self.app.processEvents()
         calls = []
         with patch.object(self.win, "_load_folder",
                           side_effect=lambda p: calls.append(p)):

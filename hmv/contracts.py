@@ -8,7 +8,10 @@ from typing import Mapping
 
 
 def _clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, float(value)))
+    v = float(value)
+    if v != v:  # NaN は安全側（low）へ倒す（従来は high になっていた）
+        return low
+    return max(low, min(high, v))
 
 
 class HmvSection(str, Enum):

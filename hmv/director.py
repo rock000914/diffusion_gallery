@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Mapping
 
-from .contracts import AudioSnapshot, HmvSection, MusicEvent, MusicEventKind
+from .contracts import AudioSnapshot, HmvSection, MusicEvent, MusicEventKind, _clamp
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,8 +16,9 @@ class PerformanceDirective:
     reason: str = ""
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "master_intensity", max(0.0, min(2.0, float(self.master_intensity))))
-        clean = {str(key): max(0.0, min(2.0, float(value)))
+        # [v2.43.54] V44 M20: NaN は _clamp で low(0.0) 側へ倒す。
+        object.__setattr__(self, "master_intensity", _clamp(self.master_intensity, 0.0, 2.0))
+        clean = {str(key): _clamp(value, 0.0, 2.0)
                  for key, value in self.effect_multipliers.items()}
         object.__setattr__(self, "effect_multipliers", MappingProxyType(clean))
 
@@ -30,6 +31,7 @@ class PerformanceDirector:
         self._section = HmvSection.NORMAL
         self._candidate = HmvSection.NORMAL
         self._candidate_since = 0.0
+        self._was_paused = False
         self._last_drop_ms = float("-inf")
         self._directive = PerformanceDirective(reason="initial")
 
@@ -45,6 +47,7 @@ class PerformanceDirector:
         self._section = HmvSection.NORMAL
         self._candidate = HmvSection.NORMAL
         self._candidate_since = 0.0
+        self._was_paused = False
         self._last_drop_ms = float("-inf")
         self._directive = PerformanceDirective(reason="reset")
 
@@ -52,12 +55,20 @@ class PerformanceDirector:
                now_ms: float | None = None) -> PerformanceDirective:
         now = float(snapshot.timestamp_monotonic * 1000.0 if now_ms is None else now_ms)
         if not snapshot.playing:
-            self._directive = replace(
-                self._directive,
+            # [v2.43.54] V44 M21: 停止中は sectionも倍率も古いまま返さない。
+            # 滞留判定（_candidate_since）にも停止時間を含めない（再開時にリセット）。
+            self._was_paused = True
+            self._directive = PerformanceDirective(
+                section=HmvSection.NORMAL,
                 master_intensity=min(self._directive.master_intensity, 0.65),
+                effect_multipliers={},
+                transition_sync="beat",
                 reason="paused",
             )
             return self._directive
+        if self._was_paused:
+            self._was_paused = False
+            self._candidate_since = now
 
         requested = self._requested_section(snapshot, events, now)
         if requested is not self._candidate:

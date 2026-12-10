@@ -387,6 +387,9 @@ class SlideScheduler:
             self._was_playing = True
             return False
         if position == self._last_audio_position:
+            # [v2.43.54] V44 M18: 再生中でも位置が凍結（バッファリング等）している
+            # 間は基準時刻を前進させ、復帰時にシークと誤検出しない。
+            self._last_audio_time = now
             self._was_playing = True
             return False
 

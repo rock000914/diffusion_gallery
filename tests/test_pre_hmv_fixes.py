@@ -1525,7 +1525,7 @@ class PreHmvFixTests(unittest.TestCase):
                 patch.object(pv.OVERLAY, "rename_path") as rename:
             pv.MainWindow._migrate_path_data(viewer, old_path, new_path)
         expected = {
-            new_path: {"score": 0.9, "label": "high"},
+            pv._path_key(new_path): {"score": 0.9, "label": "high"},
             "disk-only": {"score": 0.3, "label": "mid"},
             "memory-only": {"score": 0.4, "label": "mid"},
         }
@@ -1551,8 +1551,8 @@ class PreHmvFixTests(unittest.TestCase):
                 patch.object(pv.OVERLAY, "rename_path"):
             pv.MainWindow._migrate_path_data(viewer, old_path, new_path)
         expected = {
-            new_path: {"score": 0.2, "label": "low"},
-            unrelated: {"score": 0.3, "label": "mid"},
+            pv._path_key(new_path): {"score": 0.2, "label": "low"},
+            pv._path_key(unrelated): {"score": 0.3, "label": "mid"},
         }
         self.assertEqual(viewer._quality_cache, expected)
         self.assertEqual(json.loads(cache_file.read_text("utf-8")), expected)

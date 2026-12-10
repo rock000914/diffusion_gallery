@@ -123,8 +123,11 @@ class RandomRotation:
         the DJ mode; the plain rotation ignores them.
         """
         beat_index = max(0, int(beat_index))
-        if not self._selected or not (set(self._selected) & set(candidates)) or self._remaining <= 0:
-            # 初回 / 候補が尽きた / 区間満了 → この拍境界で選び直す
+        # [v2.43.54] V44 M19: 入れ替えは拍境界でのみ行う。候補から全て
+        # 外れた場合も即時選び直さず、区間終わり（拍境界）まで現在の
+        # 選択を保つ（仕様 docstring どおり）。
+        if not self._selected:
+            # 初回のみ即時選択する
             return self._advance(beat_index, candidates)
         # 拍の数えは beat_index。境界を越えて残り拍を減らす
         if beat_index != self._last_seen_beat:
