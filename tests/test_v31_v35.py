@@ -256,24 +256,26 @@ class P2Tests(_App):
         self.addCleanup(renderer.dispose)
         return renderer
 
-    def test_scanline_kick_increases_change(self):
+    def test_scanline_has_no_kick_reaction(self):
+        # [v2.43.55] V45 #7: back to the v2.43.45 spec - fixed cyan, no
+        # kick jitter/dropout/noise.
         scene = QGraphicsScene(0, 0, W, H)
         renderer = self._renderer(scene)
         ctx = _context(("scanline",), _silent())
         renderer.update(ctx, (), 16)
-        # Freeze the scroll (dt=0) so the only difference is the kick zapping.
         renderer.update(ctx, (), 0)
         idle = _render(scene)
-        renderer.update(ctx, (), 0)
-        idle2 = _render(scene)
         renderer.update(ctx, (MusicEvent(MusicEventKind.KICK, strength=1.0),), 0)
         kick = _render(scene)
-        changed_idle = _changed(idle, idle2)
-        changed_kick = _changed(idle2, kick)
-        print(f"\n[V31 #3 scanline] changed px idle frame竊断rame={changed_idle} "
-              f"kick frame={changed_kick}")
-        self.assertEqual(changed_idle, 0)
-        self.assertGreater(changed_kick, 2000)
+        changed_kick = _changed(idle, kick)
+        tile = renderer._scanline_item.brush().texture()
+        image = tile.toImage()
+        colors = {image.pixelColor(x, image.height() - 1).getRgb()
+                  for x in range(0, image.width(), 7)}
+        print(f"\n[V45 #7 scanline] changed px on kick={changed_kick} "
+              f"colors={sorted(colors)[:3]}")
+        self.assertEqual(changed_kick, 0)
+        self.assertIn((38, 220, 255, 80), colors)
 
     def test_spotlight_directions_multi_cone(self):
         cones = spotlight_cones(3.0, 12, "top")
@@ -330,7 +332,10 @@ class P2Tests(_App):
         ctx = _context(("smoke",), _silent(), smoke_mode="burst")
         renderer.update(ctx, (), 16)
         quiet = _render(scene)
+        # [v2.43.56] the puff fade-in is 0.75 s now, so let it develop.
         renderer.update(ctx, (MusicEvent(MusicEventKind.KICK, strength=1.0),), 16)
+        for _ in range(30):
+            renderer.update(ctx, (), 16)
         kicked = _render(scene)
 
         def bottom_band(image):
@@ -356,10 +361,12 @@ class P2Tests(_App):
 
         # burst puffs fade out after the kick envelope decays
         burst_ctx = _context(("smoke",), _silent(), smoke_mode="burst")
-        for _ in range(150):
+        # [v2.43.56] V45 #5 gives the puffs a 4-8 s life, so they are still
+        # fading at 2.4 s; they must be gone once the longest life passed.
+        for _ in range(9 * 62):
             renderer.update(burst_ctx, (), 16)
         remaining = [item.opacity() for item in renderer._smoke_items if item.isVisible()]
-        print(f"[V31 #6 smoke] burst remaining opacities after 2.4s={[round(v, 3) for v in remaining]}")
+        print(f"[V31 #6 smoke] burst remaining opacities after 9s={[round(v, 3) for v in remaining]}")
         self.assertLessEqual(max(remaining or [0.0]), 0.02)
 
     def test_smoke_mode_normalization(self):

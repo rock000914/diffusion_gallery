@@ -37,6 +37,26 @@ PULSE_ORIGINS = ("center", "top", "bottom", "left", "right")
 SPOTLIGHT_DIRECTIONS = ("top", "bottom", "both")
 SMOKE_MODES = ("burst", "drift", "both")
 
+# [v2.43.55] V45 #4: one continuous hue turn every 10 s (the old outline
+# palette was 4 discrete colors on a 24 s staircase).
+OUTLINE_HUE_PERIOD_S = 10.0
+
+
+def outline_hue(elapsed: float) -> float:
+    return (max(0.0, float(elapsed)) / OUTLINE_HUE_PERIOD_S) % 1.0
+
+
+def hue_rgb(hue: float) -> tuple[float, float, float]:
+    """Fully saturated HSV hue (0..1) -> RGB (0..1), pure python."""
+    h = (float(hue) % 1.0) * 6.0
+    index = int(h)
+    f = h - index
+    q = 1.0 - f
+    return (
+        (1.0, f, 0.0), (q, 1.0, 0.0), (0.0, 1.0, f),
+        (0.0, q, 1.0), (f, 0.0, 1.0), (1.0, 0.0, q),
+    )[index % 6]
+
 
 def normalize_smoke_mode(value: object) -> str:
     mode = str(value or "both").strip().lower()
@@ -57,15 +77,19 @@ def spotlight_cones(elapsed: float, beat: int, direction: object,
     selected by ``direction``; the focus drifts slowly and jumps with the
     beat, so each cone aims at a point of the image instead of radiating
     straight down.
+
+    [v2.43.55] V45 #6: the pivot is FIXED per cone, like moving_light's
+    fixtures - only the focus moves (no beat-phase jump on the pivot).
     """
     mode = normalize_spotlight_direction(direction)
     t = max(0.0, float(elapsed))
     b = float(max(0, int(beat)))
+    total = max(1, min(4, int(count)))
     cones = []
-    for index in range(max(1, min(4, int(count)))):
+    for index in range(total):
         focus_x = 0.5 + 0.30 * math.sin(t * 0.50 + index * 2.10 + b * 0.35)
         focus_y = 0.5 + 0.22 * math.sin(t * 0.72 + 1.10 + index * 1.70 + b * 0.22)
-        source_x = 0.5 + 0.40 * math.sin(t * 0.45 + index * 1.30 + b * 0.60)
+        source_x = (index + 1.0) / (total + 1.0)
         if mode == "bottom":
             source_y = 1.0
         elif mode == "both":

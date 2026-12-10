@@ -28,7 +28,9 @@ from hmv.contracts import (
     HmvSection,
     MusicEvent,
     MusicEventKind,
+    hue_rgb,
     normalize_pulse_origin,
+    outline_hue,
     spotlight_cones,
 )
 from hmv.gpu_effects import GpuFxParams
@@ -182,6 +184,7 @@ class GpuFxAdapter:
         self._outline_echoes: list = []
         self._line_env = 0.0
         self._laser_x = 0.5
+        self._laser_angle = 0.0
         self._laser_last_sweep = -1
         self._flares: list = []
         self._echo_last_reset = -10.0
@@ -629,9 +632,9 @@ class GpuFxAdapter:
 
         # ---- Phase 2A graphic effects ----
         if active["outline"]:
-            # [v2.43.41] V26 #1：色がゆっくり遷移（1周16〜32s、color_rotation無しでも）
-            outline_palette = int(self._elapsed / 24.0 * 4.0) % 4
-            p.outline_color = _neon_color(outline_palette / 4.0)
+            # [v2.43.55] V45 #4: continuous hue rotation, full circle in 10 s
+            # (same phase/speed as the CPU path via contracts.outline_hue).
+            p.outline_color = hue_rgb(outline_hue(self._elapsed))
             p.outline_opacity = min(
                 0.88, (0.36 * snapshot.energy + 0.12 * self._beat_env)
                 * self._response("outline") * guard
@@ -671,7 +674,7 @@ class GpuFxAdapter:
                             0.05, 0.62,
                             self._response("bass_shockwave") * guard * 0.95))
 
-        self._update_spectrum(context, active["spectrum"], dt)
+        self._update_spectrum(context, active["spectrum"] or active["audio_ring"], dt)
         p.spectrum = tuple(self._spectrum_levels)
         if active["spectrum"] and max(self._spectrum_levels) > 0.01:
             # Levels pass through unchanged at strength <= 100 (the
@@ -682,25 +685,30 @@ class GpuFxAdapter:
             p.spectrum = tuple(
                 min(1.0, level * level_scale)
                 for level in self._spectrum_levels)
+            # [v2.43.55] V45 #1: translucent cap (the body also caps at 0.62).
             p.spectrum_opacity = min(
-                0.92, self._response("spectrum") * guard)
+                0.68, self._response("spectrum") * guard)
 
         if active["laser_sweep"]:
-            # [v2.43.41] FIX_PROMPT_V26 #3：上から降りる + スイープ(小節/ダウンビート)
-            # ごとに x を fitted 幅内でランダム。境界でのみ変える。角度±5°揺らぎ可(shader)。
+            # [v2.43.55] V45 #2: x AND angle are chosen together on bar
+            # boundaries (angle within +/-30 deg = +/-0.5236 rad). The old
+            # comment claimed a +/-5 deg shader wobble that did not exist.
             if not hasattr(self, "_laser_x"):
                 self._laser_x = 0.5
+                self._laser_angle = 0.0
                 self._laser_last_sweep = -1
             if snapshot.playing and snapshot.bpm > 0.0:
                 sweep_key = snapshot.bar_index   # [v2.43.42] 小節ごとにx、途中では変えない
                 if sweep_key != self._laser_last_sweep:
                     self._laser_last_sweep = sweep_key
-                    self._laser_x = self._rng.uniform(0.08, 0.92)   # 次の位置（拍/小節境界）
+                    self._laser_x = self._rng.uniform(0.08, 0.92)
+                    self._laser_angle = self._rng.uniform(-0.5236, 0.5236)
                 self._laser_phase = self._laser_x
             else:
                 # [v2.43.54] V44 M26: BPM未検出/停止時は位置を固定する。
                 self._laser_phase = self._laser_x
             p.laser_phase = self._laser_phase
+            p.laser_angle = self._laser_angle
             p.laser_color = _neon_color(self._laser_phase * 0.8)
             if snapshot.playing or snapshot.energy > 0.02:
                 p.laser_opacity = _clamp(
@@ -721,15 +729,10 @@ class GpuFxAdapter:
             p.ring_hue = (0.53 + int(snapshot.beat_index) * 0.021) % 1.0
 
         p.scan_scroll = self._elapsed * (0.08 + snapshot.high * 0.20)
-        # [v2.43.49] V38 K: scanline hue cycles slowly (0.53 = cyan).
-        p.scan_hue = (0.53 + self._elapsed * 0.015) % 1.0
         if active["scanline"]:
             p.scan_opacity = min(
                 0.85, (0.26 + snapshot.high * 0.45)
                 * context.scaled_strength("scanline"))
-            # [v2.43.46] V31 #3: kick-driven zapping; decays with _kick_env.
-            p.scan_kick = _clamp(self._kick_env * 1.25)
-            p.scan_seed = self._elapsed
 
         if active["energy_aura"]:
             aura_strength = context.scaled_strength("energy_aura")
@@ -894,7 +897,12 @@ class GpuFxAdapter:
         return waves
 
     def _update_spectrum(self, context, active: bool, dt: float) -> None:
-        """Mirror of _update_spectrum (level synthesis + smoothing)."""
+        """Mirror of _update_spectrum (level synthesis + smoothing).
+
+        [v2.43.55] V45 #3: ``active`` means "somebody consumes the levels"
+        (spectrum OR audio_ring); the spectrum item's own visibility is
+        gated separately in the renderer.
+        """
         snapshot = context.snapshot
         if active and not self._spectrum_was_active:
             self._spectrum_levels = [0.0] * _SPECTRUM_BIN_COUNT

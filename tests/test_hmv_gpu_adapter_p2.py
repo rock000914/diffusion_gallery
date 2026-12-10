@@ -16,6 +16,8 @@ from hmv.contracts import (
     EffectContext,
     MusicEvent,
     MusicEventKind,
+    hue_rgb,
+    outline_hue,
 )
 from hmv.gpu_adapter import (
     GPU_EFFECT_KEYS,
@@ -159,8 +161,11 @@ class GpuFxAdapterPhase2Tests(unittest.TestCase):
         response = 1.0 - math.exp(-3.0)
         expected = (0.36 * snapshot.energy + 0.12 * 0.0) * response   # [v2.43.46] V31 #2: no floor
         self.assertAlmostEqual(params.outline_opacity, expected * 0.85, delta=0.02)   # V26 #1 揺らぎ sin(0)=0 -> 0.85
+        # [v2.43.55] V45 #4: continuous full-circle hue (no 4-color staircase).
         self.assertEqual(params.outline_color,
-                         (72 / 255.0, 225 / 255.0, 1.0))
+                         hue_rgb(outline_hue(self.adapter._elapsed)))
+        later = self.adapter.update(context, (), 500)
+        self.assertNotEqual(later.outline_color, params.outline_color)
 
 
 if __name__ == "__main__":

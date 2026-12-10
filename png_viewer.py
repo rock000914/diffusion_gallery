@@ -403,7 +403,7 @@ class _ReturnKeyFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.54"
+APP_VERSION  = "v2.43.56"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:

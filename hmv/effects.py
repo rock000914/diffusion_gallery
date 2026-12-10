@@ -38,6 +38,8 @@ from hmv.contracts import (
     MusicEvent,
     MusicEventKind,
     SPECTRUM_BIN_COUNT,
+    hue_rgb,
+    outline_hue,
     pulse_origin_xy,
 )
 
@@ -203,6 +205,22 @@ def _tint_mask_images(mask: QImage, opacity: float) -> tuple[QImage, ...]:
 
 def _tint_mask_series(mask: QImage, opacity: float) -> tuple[QPixmap, ...]:
     return tuple(QPixmap.fromImage(image) for image in _tint_mask_images(mask, opacity))
+
+
+# [v2.43.55] V45 #4: continuous full-circle outline hue.
+_HUE_LUT_SIZE = 4096
+_HUE_LUT = np.rint(np.asarray(
+    [hue_rgb(index / (_HUE_LUT_SIZE - 1)) for index in range(_HUE_LUT_SIZE)],
+    dtype=np.float64) * 255.0).astype(np.uint8)
+
+
+def _mask_hue_indices(mask: QImage) -> np.ndarray:
+    """Per-pixel palette index for a mask (same diagonal sweep as before)."""
+    width, height = mask.width(), mask.height()
+    x = np.arange(width, dtype=np.float32) / max(1, width) * np.float32(0.72)
+    y = np.arange(height, dtype=np.float32) / max(1, height) * np.float32(0.28)
+    base = (x[None, :] + y[:, None]) % np.float32(1.0)
+    return np.rint(base * np.float32(_HUE_LUT_SIZE - 1)).astype(np.int32)
 
 
 def _neon_mask(image: QImage) -> QImage:
@@ -527,7 +545,7 @@ class _SpectrumItem(QGraphicsItem):
     """
 
     BAR_COUNT = 64
-    _BASELINE_FROM_BOTTOM = 0.30
+    _BASELINE_FROM_BOTTOM = 0.0   # [v2.43.55] V45 #1: rests on the fitted bottom edge
     _MAX_HEIGHT_FRAC = 0.44
 
     def __init__(self) -> None:
@@ -562,31 +580,16 @@ class _SpectrumItem(QGraphicsItem):
             bar_height = max_height * level
             x = index * pitch + (pitch - bar_width) * 0.5
             bars.append((x, bar_height, level, index))
-        # Floor reflection first (mirrored, compressed, fading downward).
-        for x, bar_height, level, index in bars:
-            depth = min(bar_height * 0.58, baseline - 1.0)
-            if depth < 2.0:
-                continue
-            color = _spectrum_color((index + 0.5) / self.BAR_COUNT)
-            grad = QLinearGradient(0.0, baseline, 0.0, baseline + depth)
-            grad.setColorAt(0.0, QColor(int(color.red() * 0.42),
-                                        int(color.green() * 0.42),
-                                        int(color.blue() * 0.42),
-                                        int(115 * level)))
-            grad.setColorAt(1.0, QColor(color.red(), color.green(),
-                                        color.blue(), 0))
-            painter.fillRect(QRectF(x - bar_width * 0.12, baseline + 0.5,
-                                    bar_width * 1.24, depth), QBrush(grad))
         # Upward streak above each peak.
         for x, bar_height, level, index in bars:
             color = _spectrum_color((index + 0.5) / self.BAR_COUNT)
             top = baseline - bar_height
-            streak_h = height * 0.16 * level
+            streak_h = height * 0.22 * level   # [v2.43.55] V45 #1 longer
             grad = QLinearGradient(0.0, top - streak_h, 0.0, top)
             grad.setColorAt(0.0, QColor(color.red(), color.green(),
                                         color.blue(), 0))
             grad.setColorAt(1.0, QColor(color.red(), color.green(),
-                                        color.blue(), int(85 * level)))
+                                        color.blue(), int(125 * level)))
             painter.fillRect(QRectF(x + bar_width * 0.1, top - streak_h,
                                     bar_width * 0.8, streak_h), QBrush(grad))
         # Bars: halo, gradient body, hot cap.
@@ -604,9 +607,9 @@ class _SpectrumItem(QGraphicsItem):
                                         min(255, int(color.green()
                         + (255 - color.green()) * 0.45)),
                                         min(255, int(color.blue()
-                        + (255 - color.blue()) * 0.30)), 235))
+                        + (255 - color.blue()) * 0.30)), 165))
             grad.setColorAt(0.22, QColor(color.red(), color.green(),
-                                         color.blue(), 230))
+                                         color.blue(), 160))
             grad.setColorAt(1.0, QColor(int(color.red() * 0.55),
                                         int(color.green() * 0.55),
                                         int(color.blue() * 0.55), 225))
@@ -618,13 +621,15 @@ class _SpectrumItem(QGraphicsItem):
             cap_h = max(1.5, min(3.0, bar_height * 0.08))
             painter.fillRect(QRectF(x, top, bar_width, cap_h),
                              QColor(235, 252, 255, int(175 * level)))
-        # Baseline sheen.
-        sheen = QLinearGradient(0.0, 0.0, width, 0.0)
-        sheen.setColorAt(0.0, QColor(210, 240, 255, 0))
-        sheen.setColorAt(0.5, QColor(210, 240, 255, 95))
-        sheen.setColorAt(1.0, QColor(210, 240, 255, 0))
-        painter.fillRect(QRectF(0.0, baseline - 0.75, width, 1.5),
-                         QBrush(sheen))
+        # [v2.43.55] V45 #1: contact glow on the bottom edge (the old
+        # baseline sheen sat 30% above it; the floor reflection is gone
+        # because the bars now rest on the edge itself).
+        contact = QLinearGradient(0.0, baseline - 4.0, 0.0, baseline)
+        contact.setColorAt(0.0, QColor(190, 240, 255, 0))
+        contact.setColorAt(0.6, QColor(210, 246, 255, 70))
+        contact.setColorAt(1.0, QColor(235, 252, 255, 120))
+        painter.fillRect(QRectF(0.0, max(0.0, baseline - 4.0), width, min(4.0, baseline)),
+                         QBrush(contact))
         painter.restore()
 
 
@@ -633,6 +638,7 @@ class _LaserItem(QGraphicsItem):
         super().__init__()
         self._size = QSize(1, 1)
         self.phase = 0.0
+        self.angle = 0.0   # [v2.43.55] V45 #2 radians, same range as the GPU
 
     def set_size(self, size: QSize) -> None:
         if size != self._size:
@@ -646,9 +652,9 @@ class _LaserItem(QGraphicsItem):
         width, height = self._size.width(), self._size.height()
         if width <= 0 or height <= 0:
             return
-        # [v2.43.41] V26 #3：上から降りる縦ビーム、x=phase、±5°角度揺らぎ
+        # [v2.43.55] V45 #2: slanted beam, angle chosen on bar boundaries.
         x = width * self.phase
-        angle = math.radians(5.0 * math.sin(self.phase * math.tau))
+        angle = self.angle
         painter.save()
         painter.setClipRect(self.boundingRect())
         color = _neon_color(self.phase * 0.8)
@@ -1272,6 +1278,7 @@ class HmvEffectLayer:
         self._last_flash_time = -1.0
         self._tunnel_phase = 0.0
         self._laser_phase = 0.12
+        self._laser_angle = 0.0
         self._palette_index = 0
         self._last_beat_index = -1
         self._last_bar_index = -1
@@ -1294,6 +1301,9 @@ class HmvEffectLayer:
         self._spectrum_was_active = False
         self._outline_pixmaps: tuple[QPixmap, ...] = ()
         self._glow_pixmaps: tuple[QPixmap, ...] = ()
+        self._outline_alpha = QImage()
+        self._outline_indices = None
+        self._outline_hue_shift = -1
         self._neon_outline_enabled = True
         self._neon_glow_enabled = True
         self._readability_guard = 1.0
@@ -1707,10 +1717,34 @@ class HmvEffectLayer:
     def _apply_neon_assets(self, outlines, glows) -> None:
         self._outline_pixmaps = tuple(outlines)
         self._glow_pixmaps = tuple(glows)
+        # [v2.43.55] V45 #4: the outline alpha is the source for the
+        # continuous hue tint (the loader output stays untouched).
+        self._outline_alpha = QImage()
+        self._outline_indices = None
+        self._outline_hue_shift = -1
         if self._outline_pixmaps:
+            self._outline_alpha = self._outline_pixmaps[0].toImage().convertToFormat(
+                QImage.Format.Format_Alpha8)
+            self._outline_indices = _mask_hue_indices(self._outline_alpha)
             self._outline_item.setPixmap(self._outline_pixmaps[0])
         if self._glow_pixmaps:
             self._glow_item.setPixmap(self._glow_pixmaps[0])
+
+    def _outline_pixmap_at(self, shift: int) -> QPixmap:
+        mask = self._outline_alpha
+        indices = self._outline_indices
+        if mask is None or indices is None or mask.isNull():
+            return QPixmap()
+        height, width = mask.height(), mask.width()
+        colors = _HUE_LUT[(indices + shift) % _HUE_LUT_SIZE]
+        alpha = np.frombuffer(mask.bits(), dtype=np.uint8).reshape(
+            height, mask.bytesPerLine())[:, :width]
+        pixels = np.empty((height, width, 4), dtype=np.uint8)
+        pixels[..., :3] = colors
+        pixels[..., 3] = alpha
+        image = QImage(pixels.data, width, height, pixels.strides[0],
+                       QImage.Format.Format_RGBA8888).copy()
+        return QPixmap.fromImage(image)
 
     def _build_neon_pixmaps(self) -> tuple[tuple[QPixmap, ...], tuple[QPixmap, ...]]:
         image = self._display.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
@@ -1807,7 +1841,7 @@ class HmvEffectLayer:
                         # [v2.43.54] V44 M23: 生成物を管理下に置き、dispose で
                         # シーンから確実に取り除く（reset では隠してプールへ戻す）。
                         self._items.append(item)
-                    item.setPixmap(self._outline_pixmaps[0])
+                    item.setPixmap(self._outline_item.pixmap())
                     item.setPos(self._outline_item.pos())
                     item.setScale(self._outline_item.scale())
                     item.setTransformOriginPoint(self._outline_item.transformOriginPoint())
@@ -1827,14 +1861,17 @@ class HmvEffectLayer:
 
     def _update_neon(self, context: EffectContext, active: dict[str, bool]) -> None:
         snapshot = context.snapshot
-        # [v2.43.41] V26 #1/#2：輪郭/グロー色がゆっくり巡回（1周24s、color_rotation無しでも）
-        palette = int(self._elapsed / 24.0 * len(self._outline_pixmaps)) % max(1, len(self._outline_pixmaps)) if self._outline_pixmaps else 0
-        if self._outline_pixmaps:
-            if self._outline_item.pixmap().cacheKey() != self._outline_pixmaps[palette].cacheKey():
-                self._outline_item.setPixmap(self._outline_pixmaps[palette])
+        # [v2.43.55] V45 #4: continuous outline hue, full circle in 10 s
+        # (shared phase/speed with the GPU path via contracts.outline_hue).
+        if self._outline_indices is not None:
+            shift = int(outline_hue(self._elapsed) * (_HUE_LUT_SIZE - 1))
+            if shift != self._outline_hue_shift:
+                self._outline_hue_shift = shift
+                self._outline_item.setPixmap(self._outline_pixmap_at(shift))
         if self._glow_pixmaps:
-            if self._glow_item.pixmap().cacheKey() != self._glow_pixmaps[palette].cacheKey():
-                self._glow_item.setPixmap(self._glow_pixmaps[palette])
+            _gpalette = int(self._elapsed / 24.0 * len(self._glow_pixmaps)) % len(self._glow_pixmaps)
+            if self._glow_item.pixmap().cacheKey() != self._glow_pixmaps[_gpalette].cacheKey():
+                self._glow_item.setPixmap(self._glow_pixmaps[_gpalette])
         if active["outline"] and self._outline_pixmaps:
             # [v2.43.46] V31 #2: no floor. Silent frames fade to 0; the
             # peak (<=0.88), beat rise and echo are unchanged.
@@ -1989,7 +2026,11 @@ class HmvEffectLayer:
         self, context: EffectContext, active: dict[str, bool], dt: float,
     ) -> None:
         snapshot = context.snapshot
-        if active["spectrum"] and (dt <= 0.0 or not self._spectrum_was_active):
+        # [v2.43.55] V45 #3: the level supply must not depend on spectrum being
+        # enabled - audio_ring consumes the same levels and the two effects are
+        # never selected together. spectrum's own visuals stay gated below.
+        supply = active["spectrum"] or active["audio_ring"]
+        if supply and (dt <= 0.0 or not self._spectrum_was_active):
             self._spectrum_levels = [0.0] * SPECTRUM_BIN_COUNT
         measured = len(snapshot.spectrum) == SPECTRUM_BIN_COUNT
         for index in range(SPECTRUM_BIN_COUNT):
@@ -2006,14 +2047,14 @@ class HmvEffectLayer:
                 shape = 0.52 + 0.48 * math.sin(position * math.pi) ** 0.7
                 modulation = 0.84 + 0.16 * math.sin(self._elapsed * 5.0 + index * 1.71)
                 target = _clamp((level * shape + snapshot.rms * 0.10) * modulation)
-            if not active["spectrum"]:
+            if not supply:
                 target = 0.0
             tau = 0.055 if target > self._spectrum_levels[index] else 0.16
-            blend = 1.0 if dt <= 0.0 and active["spectrum"] else 1.0 - math.exp(-dt / tau)
+            blend = 1.0 if dt <= 0.0 and supply else 1.0 - math.exp(-dt / tau)
             self._spectrum_levels[index] += (target - self._spectrum_levels[index]) * blend
-        self._spectrum_was_active = active["spectrum"]
+        self._spectrum_was_active = supply
         self._spectrum_item.levels = tuple(self._spectrum_levels)
-        self._spectrum_item.setOpacity(min(0.82, self._response("spectrum")
+        self._spectrum_item.setOpacity(min(0.68, self._response("spectrum")   # [v2.43.55] V45 #1
                                            * self._readability_guard))
         self._spectrum_item.setVisible(active["spectrum"]
                                        and max(self._spectrum_levels) > 0.01)
@@ -2144,15 +2185,18 @@ class HmvEffectLayer:
     def _update_laser(self, context: EffectContext, active: dict[str, bool], dt: float) -> None:
         snapshot = context.snapshot
         if active["laser_sweep"]:
-            # [v2.43.41] V26 #3：上から降りる + スイープごとxランダム（境界のみ）
+            # [v2.43.55] V45 #2: x AND angle on the same bar boundary as the
+            # GPU path (angle within +/-30 deg).
             if snapshot.playing and snapshot.bpm > 0.0:
-                _key = snapshot.bar_index * 4 + int(snapshot.bar_phase * 4)
+                _key = snapshot.bar_index
                 if _key != getattr(self, "_laser_last_sweep", -1):
                     self._laser_last_sweep = _key
                     self._laser_phase = self._rng.uniform(0.08, 0.92)
+                    self._laser_angle = self._rng.uniform(-0.5236, 0.5236)
             # [v2.43.54] V44 M26: BPM未検出/停止時は位置を固定する
             # （毎フレーム乱数で跳ばない。境界でのみ変える仕様に統一）。
         self._laser_item.phase = self._laser_phase
+        self._laser_item.angle = getattr(self, "_laser_angle", 0.0)
         opacity = (self._response("laser_sweep")
                    * (0.35 + snapshot.energy * 0.45 + self._laser_pulse * 0.35)
                    * self._readability_guard)
@@ -2364,6 +2408,7 @@ class HmvEffectLayer:
         self._glitch_phase = 0.0
         self._tunnel_phase = 0.0
         self._laser_phase = 0.12
+        self._laser_angle = 0.0
         self._palette_index = 0
         self._last_beat_index = self._last_bar_index = -1
         self._last_section = HmvSection.NORMAL

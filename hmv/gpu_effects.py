@@ -368,6 +368,7 @@ uniform vec3 u_shock_color;
 uniform vec4 u_spec[6];
 uniform float u_spectrum_opacity;
 uniform float u_laser_phase;
+uniform float u_laser_angle;   // [v2.43.55] V45 #2 (radians)
 uniform float u_laser_opacity;
 uniform vec3 u_laser_color;
 uniform float u_spotlight_opacity;
@@ -380,9 +381,6 @@ uniform float u_ring_opacity;
 uniform float u_ring_hue;   // [v2.43.49] V38 K: energy_ring hue rotation
 uniform float u_scan_opacity;
 uniform float u_scan_scroll;
-uniform float u_scan_kick;
-uniform float u_scan_seed;
-uniform float u_scan_hue;   // [v2.43.49] V38 K: scanline hue cycle
 uniform float u_aura_opacity;
 uniform vec3 u_aura_color;
 uniform float u_aura_scale;
@@ -578,7 +576,10 @@ void main() {
         }
         // laser_sweep: 上から降りる縦ビーム。x は小節/ダウンビートでランダム。
         if (u_laser_opacity > 0.001) {
-            float d = abs(iuv.x - u_laser_phase) * max(1.0, aspect);
+            // [v2.43.55] V45 #2: the beam may be slanted; x is evaluated at
+            // this row (top = iuv.y 1) so the drawn slope matches u_laser_angle.
+            float x_at_y = u_laser_phase + (1.0 - iuv.y) * tan(u_laser_angle);
+            float d = abs(iuv.x - x_at_y) * max(1.0, aspect);
             float glow = exp(-pow(d / 0.024, 2.0)) * (115.0 / 255.0);
             float core = exp(-pow(d / 0.0045, 2.0)) * (225.0 / 255.0);
             // [v2.43.43] FIX_PROMPT_V28 #2：上端（出どころ）が最暗でないように。
@@ -644,34 +645,23 @@ void main() {
         }
         // scanline: pitch max(3px, short*0.006), line is the lower 46%
         // of the tile, color (38,220,255) at alpha 80/255 (CPU pattern).
-        // [v2.43.46] V31 #3: on a kick, add per-row horizontal jitter,
-        // random line dropout and noise grains that decay with u_scan_kick.
+        // [v2.43.55] V45 #7: reverted to the v2.43.45 spec - fixed cyan,
+        // no kick reaction (the V31 jitter/dropout/noise and the V38 hue
+        // cycle were both removed by request).
         if (u_scan_opacity > 0.001) {
             float pitch = max(3.0, min_res * 0.006);
             float row = (1.0 - v_uv.y) * u_resolution.y;
-            float row_id = floor(row / pitch);
-            float jitter = 0.0;
-            float dropout = 0.0;
-            if (u_scan_kick > 0.001) {
-                float r = fract(sin(row_id * 12.9898 + u_scan_seed * 7.0) * 43758.5453);
-                jitter = (r - 0.5) * pitch * 1.1 * u_scan_kick;
-                float r2 = fract(sin(row_id * 78.233 + u_scan_seed * 3.1) * 24634.6345);
-                dropout = step(0.80, r2) * u_scan_kick;
-                float noise = fract(sin(dot(v_uv * u_resolution, vec2(12.9898, 78.233))
-                                        + u_scan_seed * 5.0) * 43758.5453);
-                c += vec3(0.10, 0.34, 0.42) * step(0.975, noise) * u_scan_kick;
-            }
-            float m = mod(row + u_scan_scroll * u_resolution.y + jitter, pitch);
-            if (m >= pitch * 0.54 && dropout < 0.5) {
-                // [v2.43.49] V38 K: scanline hue cycles slowly (base cyan).
-                c = mix(c, hue_color(u_scan_hue),
+            float m = mod(row + u_scan_scroll * u_resolution.y, pitch);
+            if (m >= pitch * 0.54) {
+                c = mix(c, vec3(0.14902, 0.86275, 1.0),
                         (80.0 / 255.0) * u_scan_opacity);
             }
         }
-        // [v2.43.49] V38 Part 1: SAMPLE_spectrum - 64 neon bars across
-        // the full fitted width, x-fixed rainbow, halo + upward streak,
-        // and a dim floor reflection inside the fitted rect. Bar heights
-        // interpolate the 24 measured levels; silence draws nothing.
+        // [v2.43.55] V45 #1: spectrum bars rest on the fitted bottom edge
+        // (base_y = 0), are translucent (~0.62 body), carry a stronger
+        // white-hot core and a longer upward streak. The old floor
+        // reflection had no room left below the bars, so it became a
+        // contact glow on the bottom edge instead.
         if (u_spectrum_opacity > 0.001) {
             float bars = 64.0;
             float pitch = 1.0 / bars;
@@ -684,12 +674,11 @@ void main() {
                     vec3 scol = spectrum_color(bt);
                     float bar_w = pitch * 0.58;
                     float cx = (bidx + 0.5) * pitch;
-                    float base_y = 0.30;             // iuv.y: 0 bottom, 1 top
-                    float bar_h = level * 0.44;
+                    float base_y = 0.0;             // iuv.y: 0 = fitted bottom
+                    float bar_h = level * 0.46;
                     float top = base_y + bar_h;
                     float dx = abs(iuv.x - cx);
                     float op = u_spectrum_opacity * on;
-                    // rounded bar (SDF)
                     vec2 half_sz = vec2(bar_w * 0.5, bar_h * 0.5);
                     vec2 ctr = vec2(cx, base_y + bar_h * 0.5);
                     float rad = min(bar_w * 0.42, bar_h * 0.5);
@@ -700,26 +689,18 @@ void main() {
                     float mask = 1.0 - smoothstep(-aaw, aaw, sdf);
                     float vgrad = clamp((iuv.y - base_y) / max(bar_h, 1e-4),
                                         0.0, 1.0);
-                    vec3 body = scol * (0.60 + 0.50 * vgrad);
+                    vec3 body = scol * (0.55 + 0.55 * vgrad);
                     body = mix(body, vec3(1.0),
-                               smoothstep(0.72, 1.0, vgrad) * 0.38);
-                    c = mix(c, body, mask * op);
-                    float glow = exp(-pow(dx / (bar_w * 1.5), 2.0))
-                               * (0.10 + 0.17 * level);
-                    float streak = exp(-max(iuv.y - top, 0.0) / 0.035)
-                                 * step(top, iuv.y) * 0.28 * level
-                                 * exp(-pow(dx / (bar_w * 0.9), 2.0));
+                               smoothstep(0.55, 0.95, vgrad) * 0.55);
+                    c = mix(c, body, mask * op * 0.62);
+                    float glow = exp(-pow(dx / (bar_w * 1.6), 2.0))
+                               * (0.12 + 0.22 * level);
+                    float streak = exp(-max(iuv.y - top, 0.0) / 0.06)
+                                 * step(top, iuv.y) * 0.36 * level
+                                 * exp(-pow(dx / (bar_w * 0.8), 2.0));
                     c += scol * (glow + streak) * op;
-                    // floor reflection (mirrored, compressed, fading)
-                    float depth = base_y - iuv.y;
-                    float refl_h = min(bar_h * 0.58, base_y - 0.005);
-                    if (depth > 0.0 && depth < refl_h) {
-                        float ra = (1.0 - depth / refl_h) * 0.30 * op
-                                 * exp(-pow(dx / (bar_w * 1.3), 2.0));
-                        c = mix(c, scol * 0.42, clamp(ra, 0.0, 1.0));
-                    }
-                    float bl = exp(-pow((iuv.y - base_y) / 0.0035, 2.0));
-                    c += vec3(0.85, 0.95, 1.0) * bl * 0.10 * op;
+                    float contact = exp(-iuv.y / 0.006) * mask;
+                    c += vec3(0.85, 0.95, 1.0) * contact * 0.12 * op;
                 }
             }
         }
@@ -878,11 +859,12 @@ void main() {
     // (0.42) so the photo stays readable.
     if (inside && u_smoke_amt > 0.001) {
         float t = u_smoke_time;
-        vec2 suv = vec2(iuv.x * aspect * 2.0,
-                        iuv.y * 3.0 - t * (0.10 + 0.35 * u_smoke_burst));
+        // [v2.43.55] V45 #5: much slower drift (0.02 instead of 0.10) so the
+        // pattern flows instead of shimmering in place.
+        vec2 suv = vec2(iuv.x * aspect * 2.0, iuv.y * 3.0 - t * 0.02);
         vec2 warp = vec2(
-            smoke_noise(suv * 1.7 + vec2(0.0, -t * 0.05)),
-            smoke_noise(suv * 1.7 + vec2(7.3, t * 0.04)));
+            smoke_noise(suv * 1.7 + vec2(0.0, -t * 0.012)),
+            smoke_noise(suv * 1.7 + vec2(7.3, t * 0.010)));
         vec2 wuv = suv + (warp - 0.5) * 1.1;
         float base = smoke_noise(wuv) * 0.55
                    + smoke_noise(wuv * 2.13 + 5.7) * 0.30
@@ -890,10 +872,11 @@ void main() {
         float billow = 1.0 - abs(2.0 * base - 1.0);
         float density = clamp(billow * 0.65 + base * 0.45, 0.0, 1.0);
         float from_bottom = 1.0 - iuv.y;                    // iuv.y=1 is top
-        float drift = smoothstep(0.38, 0.88, density) * 0.26 * u_smoke_drift;
-        float burst = smoothstep(0.28, 0.85, density + 0.45 * from_bottom)
-                    * (0.20 + 0.80 * from_bottom) * u_smoke_burst;
-        float amt = clamp((drift + burst) * u_smoke_amt, 0.0, 0.42);
+        // Coverage stays in the 30-50% band: thin drift + a bottom-local puff.
+        float drift = smoothstep(0.78, 0.92, density) * 0.55 * u_smoke_drift;
+        float burst = smoothstep(0.35, 0.88, density + 0.30 * from_bottom)
+                    * pow(from_bottom, 2.5) * 0.22 * u_smoke_burst;
+        float amt = clamp((drift + burst) * u_smoke_amt, 0.0, 0.30);
         vec3 smoke_col = mix(vec3(0.32, 0.35, 0.42), vec3(0.88, 0.90, 0.94),
                              clamp(density * 0.75 + base * 0.25, 0.0, 1.0));
         c = mix(c, smoke_col, amt);
@@ -1047,6 +1030,7 @@ class GpuFxParams:
     spectrum: tuple = (0.0,) * 24
     spectrum_opacity: float = 0.0
     laser_phase: float = 0.0
+    laser_angle: float = 0.0   # [v2.43.55] V45 #2 radians
     laser_opacity: float = 0.0
     laser_color: tuple = (0.0, 0.0, 0.0)
     spotlight_x: float = 0.5
@@ -1058,11 +1042,8 @@ class GpuFxParams:
     ring_inner: float = 0.0
     ring_opacity: float = 0.0
     ring_hue: float = 0.53        # [v2.43.49] V38 K (0.53 = cyan)
-    scan_hue: float = 0.53        # [v2.43.49] V38 K
     scan_opacity: float = 0.0
     scan_scroll: float = 0.0  # in image heights (CPU offset / height)
-    scan_kick: float = 0.0       # [v2.43.46] V31 #3 kick noise/zapping
-    scan_seed: float = 0.0
     aura_opacity: float = 0.0
     aura_color: tuple = (0.0, 0.0, 0.0)
     aura_scale: float = 1.0
@@ -1605,6 +1586,7 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_spectrum_opacity",
                                float(p.spectrum_opacity))
         prog.setUniformValue1f("u_laser_phase", float(p.laser_phase))
+        prog.setUniformValue1f("u_laser_angle", float(getattr(p, "laser_angle", 0.0)))
         prog.setUniformValue1f("u_laser_opacity", float(p.laser_opacity))
         prog.setUniformValue(
             "u_laser_color",
@@ -1622,11 +1604,8 @@ class ShaderEffectView(QOpenGLWidget):
         prog.setUniformValue1f("u_ring_inner", float(p.ring_inner))
         prog.setUniformValue1f("u_ring_opacity", float(p.ring_opacity))
         prog.setUniformValue1f("u_ring_hue", float(getattr(p, "ring_hue", 0.53)))
-        prog.setUniformValue1f("u_scan_hue", float(getattr(p, "scan_hue", 0.53)))
         prog.setUniformValue1f("u_scan_opacity", float(p.scan_opacity))
         prog.setUniformValue1f("u_scan_scroll", float(p.scan_scroll))
-        prog.setUniformValue1f("u_scan_kick", float(p.scan_kick))
-        prog.setUniformValue1f("u_scan_seed", float(p.scan_seed))
         prog.setUniformValue1f("u_aura_opacity", float(p.aura_opacity))
         prog.setUniformValue(
             "u_aura_color",

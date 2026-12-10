@@ -47,7 +47,7 @@ def _aura_pixmap(source: QPixmap, color: QColor) -> QPixmap:
     return QPixmap.fromImage(aura)
 
 
-def _smoke_sprite(size: int = 112) -> QPixmap:
+def _smoke_sprite(size: int = 112, seed: int = 0x5A17E) -> QPixmap:
     """[v2.43.49] V38 A: lobed smoke puff for the CPU path.
 
     The V31 sprite was one smooth radial gradient - it read as a soft
@@ -57,7 +57,7 @@ def _smoke_sprite(size: int = 112) -> QPixmap:
     """
     import random as _random
 
-    rng = _random.Random(0x5A17E)
+    rng = _random.Random(seed)
     lobes = []
     for _ in range(18):
         ang = rng.uniform(0.0, math.tau)
@@ -178,8 +178,6 @@ class P2EffectRenderer:
         self._vortex = QGraphicsPathItem()
         self._scanline_item = QGraphicsRectItem()
         self._scanline_pitch = 0.0
-        self._scanline_kick = 0.0
-        self._scan_kick_energy = 0.0
         self._aura = QGraphicsPixmapItem()
         self._flash = QGraphicsRectItem()
         # [v2.43.46] V31 #4: up to 3 spotlight cones, each with its own path.
@@ -271,47 +269,18 @@ class P2EffectRenderer:
         self._arc_glow.setPen(QPen(QColor(90, 235, 255, 60), max(4.8, short * 0.0222)))
         self._vortex.setPen(QPen(QColor(177, 74, 255), max(1.3, short * 0.0056)))
 
-    def _ensure_scanline_pattern(self, pitch: float, kick: float = 0.0,
-                                 seed: float = 0.0, hue: float = 0.53) -> None:
-        # [v2.43.46] V31 #3: while a kick is decaying, rebuild a jittered
-        # tile (per-row horizontal offset, random dropout, noise grains);
-        # otherwise use the static tile.
-        # [v2.43.49] V38 K: the tile colour cycles slowly with hue.
-        hue_bucket = int(hue * 48.0) % 48
-        if (abs(pitch - self._scanline_pitch) < 0.01
-                and abs(kick - self._scanline_kick) < 0.02
-                and hue_bucket == getattr(self, "_scanline_hue_bucket", -1)):
+    def _ensure_scanline_pattern(self, pitch: float) -> None:
+        # [v2.43.55] V45 #7: back to the v2.43.45 spec - fixed cyan tile,
+        # no kick jitter/dropout/noise and no hue cycle.
+        if abs(pitch - self._scanline_pitch) < 0.01:
             return
         self._scanline_pitch = pitch
-        self._scanline_kick = kick
-        self._scanline_hue_bucket = hue_bucket
-        base_color = QColor.fromHsvF(hue_bucket / 48.0, 0.85, 1.0)
         tile_h = max(2, int(round(pitch)))
         line_h = max(1, int(round(pitch * 0.46)))
-        rows = 64 if kick <= 0.02 else 6
-        tile = QPixmap(64, tile_h * rows)
+        tile = QPixmap(64, tile_h)
         tile.fill(Qt.GlobalColor.transparent)
         painter = QPainter(tile)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        import random as _random
-        rng = _random.Random(int(seed * 1000.0) ^ 0x53CA)
-        for index in range(rows):
-            y = index * tile_h
-            if kick > 0.02 and rng.random() < 0.30 * kick:
-                continue                     # random missing scanline
-            offset = 0
-            width = 64
-            if kick > 0.02:
-                offset = int((rng.random() - 0.5) * 14.0 * kick)
-                width = max(8, int(64 * (1.0 - 0.45 * kick * rng.random())))
-            painter.fillRect(offset, y + tile_h - line_h, width, line_h,
-                             QColor(base_color.red(), base_color.green(),
-                                    base_color.blue(), 80))
-        if kick > 0.02:
-            for _ in range(int(36 * kick)):
-                painter.fillRect(rng.randrange(64), rng.randrange(tile_h * rows),
-                                 rng.choice((1, 1, 2)), 1,
-                                 QColor(120, 240, 255, int(90 * kick)))
+        painter.fillRect(0, tile_h - line_h, 64, line_h, QColor(38, 220, 255, 80))
         painter.end()
         self._scanline_item.setBrush(QBrush(tile))
 
@@ -322,10 +291,7 @@ class P2EffectRenderer:
             return
         short = max(1.0, min(self._rect.width(), self._rect.height()))
         pitch = max(3.0, short * 0.006)
-        kick = min(1.0, self._scan_kick_energy)
-        # [v2.43.49] V38 K: slow hue cycle, same rate/base as the GPU path.
-        _shue = (0.53 + self._elapsed * 0.015) % 1.0
-        self._ensure_scanline_pattern(pitch, kick, self._elapsed, _shue)
+        self._ensure_scanline_pattern(pitch)
         speed = self._rect.height() * (0.08 + context.snapshot.high * 0.20)
         offset = (self._elapsed * speed) % pitch
         brush = self._scanline_item.brush()
@@ -387,10 +353,6 @@ class P2EffectRenderer:
         onset_event = any(event.kind in {MusicEventKind.ONSET, MusicEventKind.DROP} for event in events)
         if beat_event:
             self._flash_energy = 1.0
-        # [v2.43.46] V31 #3: scanline zapping envelope (kick driven).
-        if kick_event:
-            self._scan_kick_energy = 1.0
-        self._scan_kick_energy *= math.exp(-dt * 8.0)
         if onset_event:
             self._arc_energy = 1.0
         self._arc_energy *= math.exp(-dt * 7.0)
@@ -604,7 +566,10 @@ class P2EffectRenderer:
         """スモーク用スプライトを必要になった時点で1回だけ生成する。"""
         if not self._smoke_sprite.isNull():
             return
-        self._smoke_sprite = _smoke_sprite()
+        # [v2.43.55] V45 #5: three lobe variants instead of one duplicated puff.
+        self._smoke_sprites = tuple(_smoke_sprite(seed=0x5A17E + index * 977)
+                                    for index in range(3))
+        self._smoke_sprite = self._smoke_sprites[0]
         for item in self._smoke_items:
             item.setPixmap(self._smoke_sprite)
 
@@ -638,16 +603,18 @@ class P2EffectRenderer:
                 self._smoke_particles.append({
                     "x": _random.random() * w,
                     "y": h * (0.94 + 0.06 * _random.random()),
-                    "vx": (_random.random() - 0.5) * 0.08 * w,
-                    "vy": (0.22 + 0.30 * _random.random()) * h,
+                    "vx": (_random.random() - 0.5) * 0.04 * w,
+                    # [v2.43.55] V45 #5: slow drift (4-10% of the height/s)
+                    "vy": (0.04 + 0.06 * _random.random()) * h,
                     "age": 0.0,
-                    "life": 1.4 + 1.0 * _random.random(),
+                    "life": 4.0 + 4.0 * _random.random(),
                     "size": 0.16 + 0.14 * _random.random(),
                     "grow": 0.35 + 0.25 * _random.random(),
-                    "peak": 0.30 * min(1.0, amount),
+                    "peak": 0.18 * min(1.0, amount),
                     "seed": _random.random() * 20.0,
                     "rot": _random.uniform(0.0, 360.0),
-                    "rot_speed": _random.uniform(-9.0, 9.0),
+                    "rot_speed": _random.uniform(-2.5, 2.5),
+                    "sprite": _random.randrange(3),
                     "drift": False,
                 })
         for particle in self._smoke_particles:
@@ -666,7 +633,8 @@ class P2EffectRenderer:
                 "y": h * (0.15 + 0.7 * ((index * 0.53 + self._elapsed * 0.02) % 1.0)),
                 "vx": 0.0, "vy": 0.0, "age": 0.0, "life": 1e9,
                 "size": 0.40 + 0.10 * index, "grow": 0.0,
-                "peak": 0.16 * min(1.0, amount),
+                "peak": 0.10 * min(1.0, amount),
+                "sprite": index % 3,
                 "seed": index * 2.7, "rot": index * 47.0,
                 "rot_speed": 3.0 if index % 2 else -2.5,
                 "drift": True,
@@ -681,7 +649,7 @@ class P2EffectRenderer:
             else:
                 # [v2.43.49] quick 30ms fade-in (a full-life sine made
                 # the spawn frame nearly invisible), quadratic fade-out.
-                fade_in = min(1.0, particle["age"] / 0.03)
+                fade_in = min(1.0, particle["age"] / 0.75)   # [v2.43.55] V45 #5
                 fade = fade_in * (1.0 - progress * progress)
             size = (particle["size"] + particle["grow"] * progress) * min(w, h)
             if particle["drift"]:
@@ -691,7 +659,9 @@ class P2EffectRenderer:
                 x, y = particle["x"], particle["y"]
             item.setPos(self._rect.left() + x - size / 2.0,
                         self._rect.top() + y - size / 2.0)
-            item.setScale(size / max(1.0, float(self._smoke_sprite.width())))
+            sprite = self._smoke_sprites[particle.get("sprite", 0) % len(self._smoke_sprites)]
+            item.setPixmap(sprite)
+            item.setScale(size / max(1.0, float(sprite.width())))
             item.setRotation(particle.get("rot", 0.0)
                              + self._elapsed * particle.get("rot_speed", 0.0))
             item.setOpacity(max(0.0, particle["peak"] * fade))

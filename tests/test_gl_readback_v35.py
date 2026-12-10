@@ -10,6 +10,7 @@ the test never takes focus from the user.
 
 Run:  python -m unittest tests.test_gl_readback_v35 -v
 """
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -32,7 +33,7 @@ from hmv.contracts import (
     MusicEventKind,
 )
 from hmv.gpu_adapter import GpuFxAdapter
-from hmv.gpu_effects import ShaderEffectView
+from hmv.gpu_effects import GpuFxParams, ShaderEffectView
 
 SIZE = (320, 240)
 
@@ -213,8 +214,142 @@ class RealGlReadbackTests(unittest.TestCase):
             self.assertGreater(count, 20, f"{key}: {count}")
 
 
-    def test_line_ripple_fades_in_silence(self):
-        # [v2.43.48] V37 #3: after 120 silent frames the average |diff| must
+    def _v45_params(self, **kwargs):
+        params = GpuFxParams()
+        for name, value in kwargs.items():
+            setattr(params, name, value)
+        return params
+
+    def _brightest_column(self, image: QImage, row: int, x0: int, x1: int) -> int:
+        best_x, best = x0, -1
+        for x in range(x0, x1):
+            color = image.pixelColor(x, row)
+            value = color.red() + color.green() + color.blue()
+            if value > best:
+                best, best_x = value, x
+        return best_x
+
+    def test_v45_1_spectrum_bars_touch_the_fitted_bottom(self):
+        baseline = None
+        image = None
+        for frame in range(3):
+            params = self._v45_params(spectrum=(0.85,) * 24, spectrum_opacity=0.68)
+            self.view.set_frame_params(params)
+            rendered = self.view.grabFramebuffer()
+            if frame == 2:
+                image = rendered
+        params = self._v45_params()
+        self.view.set_frame_params(params)
+        baseline = self.view.grabFramebuffer()
+        first = baseline.convertToFormat(QImage.Format.Format_RGBA8888)
+        second = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        a, b = bytes(first.bits()), bytes(second.bits())
+        stride = first.bytesPerLine()
+        lowest = -1
+        for y in range(first.height()):
+            row = y * stride
+            for x in range(first.width()):
+                offset = row + x * 4
+                if (abs(a[offset] - b[offset]) + abs(a[offset + 1] - b[offset + 1])
+                        + abs(a[offset + 2] - b[offset + 2])) > 12:
+                    lowest = y
+                    break
+        # 16:9 photo inside a narrower view: fitted width = framebuffer
+        # width, fitted height = width / (320/180), centred. The last row
+        # whose centre lies inside the fitted rect is ceil(edge-0.5)-1.
+        edge = (first.height() + first.width() / (320.0 / 180.0)) / 2.0
+        expected_bottom = math.ceil(edge - 0.5) - 1
+        print(f"\n[V45 #1 GL spectrum] lowest changed row={lowest} "
+              f"(fitted bottom row={expected_bottom})")
+        self.assertEqual(lowest, expected_bottom)
+
+    def test_v45_2_laser_slope_matches_angle(self):
+        angle = 0.4
+        params = self._v45_params(laser_phase=0.5, laser_angle=angle,
+                                  laser_color=(0.2, 0.9, 1.0), laser_opacity=0.9)
+        self.view.set_frame_params(params)
+        image = self.view.grabFramebuffer()
+        row_a, row_b = 80, 160
+        x_a = self._brightest_column(image, row_a, 0, image.width())
+        x_b = self._brightest_column(image, row_b, 0, image.width())
+        measured = (x_b - x_a) / float(row_b - row_a)
+        # iuv is letterboxed: for a 16:9 image in a 4:3 view the row axis is
+        # stretched by ta/va, so the pixel slope is tan(angle) * tex aspect.
+        expected = math.tan(angle) * (320.0 / 180.0)
+        print(f"\n[V45 #2 GL laser] x@80={x_a} x@160={x_b} slope={measured:.3f} "
+              f"expected={expected:.3f}")
+        self.assertAlmostEqual(measured, expected, delta=0.08)
+
+    def test_v45_3_audio_ring_radius_follows_levels(self):
+        self.view.set_frame_params(self._v45_params())
+        baseline_image = self.view.grabFramebuffer().convertToFormat(
+            QImage.Format.Format_RGBA8888)
+        baseline = bytes(baseline_image.bits())
+
+        def mean_radius(levels):
+            params = self._v45_params(
+                aring=tuple(tuple(levels[i * 4:i * 4 + 4]) for i in range(6)),
+                aring_op=0.9, aring_color=(0.2, 0.9, 1.0))
+            self.view.set_frame_params(params)
+            image = self.view.grabFramebuffer().convertToFormat(QImage.Format.Format_RGBA8888)
+            data = bytes(image.bits())
+            stride = image.bytesPerLine()
+            cx, cy = image.width() / 2.0, image.height() / 2.0
+            total = 0.0
+            count = 0
+            for y in range(image.height()):
+                for x in range(image.width()):
+                    offset = y * stride + x * 4
+                    changed = (abs(data[offset] - baseline[offset])
+                               + abs(data[offset + 1] - baseline[offset + 1])
+                               + abs(data[offset + 2] - baseline[offset + 2]))
+                    if changed > 25:
+                        total += math.hypot(x - cx, y - cy)
+                        count += 1
+            return total / max(1, count)
+        low = mean_radius([0.05] * 24)
+        high = mean_radius([0.95] * 24)
+        print(f"\n[V45 #3 GL audio_ring] mean radius low={low:.2f} high={high:.2f}")
+        self.assertGreater(high, low + 3.0)
+
+    def test_v45_5_smoke_coverage(self):
+        adapter = GpuFxAdapter()
+        adapter.reset()
+        for _ in range(3):
+            params = adapter.update(_context((), 6), (), 16)
+            self.view.set_frame_params(params)
+            baseline = self.view.grabFramebuffer()
+        for frame in range(90):
+            params = adapter.update(
+                _context(("smoke",), 6, snapshot=AudioSnapshot(playing=True)),
+                (), 16)
+            self.view.set_frame_params(params)
+            image = self.view.grabFramebuffer()
+        changed = _changed(baseline, image, threshold=6)
+        fitted = min(baseline.width() * baseline.height(),
+                     baseline.width() * (baseline.width() / (320.0 / 180.0)))
+        coverage = changed / float(fitted)
+        print(f"\n[V45 #5 GL smoke] changed px={changed} coverage(of fitted)={coverage:.3f}")
+        self.assertGreaterEqual(coverage, 0.20)
+        self.assertLessEqual(coverage, 0.55)
+
+    def test_v45_7_scanline_is_fixed_cyan_without_kick(self):
+        adapter = GpuFxAdapter()
+        frames = []
+        for frame in range(3):
+            adapter.update(_context(("scanline",), 6), (), 16)
+            params = adapter.update(_context(("scanline",), 6), (), 0)
+            self.view.set_frame_params(params)
+            frames.append(self.view.grabFramebuffer().convertToFormat(QImage.Format.Format_RGBA8888))
+        kicked = adapter.update(_context(("scanline",), 6),
+                                (MusicEvent(MusicEventKind.KICK, strength=1.0),), 0)
+        self.view.set_frame_params(kicked)
+        kick_frame = self.view.grabFramebuffer().convertToFormat(QImage.Format.Format_RGBA8888)
+        differ = _changed(frames[-1], kick_frame, threshold=1)
+        print(f"\n[V45 #7 GL scanline] kick frame diff px={differ}")
+        self.assertEqual(differ, 0)
+
+    def test_line_ripple_fades_in_silence(self):        # [v2.43.48] V37 #3: after 120 silent frames the average |diff| must
         # be under 5% of the loud average.
         adapter = GpuFxAdapter()
         adapter.reset()
