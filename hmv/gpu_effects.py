@@ -1,4 +1,4 @@
-"""GPU effect rendering: ShaderEffectView.
+﻿"""GPU effect rendering: ShaderEffectView.
 
 Phase 0: chromatic aberration proof of concept.
 Phase 1A/1B: multi-pass shader pipeline with 11 image-space effects
@@ -747,8 +747,13 @@ void main() {
                 vec2 bdir = vec2(cos(ang), sin(ang));
                 float proj = dot(d, bdir);
                 float perp = abs(d.x * bdir.y - d.y * bdir.x);
-                float beam = (proj > 0.0
-                              ? exp(-perp * perp / 0.0006) * exp(-proj * 1.8) : 0.0) * 0.5;
+                // [v2.43.52] V42 #4: no hard half-plane cut at proj=0.
+                // The old `proj > 0 ? ... : 0` produced a visible straight
+                // step along the line through the fixture perpendicular to
+                // the beam. Mirror spotlight_laser and fade in smoothly.
+                float beam = exp(-perp * perp / 0.0006)
+                           * exp(-max(proj, 0.0) * 1.8)
+                           * smoothstep(0.0, 0.16, proj) * 0.5;
                 // [v2.43.49] V38 K: each fixture cycles its own hue.
                 vec3 fcol = mix(u_move_color,
                                 hue_color(fract(fi * 0.37
@@ -825,14 +830,24 @@ void main() {
         if (u_aring_op > 0.001) {
             vec2 d = (iuv - 0.5) * vec2(aspect, 1.0);
             float r = length(d);
-            float a01 = atan(d.y, d.x) / 6.2831853 + 0.5;
-            int bin = int(a01 * 24.0) % 24;
-            float level = u_aring[bin / 4][bin % 4];
-            float radius = 0.20 + (1.0 - float(bin) / 23.0) * 0.08
+            // [v2.43.52] V42 #3: the bin number jumped 23 -> 0 at the atan
+            // wrap (9 o'clock), so the radius term (1 - bin/23) * 0.08
+            // stepped by 0.08 there (and a little at every bin edge).
+            // Interpolate the 24 levels around the circle and use a
+            // periodic radius term: continuous everywhere, incl. the wrap.
+            float a01 = atan(d.y, d.x) / 6.2831853 + 0.5;   // 0..1
+            float fb = a01 * 24.0;
+            int b0 = int(floor(fb)) % 24;
+            int b1 = (b0 + 1) % 24;
+            float bt = fb - floor(fb);
+            float l0 = u_aring[b0 / 4][b0 % 4];
+            float l1 = u_aring[b1 / 4][b1 % 4];
+            float level = mix(l0, l1, bt);
+            float radius = 0.20 + 0.04 * (1.0 + cos(a01 * 6.2831853))
                          + level * 0.13;
             float ring = exp(-pow((r - radius) / 0.02, 2.0));
             float inner = exp(-pow((r - 0.165) / 0.006, 2.0)) * 0.4;
-            vec3 bcol = hue_color(float(bin) / 23.0);
+            vec3 bcol = hue_color(a01);      // continuous; 0/1 both red
             c += (bcol * ring + hue_color(0.53) * inner) * u_aring_op;
         }
         // [v2.43.49] V38 I: time_stop - contracting freeze ring plus a

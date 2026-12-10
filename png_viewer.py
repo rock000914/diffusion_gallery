@@ -177,7 +177,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QGridLayout, QLayout, QFormLayout, QStackedLayout,
     QScrollArea, QFrame, QLabel, QPushButton, QToolButton, QMenu,
     QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QCheckBox, QRadioButton,
-    QSlider, QSpinBox, QDoubleSpinBox, QProgressBar, QStatusBar, QMenuBar, QToolBar,
+    QSlider, QSpinBox, QDoubleSpinBox, QAbstractSpinBox, QProgressBar, QStatusBar, QMenuBar, QToolBar,
     QTreeView, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem, QTableView, QHeaderView,
     QDialogButtonBox,
     QFileDialog, QMessageBox, QInputDialog, QSizePolicy, QTableWidget, QTableWidgetItem,
@@ -361,10 +361,49 @@ class _ParameterWheelFilter(QObject):
         return True
 
 
+class _ReturnKeyFilter(QObject):
+    """[v2.43.52] V42 #2: Return delivery for the main window.
+
+    A window-scoped QShortcut("Return") swallowed Return before a
+    QLineEdit could see it (QLineEdit does not accept the
+    ShortcutOverride for Return), so the address bar never emitted
+    returnPressed.  A shortcut cannot be told "except in text widgets",
+    and disabling it would lose the grid's Return action.  Instead the
+    filter runs before shortcut handling, lets text-entry widgets keep
+    the key, and otherwise calls the same _on_key_enter handler.
+    """
+    _TEXT_INPUT_TYPES = (QLineEdit, QTextEdit, QPlainTextEdit,
+                         QAbstractSpinBox)
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._win = window
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.Type.KeyPress:
+            return False
+        if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return False
+        win = self._win
+        if win is None or not win.isVisible():
+            return False
+        if QApplication.activeModalWidget() is not None:
+            return False
+        focus = QApplication.focusWidget()
+        if isinstance(obj, self._TEXT_INPUT_TYPES):
+            return False       # the receiving text field handles Return
+        if isinstance(focus, self._TEXT_INPUT_TYPES):
+            return False       # the widget itself handles Return
+        if focus is not None and not win.isAncestorOf(focus):
+            return False
+        win._on_key_enter()
+        return True
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.51"
+APP_VERSION  = "v2.43.52"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -16622,7 +16661,9 @@ class MainWindow(QMainWindow):
         tag_search_wrap.setStyleSheet(
             f"background:{PAL['bg2']};border:1px solid {PAL['border']};border-radius:6px;")
         tag_search_wrap.setFixedHeight(30)
-        tag_search_wrap.setMinimumWidth(260)
+        # [v2.43.52] V42 #1: allow the search field to shrink so a 1100px
+        # window still wraps into two whole-group rows, not three.
+        tag_search_wrap.setMinimumWidth(150)
         tag_search_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         tag_search_layout = QHBoxLayout(tag_search_wrap)
         tag_search_layout.setContentsMargins(0, 0, 2, 0)
@@ -16853,7 +16894,8 @@ class MainWindow(QMainWindow):
         model_wrap.setStyleSheet(
             f"background:{PAL['bg2']};border:1px solid {PAL['border']};border-radius:6px;")
         model_wrap.setFixedHeight(30)
-        model_wrap.setFixedWidth(250)
+        # [v2.43.52] V42 #1: 250 -> 240 so the 1100px two-row layout fits.
+        model_wrap.setFixedWidth(230)
         model_wrap.setToolTip(T("チェックポイント名で絞り込み"))
         model_layout = QHBoxLayout(model_wrap)
         model_layout.setContentsMargins(0, 0, 2, 0)
@@ -17558,12 +17600,15 @@ class MainWindow(QMainWindow):
             seps[name] = self._vsep()
         return seps[name]
 
+    def _toolbar_group_width(self, widgets) -> int:
+        """Minimum width needed to lay these widgets out on one row."""
+        return sum(max(6, w.minimumSizeHint().width()) + 6
+                   for w in widgets)
+
     def _reflow_toolbar(self):
-        # [v2.43.51] V41 #6: purpose groups -
-        #   row1: 場所 (address, stretch) | 検索・絞り込み (search/filter/sort)
-        #   row2: 表示 (layout) ...stretch... パネル (log button, right end)
-        # Narrow widths wrap by whole groups: the search group moves to
-        # row2 as a unit and 表示/パネル go to row3.
+        # [v2.43.52] V42 #1: all four purpose groups share ONE row whenever
+        # the window is wide enough; only when it is not do we wrap by whole
+        # groups (never mid-group): two rows, then three.
         if not hasattr(self, "_toolbar_row1"):
             return
         items = (list(getattr(self, "_toolbar_primary_items", []))
@@ -17573,33 +17618,59 @@ class MainWindow(QMainWindow):
         for w in sorted(items, key=self._toolbar_sort_key):
             g = str(w.property("_toolbar_group") or "view")
             groups.setdefault(g, []).append(w)
-        avail = self.width()
-        row1_min = sum(w.minimumSizeHint().width() + 6
-                       for w in groups["place"] + groups["search"])
-        narrow = avail > 0 and avail < row1_min
-        if getattr(self, "_toolbar_narrow", None) is narrow:
+        # The toolbar spans the window; subtract the host margins and a
+        # little slack for the tool bar's own frame.
+        avail = max(1, self._tool_bar.width() - 8)
+        sep_a = self._toolbar_sep("place-search")
+        sep_b = self._toolbar_sep("search-view")
+        w_place = self._toolbar_group_width(groups["place"])
+        w_search = self._toolbar_group_width(groups["search"])
+        w_view = self._toolbar_group_width(groups["view"])
+        w_panel = self._toolbar_group_width(groups["panel"])
+        sep_w = 1 + 6
+        one_row_min = w_place + w_search + w_view + w_panel + sep_w * 2
+        two_row_min = w_place + w_search + sep_w
+        # Exposed for the regression test / report ("smallest window width
+        # that still shows one row").
+        self._toolbar_one_row_min_px = one_row_min
+        mode = ("one" if avail >= one_row_min
+                else "two" if avail >= two_row_min else "three")
+        if getattr(self, "_toolbar_mode", None) == mode:
             return
-        self._toolbar_narrow = narrow
-        sep = self._toolbar_sep("place-search")
-        if narrow:
+        self._toolbar_mode = mode
+        self._toolbar_narrow = mode != "one"
+        # Detach everything first: adding a widget to another row re-parents
+        # it, and clearing afterwards would hide what we just placed.
+        self._toolbar_layout_clear(self._toolbar_row1)
+        self._toolbar_layout_clear(self._toolbar_row2)
+        self._toolbar_layout_clear(self._toolbar_row3)
+        if mode == "one":
+            self._toolbar_fill_row(
+                self._toolbar_row1,
+                groups["place"] + [sep_a] + groups["search"]
+                + [sep_b] + groups["view"] + [None] + groups["panel"])
+            self._toolbar_row2_widget.setVisible(False)
+            self._toolbar_row3_widget.setVisible(False)
+            self._tool_bar.setFixedHeight(44)
+        elif mode == "two":
+            self._toolbar_fill_row(
+                self._toolbar_row1,
+                groups["place"] + [sep_a] + groups["search"])
+            self._toolbar_fill_row(
+                self._toolbar_row2,
+                groups["view"] + [None] + groups["panel"])
+            self._toolbar_row2_widget.setVisible(True)
+            self._toolbar_row3_widget.setVisible(False)
+            self._tool_bar.setFixedHeight(88)
+        else:
             self._toolbar_fill_row(self._toolbar_row1, groups["place"])
             self._toolbar_fill_row(self._toolbar_row2, groups["search"])
             self._toolbar_fill_row(
                 self._toolbar_row3,
                 groups["view"] + [None] + groups["panel"])
+            self._toolbar_row2_widget.setVisible(True)
             self._toolbar_row3_widget.setVisible(True)
             self._tool_bar.setFixedHeight(132)
-        else:
-            self._toolbar_fill_row(
-                self._toolbar_row1,
-                groups["place"] + [sep] + groups["search"])
-            self._toolbar_fill_row(
-                self._toolbar_row2,
-                groups["view"] + [None] + groups["panel"])
-            self._toolbar_layout_clear(self._toolbar_row3)
-            self._toolbar_row3_widget.setVisible(False)
-            self._tool_bar.setFixedHeight(88)
-        self._toolbar_row2_widget.setVisible(True)
 
     def _vsep(self):
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.VLine)
@@ -18272,6 +18343,15 @@ class MainWindow(QMainWindow):
         viewer = getattr(self, "_full_viewer", None)
         if viewer is not None:
             viewer.close()
+        # [v2.43.52] V42 #2: drop the app-level Return filter first so a
+        # closing window never receives routed key events.
+        _rf = getattr(self, "_return_key_filter", None)
+        if _rf is not None:
+            _app = QApplication.instance()
+            if _app is not None:
+                _app.removeEventFilter(_rf)
+            _rf._win = None
+            self._return_key_filter = None
         for w in [self._scan_worker, self._preload_worker,
                   self._filter_worker, self._tag_worker, self._model_worker,
                   self._dup_worker, self._quality_ai_worker, self._similar_worker]:
@@ -22090,11 +22170,19 @@ class MainWindow(QMainWindow):
             ("Alt+Right",      self._go_next_folder),
             ("Alt+Up",         self._go_parent_folder),
             # ─ 表示・情報 ─
-            ("Return",         self._on_key_enter),
+            # [v2.43.52] V42 #2: Return is handled by _ReturnKeyFilter
+            # (installed at the end of this method) so text fields keep
+            # their native Return. Do NOT re-register a Return shortcut.
             ("Alt+Return",     self._show_properties),
         ]
         for seq, fn in sc:
             QShortcut(QKeySequence(seq), self).activated.connect(fn)
+        # [v2.43.52] V42 #2: app-level filter routes Return to the focused
+        # text field or to _on_key_enter, whichever is appropriate.
+        self._return_key_filter = _ReturnKeyFilter(self)
+        _app = QApplication.instance()
+        if _app is not None:
+            _app.installEventFilter(self._return_key_filter)
 
     def _on_key_delete(self, permanent: bool = False):
         sel = self._grid.get_selection()

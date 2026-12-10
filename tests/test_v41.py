@@ -331,7 +331,7 @@ class UiReorganizationTests(unittest.TestCase):
         win = self.win
         win.show()
         self.app.processEvents()
-        win._toolbar_narrow = None
+        win._toolbar_mode = None
         win._reflow_toolbar()
         self.app.processEvents()
         groups = {}
