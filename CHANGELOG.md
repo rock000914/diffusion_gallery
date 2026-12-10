@@ -4,6 +4,15 @@ PNG/画像メタデータビューア (PySide6版) — 更新履歴
 
 ---
 
+## [v2.43.57] 2026-12-11  （FIX_PROMPT_V47）
+
+**サムネイル WebP キャッシュの破損修正（ストライド無視）**
+
+- **エンコーダ修正**: `_qimage_to_pil` が QImage の行末パディング (`bytesPerLine()`) を無視しており、幅が4の倍数でない RGB 画像の WebP サムネイルが斜めに行ずれして壊れていた（原画像は無事、壊れるのはキャッシュ .webp のみ）。Pillow の raw デコーダへストライドを明示する変換に修正。実測 MAE: RGB 幅161 46.145→1.393、162 56.767→1.408、163 50.858→1.397（幅160は 1.384 で不変。いずれも WebP quality 80 の正常な劣化の範囲）。RGBA は従来から正常で 1.028〜1.050。
+- **既存キャッシュの一掃**: `_CACHE_FORMAT_VERSION` を "3"→"4" に上げ、起動時パージで旧世代の .webp/.raw/.pkl を全件削除して再生成させた。実測: 旧スタンプ "3" の下で起動するとパターン一致ファイルが消え（無関係な photo.webp は残存）、スタンプは "4" になり、再ロード MAE 1.393 で正常に再生成された。
+- **同型パターンの監査**: `_build_reactive_outline` の RGBA 変換は `bytesPerLine == 幅×4` で安全と実測しつつ、ストライドを明示する書き方に統一。RAWX 保存はヘッダーに `bytesPerLine` を保存し読み戻し側もストライド付きで QImage を作るため安全（MAE 0.000 で確認）。`hmv/effects.py`・`hmv/effects_p2.py` の QImage→numpy/Pillow 変換も全てストライドを尊重していることを確認した。
+- **テスト**: 新規 tests/test_v47_v35.py 4件（幅160〜163 の RGB/RGBA でキャッシュ生成→メモリクリア→再ロードの画素比較 MAE<3、RAWX フォールバック MAE=0、世代 "4" のパージ＋再生成）。全件（実行環境: Windows 11 Pro 10.0.26300 / Python 3.13.5 / PySide6 6.11.0 / QT_QPA_PLATFORM=offscreen・GLなし）: `TOTAL run=513 fail=0 err=0 skip=12 expected_fail=0 unexpected_success=0`、終了コード 0（`Ran 513 tests in 1272.128s` / `OK (skipped=12)`）。skip 12件は実GL不可11件（オフスクリーン環境のため）＋シンボリックリンク権限なし1件。※数値の出典: 当方の実出力。
+
 ## [v2.43.56] 2026-12-10  （FIX_PROMPT_V45 / V46）
 
 **実機所感7件: スペクトラム／レーザー／リング／ネオン輪郭／スモーク／スポットライト／走査線**

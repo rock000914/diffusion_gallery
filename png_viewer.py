@@ -403,7 +403,7 @@ class _ReturnKeyFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.56"
+APP_VERSION  = "v2.43.57"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -1711,7 +1711,7 @@ def _build_app_icon() -> QIcon:
 # ⚠ 削除禁止: キャッシュフォーマットバージョン管理（v1.86実装）
 # RAWX ヘッダーに bytesPerLine を追加したため旧キャッシュは破損画像になる。
 # バージョンスタンプが変わっていれば既存キャッシュを自動削除する。
-_CACHE_FORMAT_VERSION = "3"  # フォーマット変更時にインクリメント ([v2.43.51] WebP化)
+_CACHE_FORMAT_VERSION = "4"  # フォーマット変更時にインクリメント ([v2.43.57] WebPエンコーダのストライド破損キャッシュを一掃)
 _CACHE_VER_FILE = CACHE_DIR / ".fmt_version"
 
 # [v2.43.54] V44 H2: サムネイルキャッシュの実ファイル名は MD5 hex 32文字＋
@@ -4369,8 +4369,12 @@ def _qimage_to_pil(qi: QImage):
            else QImage.Format.Format_RGB888)
     src = qi.convertToFormat(fmt)
     mode = "RGBA" if fmt == QImage.Format.Format_RGBA8888 else "RGB"
+    # [v2.43.57] Format_RGB888 では幅が4の倍数でないとき行末に1〜3バイトの
+    # パディングが入る (bytesPerLine)。ストライドを指定せず密に解釈すると
+    # 行ずれが蓄積してサムネイルが斜めに壊れるため、rawデコーダに渡す。
     return Image.frombytes(mode, (src.width(), src.height()),
-                           bytes(src.constBits()))
+                           bytes(src.constBits()), "raw",
+                           (mode, src.bytesPerLine(), 1))
 
 
 def _decode_webp_bytes(data: bytes):
@@ -9264,7 +9268,10 @@ class FullViewer(QDialog):
         small = px.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio,
                           Qt.TransformationMode.SmoothTransformation).toImage()
         small = small.convertToFormat(QImage.Format.Format_RGBA8888)
-        pil = Image.frombytes("RGBA", (sw, sh), small.bits().tobytes())
+        # [v2.43.57] RGBA8888 は bytesPerLine == sw*4 で安全だが、同型の
+        # ストライド無視を残さないため明示的に渡す。
+        pil = Image.frombytes("RGBA", (sw, sh), small.bits().tobytes(), "raw",
+                              ("RGBA", small.bytesPerLine(), 1))
         edges = ImageChops.lighter(
             ImageOps.grayscale(pil).filter(ImageFilter.FIND_EDGES),
             pil.getchannel("A").filter(ImageFilter.FIND_EDGES),
