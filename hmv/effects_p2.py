@@ -186,11 +186,9 @@ class P2EffectRenderer:
         self._spotlight_items = tuple(QGraphicsPathItem() for _ in range(3))
         # [v2.43.46] V31 #5/#6: screen split + smoke sprites.
         self._split_item = _SplitItem()
-        self._smoke_sprite = _smoke_sprite()
+        # [v2.43.53] V43 #1: スプライトは遅延生成（_ensure_smoke_sprite）。
+        self._smoke_sprite = QPixmap()
         self._smoke_items = tuple(QGraphicsPixmapItem() for _ in range(16))
-        for item in self._smoke_items:
-            item.setPixmap(self._smoke_sprite)
-            item.hide()
         self._smoke_particles: list[dict] = []
         self._items = (
             self._split_item, self._ring, self._ring_inner, self._arc,
@@ -587,6 +585,14 @@ class P2EffectRenderer:
         self._split_item.setOpacity(1.0)   # reset() zeroes item opacity
         self._split_item.update()
 
+    def _ensure_smoke_sprite(self) -> None:
+        """スモーク用スプライトを必要になった時点で1回だけ生成する。"""
+        if not self._smoke_sprite.isNull():
+            return
+        self._smoke_sprite = _smoke_sprite()
+        for item in self._smoke_items:
+            item.setPixmap(self._smoke_sprite)
+
     def _update_smoke(self, context: EffectContext, strength: float,
                       kick_event: bool, dt: float) -> None:
         # [v2.43.46] V31 #6: burst puffs rise from the bottom edge on kicks;
@@ -599,6 +605,9 @@ class P2EffectRenderer:
                 item.hide()
             self._smoke_particles.clear()
             return
+        # [v2.43.53] V43 #1: スプライト生成（112px 全画素ループで約120ms）は
+        # 実際にスモークを使う瞬間まで遅延する。FullViewer を開くだけでは走らない。
+        self._ensure_smoke_sprite()
         mode = context.smoke_mode
         amount = min(1.5, strength)
         w = max(1.0, self._rect.width()); h = max(1.0, self._rect.height())

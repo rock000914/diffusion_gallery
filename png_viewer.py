@@ -403,7 +403,7 @@ class _ReturnKeyFilter(QObject):
 # ══════════════════════════════════════════════════════════════════════════════
 #  定数・設定
 # ══════════════════════════════════════════════════════════════════════════════
-APP_VERSION  = "v2.43.52"
+APP_VERSION  = "v2.43.53"
 
 
 def _transition_pulse_scale(elapsed_ms: float, duration_ms: float) -> float:
@@ -4737,6 +4737,37 @@ class _DeleteConfirmDialog(QDialog):
         return self._result
 
 
+_META_DIGEST_SAMPLE = 8192
+
+
+def _meta_content_digest(path: str, size: int | None = None) -> str | None:
+    """[v2.43.53] V43 #3: メタキャッシュ検証用の内容ダイジェスト。
+
+    mtime ではなく「サイズ + 先頭/中央/末尾の代表サンプル」で同一性を見る。
+    Google Drive の同期で mtime だけが変わっても失効しない。小さいファイルは
+    全体をハッシュする。再パースより十分に安い（ファイルあたり最大 24KiB 読み）。
+    """
+    import hashlib
+    try:
+        if size is None:
+            size = os.stat(path).st_size
+        digest = hashlib.sha256()
+        digest.update(str(size).encode("ascii"))
+        with open(path, "rb") as handle:
+            chunk = _META_DIGEST_SAMPLE
+            if size <= chunk * 3:
+                digest.update(handle.read())
+            else:
+                digest.update(handle.read(chunk))
+                handle.seek(size // 2)
+                digest.update(handle.read(chunk))
+                handle.seek(max(0, size - chunk))
+                digest.update(handle.read(chunk))
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
 class MetaCache:
     """スレッドセーフなメタデータキャッシュ。
     ThumbLoader / PreloadWorker が複数スレッドから同時に get() を呼んでも
@@ -4757,6 +4788,9 @@ class MetaCache:
         self._d: dict = {}
         self._lock = threading.Lock()
         self._inflight: dict[str, threading.Event] = {}
+        # [v2.43.53] V43 #3: (size, mtime_ns) -> digest のメモ。
+        # 同一セッション内で mtime が変わらない間は再読込しない。
+        self._digest_memo: dict[str, tuple[int, int, str]] = {}
         self.load_from_disk()
 
     def load_from_disk(self):
@@ -4819,17 +4853,43 @@ class MetaCache:
         except Exception as e:
             print(f"{Te('メタキャッシュの保存に失敗: ')}{e}")
 
+    def _content_digest_cached(self, p: str, size: int) -> str | None:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return None
+        memo = self._digest_memo.get(p)
+        if memo is not None and memo[0] == st.st_size and memo[1] == st.st_mtime_ns:
+            return memo[2]
+        digest = _meta_content_digest(p, st.st_size)
+        if digest is not None:
+            self._digest_memo[p] = (st.st_size, st.st_mtime_ns, digest)
+        return digest
+
+    def _entry_valid(self, p: str, ent: dict) -> bool:
+        """[v2.43.53] V43 #3: 内容ダイジェストで検証する（mtime 非依存）。"""
+        try:
+            size = os.stat(p).st_size
+        except OSError:
+            return False
+        if ent.get("fsize") != size:
+            return False
+        expected = ent.get("digest")
+        if not expected:
+            return False
+        return self._content_digest_cached(p, size) == expected
+
     def get(self, p: str) -> dict:
         while True:
             with self._lock:
-                if p in self._d:
-                    try:
-                        cur_mtime = os.path.getmtime(p)
-                        if self._d[p].get("mtime") == cur_mtime:
-                            return self._d[p]
-                    except Exception:
-                        pass
+                ent = self._d.get(p)
+            if ent is not None:
+                if self._entry_valid(p, ent):
+                    with self._lock:
+                        return self._d.get(p, ent)
+                with self._lock:
                     self._d.pop(p, None)
+            with self._lock:
                 event = self._inflight.get(p)
                 owner = event is None
                 if owner:
@@ -4840,6 +4900,7 @@ class MetaCache:
                 continue
             try:
                 meta = parse_meta(p)
+                meta["digest"] = _meta_content_digest(p, meta.get("fsize") or None)
             except Exception:
                 with self._lock:
                     self._inflight.pop(p, None)
@@ -6060,11 +6121,23 @@ class VirtualGrid(QWidget):
         self._last_idx: int     = -1
         self._generation: int   = 0          # リビルドのたびに+1してローダーを無効化
         self._live_loaders: dict = {}        # キャンセル用ローダー参照 {path: loader}
+        # [v2.43.53] V43 #1: ローダーの開始（pool.start）を描画ループから外し、
+        # イベントループで少しずつ開始する。未キャッシュ画面へのジャンプ時に
+        # 数十件を一斉開始するとスレッド起床と競合して UI が固まるため。
+        self._pending_loaders: list = []
+        self._loader_timer = QTimer(self)
+        self._loader_timer.setSingleShot(True)
+        self._loader_timer.setInterval(0)
+        self._loader_timer.timeout.connect(self._dispatch_pending_loaders)
 
         # path -> ThumbCell (現在画面に存在するセルのみ)
         self._visible_cells: dict = {}
         # path -> QPixmap (ロード済みキャッシュ、スクロールで再利用)
         self._pixmap_cache: dict  = {}
+        # [v2.43.53] V43 #1: path -> (badge_text, badge_bg, safety)。
+        # 系統バッジ／安全分類の推論は比較的重いので、スクロールで再訪した
+        # セルでは再計算せずキャッシュを使う。メタ更新時は clear する。
+        self._badge_cache: dict = {}
 
         self._pool = QThreadPool.globalInstance()
         self._pool.setMaxThreadCount(8)
@@ -6297,6 +6370,7 @@ class VirtualGrid(QWidget):
         for ld in self._live_loaders.values():
             ld.cancel()
         self._live_loaders.clear()
+        self._pending_loaders.clear()
 
         # 既存セルを破棄
         for cell in list(self._visible_cells.values()):
@@ -6376,7 +6450,9 @@ class VirtualGrid(QWidget):
                     loader = ThumbLoader(path, self._thumb_size, gen, self.devicePixelRatioF())
                     self._live_loaders[path] = loader
                     loader.signals.loaded.connect(self._on_thumb_loaded)
-                    self._pool.start(loader, priority=1)
+                    self._pending_loaders.append(loader)
+                    if not self._loader_timer.isActive():
+                        self._loader_timer.start(0)
 
         # キャンバス幅をビューポートに合わせる
         rows_total = self._total_rows(cols)
@@ -6409,15 +6485,42 @@ class VirtualGrid(QWidget):
 
     def _apply_badge(self, cell):
         """セルの系統バッジを META キャッシュから設定する（I/O なし peek 使用）。"""
-        meta = META.peek(cell.path) or {}
-        key = resolve_lineage(meta.get("model", ""), meta.get("raw", ""), meta.get("loras"))
-        text, bg = LINEAGE_BADGES.get(key, ("", None))
+        cached = self._badge_cache.get(cell.path)
+        if cached is None:
+            meta = META.peek(cell.path) or {}
+            key = resolve_lineage(meta.get("model", ""), meta.get("raw", ""), meta.get("loras"))
+            text, bg = LINEAGE_BADGES.get(key, ("", None))
+            cached = (text, bg, image_safety(cell.path, meta))
+            self._badge_cache[cell.path] = cached
+        text, bg, safety = cached
         cell.set_lineage_badge(text, bg)
-        cell.set_safety(image_safety(cell.path, meta))
+        cell.set_safety(safety)
 
     def _refresh_cell_badges(self):
+        # メタデータが変わっている可能性があるので推論結果キャッシュを捨てる。
+        self._badge_cache.clear()
         for cell in self._visible_cells.values():
             self._apply_badge(cell)
+
+    def _dispatch_pending_loaders(self, budget: int = 4):
+        """[v2.43.53] V43 #1: 保留中のサムネイルローダーを少量ずつ開始する。
+
+        pool.start はスレッド起床を伴うため、描画ループ内で数十件まとめて
+        呼ぶとUIスレッドが詰まる。タイマー／完了通知から小分けに開始し、
+        残りがあれば次回イベントループへ再スケジュールする。
+        """
+        started = 0
+        while self._pending_loaders and started < budget:
+            loader = self._pending_loaders.pop(0)
+            if (loader._cancelled or loader.generation != self._generation
+                    or self._live_loaders.get(loader.path) is not loader):
+                continue
+            self._pool.start(loader, priority=1)
+            started += 1
+        if self._pending_loaders and not self._loader_timer.isActive():
+            # 次バーストは少し空ける。0ms で繰り返すと1回の processEvents の
+            # 中で全件開始してしまい、ハートビートが入る隙がなくなる。
+            self._loader_timer.start(12)
 
     @Slot(str, object, int, object)
     def _on_thumb_loaded(self, path: str, px, generation: int, request_id):
@@ -6439,6 +6542,8 @@ class VirtualGrid(QWidget):
                 del self._pixmap_cache[old_k]
         self._pixmap_cache[path] = px
         self._live_loaders.pop(path, None)  # 完了したローダーを除去
+        if self._pending_loaders:
+            self._dispatch_pending_loaders(budget=2)
         cell = self._visible_cells.get(path)
         if cell and cell.isVisible():
             cell.set_pixmap(px)
@@ -6715,33 +6820,47 @@ class _ThumbCell(QWidget):
             self._name, Qt.TextElideMode.ElideMiddle, max(1, size + 2))
         self._name_px_normal = QPixmap()
         self._name_px_selected = QPixmap()
-        self._rebuild_name_cache()
+        # [v2.43.53] V43 #1: 名前pixmapも遅延構築にする（_ensure_name_px）。
+        # 生成直後は通常状態しか描かないため、選択状態分まで作らない。
         self._badge_font = QFont(name_font)
         self._badge_font.setPointSize(8)
         self._badge_font.setBold(True)
         self._badge_px = QPixmap()
+        self._badge_dirty = False
         self._safety = ""
         self._render_px_normal = QPixmap()
         self._render_px_selected = QPixmap()
         self._render_px_multi = QPixmap()
-        self._rebuild_render_cache()
+        # [v2.43.53] V43 #1: 描画キャッシュは遅延構築にし、初期化・バッジ・
+        # 安全分類・ピクスマップ設定が続いても実際の構築は初回 paint の1回だけ。
+        # さらに状態（通常/選択/複数選択）ごとに1枚だけ作る。新規セルは通常
+        # 状態しか描かないので、3枚まとめて作る無駄をなくす。
+        self._render_built: set[str] = set()
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def _rebuild_name_cache(self):
-        for attr, color in (("_name_px_normal", PAL["fg2"]),
-                            ("_name_px_selected", "#ffffff")):
-            name_px = QPixmap(_thumb_pixel_size(self.width(), self._dpr),
-                              _thumb_pixel_size(20, self._dpr))
-            name_px.setDevicePixelRatio(self._dpr)
-            name_px.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(name_px)
-            painter.setFont(self._name_font)
-            painter.setPen(QColor(color))
-            painter.drawText(QRect(0, 0, self.width(), 20),
-                             Qt.AlignmentFlag.AlignCenter, self._name_text)
-            painter.end()
-            setattr(self, attr, name_px)
+        """名前pixmapを無効化する。実構築は _ensure_name_px（描画時）。"""
+        self._name_px_normal = QPixmap()
+        self._name_px_selected = QPixmap()
+
+    def _ensure_name_px(self, attr: str) -> QPixmap:
+        name_px = getattr(self, attr)
+        if not name_px.isNull():
+            return name_px
+        color = PAL["fg2"] if attr == "_name_px_normal" else "#ffffff"
+        name_px = QPixmap(_thumb_pixel_size(self.width(), self._dpr),
+                          _thumb_pixel_size(20, self._dpr))
+        name_px.setDevicePixelRatio(self._dpr)
+        name_px.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(name_px)
+        painter.setFont(self._name_font)
+        painter.setPen(QColor(color))
+        painter.drawText(QRect(0, 0, self.width(), 20),
+                         Qt.AlignmentFlag.AlignCenter, self._name_text)
+        painter.end()
+        setattr(self, attr, name_px)
+        return name_px
 
     def _refresh_for_dpr(self, pixel_ratio: float):
         pixel_ratio = max(1.0, float(pixel_ratio))
@@ -6761,15 +6880,30 @@ class _ThumbCell(QWidget):
             self._px = px
         self._rebuild_name_cache()
         self._refresh_lineage_badge()
-        self._rebuild_render_cache()
-        self.update()
+        self._mark_render_dirty()
 
     def changeEvent(self, e):
         super().changeEvent(e)
         if e.type() == QEvent.Type.DevicePixelRatioChange:
             self._refresh_for_dpr(self.devicePixelRatioF())
 
-    def _rebuild_render_cache(self):
+    def _mark_render_dirty(self):
+        """描画キャッシュを「次回 paint で1回だけ再構築」として印付けする。"""
+        self._render_built.clear()
+        self.update()
+
+    def _build_render_state(self, key: str):
+        """1状態分の描画キャッシュだけを構築する。"""
+        spec = {
+            "normal": ("_render_px_normal", PAL["bg3"], PAL["bg3"],
+                       "_name_px_normal", True),
+            "selected": ("_render_px_selected", PAL["sel_dim"], PAL["accent"],
+                         "_name_px_selected", False),
+            "multi": ("_render_px_multi", PAL["sel"], PAL["sel"],
+                      "_name_px_selected", False),
+        }[key]
+        attr, bg, border, name_attr, allow_safety_border = spec
+        name_px = self._ensure_name_px(name_attr)
         safety_overlay = {
             "sfw": QColor(52, 132, 82, 20),
             "nsfw": QColor(176, 58, 82, 18),
@@ -6777,37 +6911,41 @@ class _ThumbCell(QWidget):
         safety_border = {
             "sfw": QColor("#365f46"),
             "nsfw": QColor("#653642"),
-        }.get(self._safety)
-        for attr, bg, border, name_px in (
-                ("_render_px_normal", PAL["bg3"], PAL["bg3"], self._name_px_normal),
-                ("_render_px_selected", PAL["sel_dim"], PAL["accent"], self._name_px_selected),
-                ("_render_px_multi", PAL["sel"], PAL["sel"], self._name_px_selected)):
-            render_px = QPixmap(_thumb_pixel_size(self.width(), self._dpr),
-                                _thumb_pixel_size(self.height(), self._dpr))
-            render_px.setDevicePixelRatio(self._dpr)
-            render_px.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(render_px)
-            painter.fillRect(self.rect(), QColor(bg))
-            if safety_overlay is not None:
-                painter.fillRect(self.rect(), safety_overlay)
-            if not self._px.isNull():
-                px = self._px
-                logical_w = px.width() / self._dpr
-                logical_h = px.height() / self._dpr
-                painter.drawPixmap(
-                    3 + (self._size - logical_w) / 2,
-                    3 + (self._size - logical_h) / 2,
-                    px)
-            if not self._badge_px.isNull():
-                painter.drawPixmap(5, 5, self._badge_px)
-            painter.drawPixmap(0, self._size + 4, name_px)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            border_color = safety_border if attr == "_render_px_normal" and safety_border else QColor(border)
-            painter.setPen(QPen(border_color, 2, Qt.PenStyle.SolidLine))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(self.rect(), 4, 4)
-            painter.end()
-            setattr(self, attr, render_px)
+        }.get(self._safety) if allow_safety_border else None
+        render_px = QPixmap(_thumb_pixel_size(self.width(), self._dpr),
+                            _thumb_pixel_size(self.height(), self._dpr))
+        render_px.setDevicePixelRatio(self._dpr)
+        render_px.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(render_px)
+        painter.fillRect(self.rect(), QColor(bg))
+        if safety_overlay is not None:
+            painter.fillRect(self.rect(), safety_overlay)
+        if not self._px.isNull():
+            px = self._px
+            logical_w = px.width() / self._dpr
+            logical_h = px.height() / self._dpr
+            painter.drawPixmap(
+                3 + (self._size - logical_w) / 2,
+                3 + (self._size - logical_h) / 2,
+                px)
+        if self._badge_dirty:
+            self._rebuild_badge_px()
+        if not self._badge_px.isNull():
+            painter.drawPixmap(5, 5, self._badge_px)
+        painter.drawPixmap(0, self._size + 4, name_px)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        border_color = safety_border if safety_border else QColor(border)
+        painter.setPen(QPen(border_color, 2, Qt.PenStyle.SolidLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(self.rect(), 4, 4)
+        painter.end()
+        setattr(self, attr, render_px)
+        self._render_built.add(key)
+
+    def _rebuild_render_cache(self):
+        for key in ("normal", "selected", "multi"):
+            if key not in self._render_built:
+                self._build_render_state(key)
 
     def set_lineage_badge(self, text: str, bg: str | None):
         """系統バッジを設定する。text が空ならバッジを消す。"""
@@ -6818,10 +6956,15 @@ class _ThumbCell(QWidget):
         self._badge_text = text
         self._badge_bg = bg
         self._refresh_lineage_badge()
-        self._rebuild_render_cache()
-        self.update()
+        self._mark_render_dirty()
 
     def _refresh_lineage_badge(self):
+        # [v2.43.53] V43 #1: バッジピクセルも遅延構築にする（描画時）。
+        self._badge_dirty = True
+        self._badge_px = QPixmap()
+
+    def _rebuild_badge_px(self):
+        self._badge_dirty = False
         if self._badge_text and self._badge_bg:
             badge_px = QPixmap(_thumb_pixel_size(24, self._dpr),
                                _thumb_pixel_size(16, self._dpr))
@@ -6844,8 +6987,7 @@ class _ThumbCell(QWidget):
         if value == self._safety:
             return
         self._safety = value
-        self._rebuild_render_cache()
-        self.update()
+        self._mark_render_dirty()
 
     def set_pixmap(self, px: QPixmap):
         if px.isNull():
@@ -6863,8 +7005,7 @@ class _ThumbCell(QWidget):
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation)
                 self._px.setDevicePixelRatio(self._dpr)
-        self._rebuild_render_cache()
-        self.update()
+        self._mark_render_dirty()
 
     def pixmap(self) -> QPixmap:
         return self._px
@@ -6874,7 +7015,10 @@ class _ThumbCell(QWidget):
         if state == self._sel_state:
             return
         self._sel_state = state
-        if not self.isVisible():
+        # [v2.43.53] V43 #1: まだ一度も描かれていないセル（スクロールで
+        # 生成された直後）に同期 repaint をかけると、その場で描画キャッシュ
+        # 構築まで走ってスクロールが固まる。初回描画はイベントループに任せる。
+        if not self.isVisible() or not self._render_built:
             self.update()
             return
         outer = QRegion(self.rect())
@@ -6890,14 +7034,19 @@ class _ThumbCell(QWidget):
         self.repaint(region)
 
     def paintEvent(self, _e):
-        p = QPainter(self)
         if self._sel_state and self._sel_state[1]:
-            render_px = self._render_px_multi
+            key = "multi"
+            attr = "_render_px_multi"
         elif self._sel_state and self._sel_state[0]:
-            render_px = self._render_px_selected
+            key = "selected"
+            attr = "_render_px_selected"
         else:
-            render_px = self._render_px_normal
-        p.drawPixmap(0, 0, render_px)
+            key = "normal"
+            attr = "_render_px_normal"
+        if key not in self._render_built:
+            self._build_render_state(key)
+        p = QPainter(self)
+        p.drawPixmap(0, 0, getattr(self, attr))
         p.end()
         self.repaintFinished.emit()
 
@@ -8635,10 +8784,19 @@ class FullViewer(QDialog):
 
     def _fx_view_analysis_pending(self):
         current = self._bgm_queue[self._bgm_idx] if self._bgm_queue else ""
+        if not current:
+            return False
         result = self._hmv_analysis_result
-        return bool(current) and (self._hmv_analysis_path != current
-                                  or result is None
-                                  or not getattr(result, "complete", True))
+        if self._hmv_analysis_path != current or result is None:
+            return True
+        if bool(getattr(result, "complete", True)):
+            return False
+        # [v2.43.53] V43 #2: 部分解析でも再生位置を含む範囲が揃っていれば
+        # 同期は使える。使えるのに「解析中…」を出し続けない。
+        player = getattr(self, "_bgm_player", None)
+        position = (int(player.position()) if player is not None else 0)
+        position = max(0, position + self._reactive_offset_ms())
+        return not FullViewer._hmv_analysis_covers(result, position)
 
     def _fx_view_label(self):
         label = EFFECT_SPECS[self._fx_view_index].label
@@ -10244,12 +10402,15 @@ class FullViewer(QDialog):
         self._update_music_button()
 
     def _init_audio_state(self):
-        """設定から BGM/音声フォルダをスキャンしてランダムキューを作る。
-        QMediaPlayer そのものは _ensure_audio_players で遅延作成。"""
+        """設定から BGM/音声フォルダのパスだけ確定する（走査は遅延）。
+        QMediaPlayer そのものは _ensure_audio_players で遅延作成。
+        [v2.43.53] V43 #1: フォルダ走査（約100ms）は FullViewer を開く経路から
+        外し、実際に音楽を使う時点（_ensure_audio_queues）まで遅らせる。"""
         bgm_folder = self._resolved_audio_folder("bgm")
         voice_folder = self._resolved_audio_folder("voice")
         self._bgm_folder = bgm_folder
         self._voice_folder = voice_folder
+        self._audio_queues_loaded = False
         if not HAS_MULTIMEDIA:
             self._refresh_audio_warning()
             return
@@ -10262,16 +10423,25 @@ class FullViewer(QDialog):
                     self._on_audio_outputs_changed)
             except Exception:
                 self._media_devices = None
-        if bgm_folder and os.path.isdir(bgm_folder):
-            self._bgm_queue = self._scan_audio_folder(bgm_folder)
-        if voice_folder and os.path.isdir(voice_folder):
-            self._voice_queue = self._scan_audio_folder(voice_folder)
+        self._refresh_audio_warning()
+
+    def _ensure_audio_queues(self):
+        """BGM/音声フォルダを初回だけ走査してランダムキューを作る。"""
+        if getattr(self, "_audio_queues_loaded", False):
+            return
+        self._audio_queues_loaded = True
+        if not HAS_MULTIMEDIA:
+            return
+        if self._bgm_folder and os.path.isdir(self._bgm_folder):
+            self._bgm_queue = self._scan_audio_folder(self._bgm_folder)
+        if self._voice_folder and os.path.isdir(self._voice_folder):
+            self._voice_queue = self._scan_audio_folder(self._voice_folder)
         self._reset_audio_cycle("bgm")
         self._reset_audio_cycle("voice")
         self._refresh_audio_warning()
         _audio_log(
-            f"init: app_root={APP_ROOT} bgm_dir={bgm_folder} bgm_q={len(self._bgm_queue)} "
-            f"voice_dir={voice_folder} voice_q={len(self._voice_queue)} "
+            f"init: app_root={APP_ROOT} bgm_dir={self._bgm_folder} bgm_q={len(self._bgm_queue)} "
+            f"voice_dir={self._voice_folder} voice_q={len(self._voice_queue)} "
             f"enabled_bgm={bool(self._audio_cfg('ss_bgm_enabled', False))} "
             f"enabled_voice={bool(self._audio_cfg('ss_voice_enabled', False))}")
 
@@ -10439,7 +10609,10 @@ class FullViewer(QDialog):
 
     def _ensure_audio_players(self):
         """初回 ON 時に QMediaPlayer + QAudioOutput を作成。2 系統独立。"""
-        if self._audio_ready or not HAS_MULTIMEDIA:
+        if not HAS_MULTIMEDIA:
+            return
+        self._ensure_audio_queues()
+        if self._audio_ready:
             return
         self._bgm_output = QAudioOutput(self)
         self._bgm_player = QMediaPlayer(self)
@@ -10729,6 +10902,11 @@ class FullViewer(QDialog):
 
     def _sync_audio_queues(self):
         """設定フォルダの変更・空キューを反映し、各キューの変更有無を返す。"""
+        # テスト用のダックタイプ viewer（_ensure_audio_queues を持たない）でも
+        # 従来どおり走査できるよう、存在する場合だけ遅延初期化を呼ぶ。
+        ensure = getattr(self, "_ensure_audio_queues", None)
+        if callable(ensure):
+            ensure()
         changed = {}
         for kind in ("bgm", "voice"):
             folder = self._resolved_audio_folder(kind)
@@ -10752,6 +10930,11 @@ class FullViewer(QDialog):
                 self._reset_audio_cycle(kind)
             changed[kind] = queue_changed
             setattr(self, folder_attr, folder)
+        # 同期時点でキューは最新なので、遅延走査済みとして扱う。
+        try:
+            self._audio_queues_loaded = True
+        except Exception:
+            pass
         self._refresh_audio_warning()
         return changed["bgm"], changed["voice"]
 
@@ -16127,6 +16310,36 @@ class _ConsolePanel(QWidget):
         self._text.clear()
 
 
+_GL_WARMUP_DONE = False
+
+
+def _warmup_gl_once():
+    """[v2.43.53] V43 #1: ShaderEffectView (QOpenGLWidget) の初回生成・表示に
+    かかる約0.9秒のGL初期化（ドライバ/コンテキスト作成）を、FullViewerを
+    初めて開く時点ではなく起動時に払っておく。隠しウィジェットの生成だけでは
+    初期化されないため、一度だけ小さなホストで表示してから片付ける。
+    以後の FullViewer オープンではこのコストが消える（実測: 初回1032ms→約110ms）。
+    """
+    global _GL_WARMUP_DONE
+    if _GL_WARMUP_DONE:
+        return
+    _GL_WARMUP_DONE = True
+    try:
+        host = QWidget()
+        host.resize(16, 16)
+        view = ShaderEffectView(host)
+        host.show()
+        view.show()
+        QApplication.processEvents()
+        view.hide()
+        host.hide()
+        view.deleteLater()
+        host.deleteLater()
+        QApplication.processEvents()
+    except Exception:
+        pass
+
+
 class MainWindow(QMainWindow):
     # スレッドからメインスレッドへメタデータを安全に届けるシグナル（v1.84）
     _meta_loaded = Signal(str, dict)
@@ -16237,6 +16450,7 @@ class MainWindow(QMainWindow):
         self._toolbar_narrow = None
 
         self._build_ui()
+        _warmup_gl_once()   # [v2.43.53] V43 #1: GL初回初期化を設定画面側で払う
         # Layout construction can raise the effective minimum size back up.
         # Re-apply the explicit "shrink as far as the window manager allows" rule.
         self.setMinimumSize(0, 0)

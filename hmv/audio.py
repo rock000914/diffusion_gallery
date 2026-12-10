@@ -51,7 +51,7 @@ from .contracts import (
 )
 
 
-ANALYZER_VERSION = "hmv-audio-15"
+ANALYZER_VERSION = "hmv-audio-16"
 _CACHE_FORMAT = 6
 _LOCAL_TEMPO_WINDOW_SECONDS = 12.0
 _LOCAL_TEMPO_STEP_SECONDS = 6.0
@@ -159,6 +159,10 @@ class BeatRegion:
 
 
 _AnchorGrid = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+# [v2.43.53] V43 #2: raw (pre-smoothing) features persisted for resume.
+_RAW_FEATURE_KEYS = (
+    "rms", "sub_bass", "bass", "mid", "high", "spectrum", "onset", "low_flux",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -779,6 +783,87 @@ class AudioFeatureAnalyzer:
                 except OSError:
                     pass
 
+    def _resume_cache_path(self, key: str) -> Path:
+        return self.cache_dir / f"hmv-audio-{key}.resume.npz"
+
+    def _save_resume(
+        self,
+        key: str,
+        raw: dict,
+        frame_times: np.ndarray,
+        count: int,
+        decoded_samples: int,
+        previous_magnitude: np.ndarray,
+        previous_low_power: float,
+    ) -> None:
+        """[v2.43.53] V43 #2: 生の特徴量prefixをディスクへ退避し、
+        次回はここからデコードを再開できるようにする。"""
+        if not self.use_cache or count <= 0:
+            return
+        temporary: str | None = None
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "count": np.int64(count),
+                "decoded_samples": np.int64(max(0, int(decoded_samples))),
+                "previous_low_power": np.float64(previous_low_power),
+                "previous_magnitude": np.asarray(previous_magnitude, dtype=np.float32),
+                "frame_times": np.asarray(frame_times[:count], dtype=np.float64),
+            }
+            for name in _RAW_FEATURE_KEYS:
+                payload["raw_" + name] = np.asarray(raw[name][:count])
+            with tempfile.NamedTemporaryFile(
+                prefix=".hmv-resume-", suffix=".npz", dir=self.cache_dir, delete=False
+            ) as handle:
+                temporary = handle.name
+                np.savez_compressed(handle, **payload)
+            os.replace(temporary, self._resume_cache_path(key))
+            temporary = None
+        except (OSError, ValueError):
+            return
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+    def _load_resume(self, key: str) -> dict | None:
+        if not self.use_cache:
+            return None
+        path = self._resume_cache_path(key)
+        if not path.is_file():
+            return None
+        try:
+            with np.load(path, allow_pickle=False) as payload:
+                count = int(payload["count"])
+                if count <= 0:
+                    return None
+                raw = {name: np.asarray(payload["raw_" + name]) for name in _RAW_FEATURE_KEYS}
+                for values in raw.values():
+                    if values.shape[0] != count:
+                        return None
+                times = np.asarray(payload["frame_times"], dtype=np.float64)
+                if times.shape[0] != count:
+                    return None
+                return {
+                    "count": count,
+                    "decoded_samples": int(payload["decoded_samples"]),
+                    "previous_low_power": float(payload["previous_low_power"]),
+                    "previous_magnitude": np.asarray(
+                        payload["previous_magnitude"], dtype=np.float32),
+                    "frame_times": times,
+                    "raw": raw,
+                }
+        except (OSError, ValueError, KeyError, TypeError, BadZipFile, EOFError):
+            return None
+
+    def _clear_resume(self, key: str) -> None:
+        try:
+            self._resume_cache_path(key).unlink()
+        except OSError:
+            pass
+
     def _analyze(
         self,
         path: str | os.PathLike[str],
@@ -793,10 +878,14 @@ class AudioFeatureAnalyzer:
         digest = self.content_digest(resolved)
         key = self._cache_key(resolved, stat, digest)
         cached = self._load_cache(key, resolved, stat, digest)
+        # [v2.43.53] V43 #2: 前回キャンセル時の生prefixが残っていれば、
+        # その範囲のデコードをスキップして続きから再開する。
+        resume = self._load_resume(key)
         initial_anchors = None
         if cached is not None:
             check_cancel()
             if cached.complete:
+                self._clear_resume(key)
                 self._emit(progress_callback, "cache", 1, 1, "loaded analysis cache", check_cancel)
                 with self._lock:
                     self._current = cached
@@ -966,6 +1055,28 @@ class AudioFeatureAnalyzer:
                 tail = np.empty(0, dtype=np.float32)
                 samples_seen = 0
                 frame_index = 0
+                # [v2.43.53] V43 #2: 退避した生prefixを復元し、音声をその位置へ
+                # シークして未解析部分だけデコードする。tail は直前のホップ境界
+                # から読み直して作り、STFT/onset の連続性を保つ。
+                if resume is not None and 0 < resume["count"] < total_frames:
+                    resumed = int(resume["count"])
+                    for name in _RAW_FEATURE_KEYS:
+                        raw[name][:resumed] = resume["raw"][name][:resumed]
+                    frame_times[:resumed] = resume["frame_times"][:resumed]
+                    previous_magnitude = np.asarray(
+                        resume["previous_magnitude"], dtype=np.float32)
+                    previous_low_power = float(resume["previous_low_power"])
+                    frame_index = resumed
+                    samples_seen = max(0, int(resume["decoded_samples"]))
+                    frames_back = fft_size - hop
+                    seek_to = max(0, samples_seen - frames_back)
+                    audio.seek(seek_to)
+                    tail_count = samples_seen - seek_to
+                    tail_block = (audio.read(tail_count, dtype="float32", always_2d=True)
+                                  if tail_count > 0 else np.empty((0, 1), dtype=np.float32))
+                    tail = (np.mean(tail_block, axis=1).astype(np.float32)
+                            if tail_block.size else np.empty(0, dtype=np.float32))
+                    audio.seek(samples_seen)
                 while True:
                     check_cancel()
                     block = audio.read(block_frames, dtype="float32", always_2d=True)
@@ -1029,6 +1140,9 @@ class AudioFeatureAnalyzer:
                             initial_anchors, priority_only=True, decoded_end=decoded_end,
                         )
                         self._save_cache(key, resolved, stat, digest, partial)
+                        self._save_resume(
+                            key, raw, frame_times, frame_index, samples_seen,
+                            previous_magnitude, previous_low_power)
                         with self._lock:
                             self._current = partial
                         self._emit(
@@ -1043,6 +1157,13 @@ class AudioFeatureAnalyzer:
                     raise AudioAnalysisError(
                         f"decoded frame count changed during analysis: {frame_index} != {total_frames}"
                     )
+        except AudioAnalysisCancelled:
+            # [v2.43.53] V43 #2: 閉じる/再起動でキャンセルされても、ここまでの
+            # 生prefixをディスクへ残して次回に続きから再開できるようにする。
+            self._save_resume(
+                key, raw, frame_times, frame_index, samples_seen,
+                previous_magnitude, previous_low_power)
+            raise
         except (sf.LibsndfileError, OSError) as exc:
             raise AudioAnalysisError(f"could not decode audio file {resolved}: {exc}") from exc
 
@@ -1060,6 +1181,7 @@ class AudioFeatureAnalyzer:
             total_frames, ((0.0, duration_seconds),), True, initial_anchors,
         )
         self._save_cache(key, resolved, stat, digest, result)
+        self._clear_resume(key)
         self._emit(progress_callback, "done", total_frames, total_frames, "analysis complete", check_cancel)
         with self._lock:
             self._current = result
